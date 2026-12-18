@@ -24,6 +24,10 @@
 //! - a held fan the system took back (after sleep, say) is taken again after [`RETAKE_EVERY`],
 //!   a few times at most.
 //!
+//! A fan can also follow a [`Curve`]: each sample, the hottest CPU or GPU sensor sets its target
+//! on the curve. It speeds up at once and slows down by at most [`CURVE_EASE_RPM_PER_S`], so the
+//! fan does not hunt; changes under [`CURVE_MIN_CHANGE`] are not written. The guard comes first.
+//!
 //! The controller lives on the thread that samples, so SMC calls never interleave.
 
 #[cfg(test)]
@@ -32,6 +36,7 @@ mod tests;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use crate::curve::Curve;
 use crate::fan::FanMode;
 use crate::sample::Snapshot;
 use crate::sensor::Group;
@@ -57,6 +62,10 @@ pub const GUARD_HYSTERESIS: f64 = 5.0;
 pub const GUARD_EVERY: Duration = Duration::from_secs(1);
 /// Samples in a row with no CPU or GPU temperature before the guard acts as if it were hot.
 const BLIND_SAMPLES: u32 = 2;
+/// How fast a fan on a curve may slow down, rpm per second.
+pub const CURVE_EASE_RPM_PER_S: f64 = 50.0;
+/// A curve's target is written only when it moves at least this much, rpm.
+pub const CURVE_MIN_CHANGE: f64 = 25.0;
 /// A fan range beyond this is a misread.
 const MAX_PLAUSIBLE_RPM: f64 = 20_000.0;
 
@@ -73,6 +82,8 @@ pub enum FanControl {
     Taking { target: f64 },
     /// Held at `target` rpm.
     Held { target: f64 },
+    /// Following its curve, at `target` rpm now.
+    Following { target: f64 },
     /// anemo wrote its mode and could not write it back: it keeps trying.
     NotBack,
     /// Taking or holding it failed; the system drives it.
@@ -83,14 +94,19 @@ impl FanControl {
     /// The target anemo holds or is taking the fan to.
     pub fn target(self) -> Option<f64> {
         match self {
-            FanControl::Taking { target } | FanControl::Held { target } => Some(target),
+            FanControl::Taking { target } | FanControl::Held { target } | FanControl::Following { target } => {
+                Some(target)
+            }
             _ => None,
         }
     }
 
     /// anemo has written this fan's mode and must hand it back.
     pub fn owned(self) -> bool {
-        matches!(self, FanControl::Taking { .. } | FanControl::Held { .. } | FanControl::NotBack)
+        matches!(
+            self,
+            FanControl::Taking { .. } | FanControl::Held { .. } | FanControl::Following { .. } | FanControl::NotBack
+        )
     }
 }
 
@@ -124,13 +140,15 @@ pub enum Guard {
 }
 
 /// What the UI asks for.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     /// Hold fan `fan` at `rpm` (clamped to its range).
     Hold { fan: u8, rpm: f64 },
     /// Hold fan `fan` `by` rpm faster (or slower) than anemo holds it, else than it turns, in
     /// whole hundreds.
     Step { fan: u8, by: f64 },
+    /// Have fan `fan` follow `curve` (from now on, when it already follows one).
+    Follow { fan: u8, curve: Curve },
     /// Hand fan `fan` back to the system.
     Release { fan: u8 },
     /// Hand every fan back to the system.
@@ -171,11 +189,26 @@ struct Slot {
     taking_since: Instant,
     /// When the system's takings back were answered, for the cap.
     retakes: Vec<Instant>,
+    /// The curve it follows, when it does.
+    curve: Option<Curve>,
+    /// When its curve target was last worked out, for easing down.
+    curve_at: Instant,
 }
 
 impl Slot {
     fn clamp(&self, rpm: f64) -> f64 {
         rpm.round().clamp(self.min.ceil(), self.max.floor())
+    }
+
+    /// The rpm a place in the range asks for.
+    fn rpm_at(&self, fraction: f64) -> f64 {
+        self.clamp(self.min + fraction.clamp(0.0, 1.0) * (self.max - self.min))
+    }
+
+    /// What its curve asks for at `celsius` (its minimum without a reading), when it follows one.
+    fn curve_rpm(&self, celsius: Option<f64>) -> Option<f64> {
+        let curve = self.curve.as_ref()?;
+        Some(celsius.map_or(self.min.ceil(), |c| self.rpm_at(curve.fraction_at(c))))
     }
 }
 
@@ -189,6 +222,8 @@ pub struct Controller {
     guard: Option<Guard>,
     /// Samples in a row without a CPU or GPU temperature.
     blind: u32,
+    /// The hottest CPU or GPU sensor in the last sample, for curves.
+    hottest: Option<f64>,
 }
 
 impl Controller {
@@ -219,11 +254,14 @@ impl Controller {
                     last_try: now,
                     taking_since: now,
                     retakes: Vec::new(),
+                    curve: None,
+                    curve_at: now,
                 })
             })
             .collect();
         let ftst = smc.key_info(FTST).ok().filter(|i| i.ty == value::UI8 && i.size == 1);
-        Some(Controller { slots, ftst, unlocked: false, ftst_last_try: None, guard: None, blind: 0 })
+        let hottest = hottest_guarded(snapshot);
+        Some(Controller { slots, ftst, unlocked: false, ftst_last_try: None, guard: None, blind: 0, hottest })
     }
 
     pub fn status(&self) -> ControlStatus {
@@ -248,21 +286,40 @@ impl Controller {
 
     pub fn request<S: SmcIo>(&mut self, smc: &S, request: Request, now: Instant) {
         match request {
-            Request::Hold { fan, rpm } => self.hold(smc, fan, rpm, now),
+            Request::Hold { fan, rpm } => {
+                self.stop_following(fan);
+                self.hold(smc, fan, rpm, now);
+            }
             Request::Step { fan, by } => {
+                self.stop_following(fan);
                 let Some(slot) = self.slots.iter().find(|s| s.index == fan) else { return };
                 let from = slot.state.target().or_else(|| slot.actual.map(|a| (a / 100.0).round() * 100.0));
                 if let Some(from) = from {
                     self.hold(smc, fan, from + by, now);
                 }
             }
+            Request::Follow { fan, curve } => {
+                let Some(i) = self.slots.iter().position(|s| s.index == fan) else { return };
+                let slot = &mut self.slots[i];
+                slot.curve = Some(curve);
+                slot.curve_at = now;
+                if let Some(rpm) = slot.curve_rpm(self.hottest) {
+                    // A new curve takes effect at once, up or down.
+                    match slot.state {
+                        FanControl::Held { .. } | FanControl::Following { .. } => self.hold_at(smc, i, rpm),
+                        _ => self.hold(smc, fan, rpm, now),
+                    }
+                }
+            }
             Request::Release { fan } => {
+                self.stop_following(fan);
                 if let Some(i) = self.slots.iter().position(|s| s.index == fan) {
                     self.release(smc, i, false);
                 }
             }
             Request::ReleaseAll => {
                 for i in 0..self.slots.len() {
+                    self.slots[i].curve = None;
                     self.release(smc, i, false);
                 }
             }
@@ -280,7 +337,16 @@ impl Controller {
             for slot in &mut self.slots {
                 slot.actual = snap.fans.iter().find(|f| f.index == slot.index).and_then(|f| f.actual);
             }
+            self.hottest = hottest_guarded(snap);
             self.guard(smc, snap);
+            if self.guard.is_none() {
+                self.follow_curves(smc, now);
+            } else {
+                // Curves ease down from the moment the guard lets go, not from before it held.
+                for slot in &mut self.slots {
+                    slot.curve_at = now;
+                }
+            }
         }
         for i in 0..self.slots.len() {
             let slot = &self.slots[i];
@@ -311,9 +377,10 @@ impl Controller {
                     self.slots[i].last_try = now;
                     if hand_back_once(smc, self.slots[i].mode, &[0, 3]).is_ok() {
                         self.slots[i].state = FanControl::System;
+                        self.slots[i].curve = None;
                     }
                 }
-                FanControl::Held { target } => {
+                FanControl::Held { target } | FanControl::Following { target } => {
                     let mode =
                         snapshot.and_then(|s| s.fans.iter().find(|f| f.index == slot.index)).and_then(|f| f.mode);
                     let taken_back = mode.is_some_and(|m| m != FanMode::Manual);
@@ -358,7 +425,7 @@ impl Controller {
         // While the guard acts, fans stay at their maximum.
         let rpm = if self.guard.is_some() { slot.max.floor() } else { slot.clamp(rpm) };
         match slot.state {
-            FanControl::Held { .. } => self.hold_at(smc, i, rpm),
+            FanControl::Held { .. } | FanControl::Following { .. } => self.hold_at(smc, i, rpm),
             FanControl::Taking { .. } => slot.state = FanControl::Taking { target: rpm },
             FanControl::NotBack => {}
             FanControl::System | FanControl::Failed(_) => {
@@ -420,8 +487,41 @@ impl Controller {
 
     fn hold_at<S: SmcIo>(&mut self, smc: &S, i: usize, rpm: f64) {
         match write_f32(smc, self.slots[i].target, rpm) {
-            Ok(()) => self.slots[i].state = FanControl::Held { target: rpm },
+            Ok(()) => {
+                let slot = &mut self.slots[i];
+                slot.state = if slot.curve.is_some() {
+                    FanControl::Following { target: rpm }
+                } else {
+                    FanControl::Held { target: rpm }
+                };
+            }
             Err(e) => self.give_up(smc, i, e.into()),
+        }
+    }
+
+    /// The fan goes back to a fixed target (or to the system) rather than its curve.
+    fn stop_following(&mut self, fan: u8) {
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.index == fan) {
+            slot.curve = None;
+        }
+    }
+
+    /// Sets each fan that follows a curve to what the curve asks for now: up at once, down by at
+    /// most [`CURVE_EASE_RPM_PER_S`], and only changes of [`CURVE_MIN_CHANGE`] or more, or the
+    /// step that reaches the fan's minimum or maximum.
+    fn follow_curves<S: SmcIo>(&mut self, smc: &S, now: Instant) {
+        for i in 0..self.slots.len() {
+            let slot = &mut self.slots[i];
+            let FanControl::Following { target } = slot.state else { continue };
+            let Some(wanted) = slot.curve_rpm(self.hottest) else { continue };
+            let elapsed = now.saturating_duration_since(slot.curve_at).as_secs_f64();
+            slot.curve_at = now;
+            let next = if wanted >= target { wanted } else { wanted.max(target - CURVE_EASE_RPM_PER_S * elapsed) };
+            let next = slot.clamp(next);
+            let at_an_end = next <= slot.min.ceil() || next >= slot.max.floor();
+            if next != target && ((next - target).abs() >= CURVE_MIN_CHANGE || at_an_end) {
+                self.hold_at(smc, i, next);
+            }
         }
     }
 
@@ -433,6 +533,7 @@ impl Controller {
             Ok(_) => FanControl::Failed(why),
             Err(_) => self.not_back(smc, i),
         };
+        self.slots[i].curve = None;
     }
 
     /// A fan whose mode would not go back stays manual at the last target anemo wrote: make that
@@ -449,12 +550,16 @@ impl Controller {
     fn release<S: SmcIo>(&mut self, smc: &S, i: usize, wait: bool) -> bool {
         let slot = &mut self.slots[i];
         match slot.state {
-            FanControl::Held { .. } | FanControl::Taking { .. } | FanControl::NotBack => {
+            FanControl::Held { .. }
+            | FanControl::Following { .. }
+            | FanControl::Taking { .. }
+            | FanControl::NotBack => {
                 let quick = slot.state == FanControl::NotBack && !wait;
                 let tried =
                     if quick { hand_back_once(smc, slot.mode, &[0, 3]) } else { hand_back(smc, slot.mode, &[0, 3]) };
                 if tried.is_ok() {
                     self.slots[i].state = FanControl::System;
+                    self.slots[i].curve = None;
                     true
                 } else {
                     self.slots[i].state = self.not_back(smc, i);
@@ -489,7 +594,9 @@ impl Controller {
             for i in 0..self.slots.len() {
                 let max = self.slots[i].max.floor();
                 match self.slots[i].state {
-                    FanControl::Held { target } if target < max => self.hold_at(smc, i, max),
+                    FanControl::Held { target } | FanControl::Following { target } if target < max => {
+                        self.hold_at(smc, i, max)
+                    }
                     FanControl::Taking { .. } => self.slots[i].state = FanControl::Taking { target: max },
                     FanControl::NotBack => {
                         let _ = write_f32(smc, self.slots[i].target, max);

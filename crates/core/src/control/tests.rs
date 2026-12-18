@@ -482,3 +482,110 @@ fn an_unlock_that_will_not_go_back_is_tried_once_a_second_and_said() {
     assert!(!r.control.status().unlock_not_back);
     assert_eq!(r.smc.u8_of("Ftst"), Some(0));
 }
+
+fn following(target: f64) -> FanControl {
+    FanControl::Following { target }
+}
+
+fn follow(fan: u8, preset: crate::curve::Preset) -> Request {
+    Request::Follow { fan, curve: preset.curve() }
+}
+
+#[test]
+fn a_fan_follows_its_curve_from_the_hottest_cpu_or_gpu_sensor() {
+    use crate::curve::Preset;
+    let mut r = rig(FakeSmc::m3_pro());
+    // The hottest is Tp0c at 87.8 °C: Balanced asks for 0.6 + 0.4 * 12.8 / 15 of the range.
+    r.request(follow(0, Preset::Balanced), 0);
+    let fraction: f64 = 0.6 + 0.4 * 12.8 / 15.0;
+    let rpm = (1350.0 + fraction * (5349.0 - 1350.0)).round();
+    assert_eq!(r.fan(0), following(rpm));
+    assert_eq!(r.smc.u8_of("F0Md"), Some(1));
+    assert_eq!(r.smc.flt_of("F0Tg"), Some(rpm as f32));
+}
+
+#[test]
+fn a_curve_speeds_up_at_once_and_eases_down() {
+    use crate::curve::Preset;
+    let mut r = rig(FakeSmc::m3_pro());
+    for k in ["Tp0a", "Tp0b", "Tp0c", "Te05", "Te0H", "Tg0U", "Tg0V"] {
+        r.smc.set_flt(k, 50.0);
+    }
+    r.tick(0);
+    r.request(follow(0, Preset::Balanced), 0);
+    // 50 °C on Balanced: 0.25 * 5 / 15 of the range.
+    let low = (1350.0f64 + 0.25 * 5.0 / 15.0 * 3999.0).round();
+    assert_eq!(r.fan(0), following(low));
+    r.smc.set_flt("Tp0a", 90.0);
+    r.tick(1000);
+    assert_eq!(r.fan(0), following(5349.0), "up at once");
+    r.smc.set_flt("Tp0a", 50.0);
+    r.tick(2000);
+    assert_eq!(r.fan(0), following(5299.0), "down by 50 rpm a second");
+    r.tick(12_000);
+    assert_eq!(r.fan(0), following(4799.0));
+    r.tick(200_000);
+    assert_eq!(r.fan(0), following(low), "and settles on the curve");
+}
+
+#[test]
+fn small_wobbles_are_not_written() {
+    use crate::curve::Preset;
+    let mut r = rig(FakeSmc::m3_pro());
+    r.request(follow(0, Preset::Balanced), 0);
+    let writes = r.smc.writes().len();
+    // 87.8 → 87.9 °C moves Balanced's target by about 11 rpm.
+    r.smc.set_flt("Tp0c", 87.9);
+    r.tick(1000);
+    assert_eq!(r.smc.writes().len(), writes);
+}
+
+#[test]
+fn a_hold_or_a_step_ends_following_and_release_hands_back() {
+    use crate::curve::Preset;
+    let mut r = rig(FakeSmc::m3_pro());
+    r.request(follow(0, Preset::Cool), 0);
+    assert!(matches!(r.fan(0), FanControl::Following { .. }));
+    r.request(hold(0, 2000.0), 10);
+    assert_eq!(r.fan(0), held(2000.0));
+    r.tick(1000);
+    assert_eq!(r.fan(0), held(2000.0), "no curve moves it any more");
+    r.request(follow(0, Preset::Cool), 1100);
+    r.request(Request::Step { fan: 0, by: 100.0 }, 1200);
+    assert!(matches!(r.fan(0), FanControl::Held { .. }));
+    r.request(follow(0, Preset::Cool), 1300);
+    r.request(Request::Release { fan: 0 }, 1400);
+    assert_eq!(r.fan(0), FanControl::System);
+    r.tick(2000);
+    assert_eq!(r.fan(0), FanControl::System, "not taken again by the old curve");
+}
+
+#[test]
+fn the_guard_overrides_a_curve_then_lets_it_ease_back() {
+    use crate::curve::Preset;
+    let mut r = rig(FakeSmc::m3_pro());
+    r.request(follow(1, Preset::Quiet), 0);
+    let quiet = match r.fan(1) {
+        FanControl::Following { target } => target,
+        other => panic!("{other:?}"),
+    };
+    assert!(quiet < 5777.0);
+    r.smc.set_flt("Tp0b", 96.0);
+    r.tick(1000);
+    assert_eq!(r.fan(1), following(5777.0));
+    r.smc.set_flt("Tp0b", 83.8);
+    r.tick(2000);
+    assert_eq!(r.control.status().guard, None);
+    assert_eq!(r.fan(1), following(5727.0), "eases down from max once it cooled");
+}
+
+#[test]
+fn a_new_curve_takes_effect_at_once_even_down() {
+    use crate::curve::Preset;
+    let mut r = rig(FakeSmc::m3_pro());
+    r.request(follow(0, Preset::Cool), 0);
+    let cool = r.fan(0).target().unwrap();
+    r.request(follow(0, Preset::Quiet), 10);
+    let quiet = r.fan(0).target().unwrap();
+    assert!(quiet < cool - 500.0, "{quiet} vs {cool}");
+}
