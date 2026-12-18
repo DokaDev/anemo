@@ -1,0 +1,15 @@
+[package]
+name = "anemo-core"
+description = "The UI-free core of anemo: the Apple SMC, temperature sensors and fans"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# smc::fake::FakeSmc, a scripted SMC for the tests of this crate and of the TUI.
+test-util = []
+
+[lints]
+workspace = true

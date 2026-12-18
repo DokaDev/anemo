@@ -1,0 +1,25 @@
+[package]
+name = "anemo-tui"
+description = "The anemo binary: fans and temperatures of your Mac, in the terminal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "anemo"
+path = "src/main.rs"
+
+[dependencies]
+anemo-core.workspace = true
+crossterm.workspace = true
+futures-util.workspace = true
+ratatui.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+anemo-core = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

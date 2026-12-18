@@ -1,0 +1,205 @@
+//! Sampling: the sensors and fans found once at start, then read together as a [`Snapshot`],
+//! with sensors that stopped changing marked stale. Some core sensors hold a fixed value while
+//! their cluster idles; a fixed value for [`STALE_AFTER`] leaves the group's figures.
+
+#[cfg(test)]
+mod tests;
+
+use std::time::{Duration, Instant};
+
+use crate::fan::{FanMode, FanReading};
+use crate::sensor::{self, Group};
+use crate::smc::{Key, KeyInfo, SmcError, SmcIo};
+use crate::value;
+
+/// How long a sensor may read exactly the same value before it counts as stale.
+pub const STALE_AFTER: Duration = Duration::from_secs(30);
+
+const FNUM: Key = Key::from_static("FNum");
+/// More fans than this is not a Mac: a misread `FNum`.
+const MAX_FANS: u8 = 10;
+
+/// A temperature sensor found on this Mac.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SensorDef {
+    pub key: Key,
+    pub group: Group,
+    info: KeyInfo,
+}
+
+/// A key of a fan, with its info.
+type Field = Option<(Key, KeyInfo)>;
+
+struct FanDef {
+    index: u8,
+    actual: Field,
+    target: Field,
+    mode: Field,
+    min: Option<f64>,
+    max: Option<f64>,
+}
+
+/// The last value of a sensor and when it first read that value.
+#[derive(Clone, Copy)]
+struct Seen {
+    value: Option<f64>,
+    since: Instant,
+}
+
+pub struct Sampler<S> {
+    smc: S,
+    fans: Vec<FanDef>,
+    sensors: Vec<SensorDef>,
+    seen: Vec<Option<Seen>>,
+}
+
+impl<S: SmcIo> Sampler<S> {
+    /// Finds the fans (`FNum`) and every temperature sensor (see `sensor::classify`) the SMC
+    /// has. A key that cannot be read is skipped; only failing to list the keys is an error.
+    pub fn discover(smc: S) -> Result<Sampler<S>, SmcError> {
+        let count = smc.key_count()?;
+        let mut sensors = Vec::new();
+        for index in 0..count {
+            let Ok(key) = smc.key_at(index) else { continue };
+            let Some(group) = sensor::classify(key) else { continue };
+            let Ok(info) = smc.key_info(key) else { continue };
+            if value::is_numeric(info.ty, info.size) {
+                sensors.push(SensorDef { key, group, info });
+            }
+        }
+        sensors.sort_by_key(|s| (s.group, s.key));
+        let fan_count = match smc.read(FNUM) {
+            Ok((info, bytes)) => value::decode(info.ty, &bytes).map_or(0, |n| n.clamp(0.0, f64::from(MAX_FANS)) as u8),
+            Err(e) if e.is_missing_key() => 0,
+            Err(e) => return Err(e),
+        };
+        let fans = (0..fan_count).map(|n| FanDef::find(&smc, n)).collect();
+        let seen = vec![None; sensors.len()];
+        Ok(Sampler { smc, fans, sensors, seen })
+    }
+
+    pub fn sensors(&self) -> &[SensorDef] {
+        &self.sensors
+    }
+
+    pub fn fan_count(&self) -> usize {
+        self.fans.len()
+    }
+
+    /// Reads every fan and sensor once. `now` is when, for staleness.
+    pub fn sample(&mut self, now: Instant) -> Snapshot {
+        let fans = self.fans.iter().map(|fan| fan.read(&self.smc)).collect();
+        let mut sensors = Vec::with_capacity(self.sensors.len());
+        for (def, seen) in self.sensors.iter().zip(self.seen.iter_mut()) {
+            let celsius = self
+                .smc
+                .read_with(def.key, def.info)
+                .ok()
+                .and_then(|b| value::decode(def.info.ty, &b))
+                .filter(|c| sensor::plausible(*c));
+            let since = match seen {
+                Some(s) if s.value == celsius => s.since,
+                _ => {
+                    *seen = Some(Seen { value: celsius, since: now });
+                    now
+                }
+            };
+            let stale = celsius.is_some() && now.saturating_duration_since(since) >= STALE_AFTER;
+            sensors.push(SensorReading { key: def.key, group: def.group, celsius, stale });
+        }
+        Snapshot { fans, sensors }
+    }
+}
+
+impl FanDef {
+    fn find<S: SmcIo>(smc: &S, index: u8) -> FanDef {
+        let field = |name: &str| {
+            let key = Key::fan(index, name)?;
+            smc.key_info(key).ok().map(|info| (key, info))
+        };
+        let number = |name: &str| read_number(smc, field(name));
+        FanDef {
+            index,
+            actual: field("Ac"),
+            target: field("Tg"),
+            mode: field("Md"),
+            min: number("Mn"),
+            max: number("Mx"),
+        }
+    }
+
+    fn read<S: SmcIo>(&self, smc: &S) -> FanReading {
+        FanReading {
+            index: self.index,
+            actual: read_number(smc, self.actual),
+            target: read_number(smc, self.target),
+            min: self.min,
+            max: self.max,
+            mode: read_number(smc, self.mode).map(|m| FanMode::from_raw(m as u8)),
+        }
+    }
+}
+
+fn read_number<S: SmcIo>(smc: &S, field: Field) -> Option<f64> {
+    let (key, info) = field?;
+    value::decode(info.ty, &smc.read_with(key, info).ok()?)
+}
+
+/// Every fan and sensor at one moment.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Snapshot {
+    pub fans: Vec<FanReading>,
+    /// In group order, then by key.
+    pub sensors: Vec<SensorReading>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SensorReading {
+    pub key: Key,
+    pub group: Group,
+    /// `None` when unreadable or not a plausible temperature.
+    pub celsius: Option<f64>,
+    /// It has read exactly this value for [`STALE_AFTER`] or longer.
+    pub stale: bool,
+}
+
+impl SensorReading {
+    /// The temperature, when it is one and is not stale.
+    pub fn live(&self) -> Option<f64> {
+        if self.stale { None } else { self.celsius }
+    }
+}
+
+/// A group's figures over its live sensors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GroupSummary {
+    pub group: Group,
+    pub max: Option<f64>,
+    /// The sensor that reads `max`.
+    pub hottest: Option<Key>,
+    pub avg: Option<f64>,
+    /// Sensors with a live reading, of `total` in the group.
+    pub live: usize,
+    pub total: usize,
+}
+
+impl Snapshot {
+    pub fn summary(&self, group: Group) -> GroupSummary {
+        let mut summary = GroupSummary { group, max: None, hottest: None, avg: None, live: 0, total: 0 };
+        let mut sum = 0.0;
+        for s in self.sensors.iter().filter(|s| s.group == group) {
+            summary.total += 1;
+            let Some(c) = s.live() else { continue };
+            summary.live += 1;
+            sum += c;
+            if summary.max.is_none_or(|m| c > m) {
+                summary.max = Some(c);
+                summary.hottest = Some(s.key);
+            }
+        }
+        if summary.live > 0 {
+            summary.avg = Some(sum / summary.live as f64);
+        }
+        summary
+    }
+}
