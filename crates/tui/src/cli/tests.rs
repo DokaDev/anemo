@@ -7,7 +7,7 @@ fn parse_str(args: &[&str]) -> Parsed {
 }
 
 fn interval(secs: f64) -> Parsed {
-    Parsed::Run(Opts { interval: Duration::from_secs_f64(secs) })
+    Parsed::Run(Opts { interval: Duration::from_secs_f64(secs), icons: true })
 }
 
 #[test]
@@ -52,4 +52,12 @@ fn the_curves_file_flags_take_a_path() {
     assert_eq!(parse_str(&["--curves-read", "/tmp/c.toml"]), Parsed::CurvesRead("/tmp/c.toml".into()));
     assert_eq!(parse_str(&["--curves-write", "/tmp/c.toml"]), Parsed::CurvesWrite("/tmp/c.toml".into()));
     assert!(matches!(parse_str(&["--curves-write"]), Parsed::Fail(_)));
+}
+
+#[test]
+fn no_icons_turns_the_icons_off() {
+    assert_eq!(
+        parse(["--no-icons".to_owned(), "--interval".to_owned(), "2".to_owned()]),
+        Parsed::Run(Opts { interval: Duration::from_secs(2), icons: false })
+    );
 }

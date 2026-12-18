@@ -95,17 +95,27 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     let theme = &app.theme;
     let control = app.control();
     let not_back = control.and_then(|c| c.fans.iter().find(|(_, f)| *f == FanControl::NotBack)).map(|(i, _)| *i);
+    let icons = app.icons;
     let line = if let Some(fan) = not_back {
-        Line::styled(format!(" fan {fan} did not go back · sudo anemo --restore if it stays"), theme.error())
+        Line::styled(
+            format!(" {}fan {fan} did not go back · sudo anemo --restore if it stays", icons.alert()),
+            theme.error(),
+        )
     } else if control.is_some_and(|c| c.unlock_not_back) {
-        Line::styled(" Ftst did not go back · sudo anemo --restore if it stays", theme.error())
+        Line::styled(
+            format!(" {}Ftst did not go back · sudo anemo --restore if it stays", icons.alert()),
+            theme.error(),
+        )
     } else if let Some(guard) = control.and_then(|c| c.guard) {
         let why = match guard {
             Guard::Hot(c) => format!("{} reached", format::celsius(c)),
             Guard::Blind => "no CPU/GPU temperature".into(),
         };
         let below = format::celsius(GUARD_CELSIUS - GUARD_HYSTERESIS);
-        Line::styled(format!(" {why}: held fans at max until below {below} · a/A give them back"), theme.error())
+        Line::styled(
+            format!(" {}{why}: fans at max until below {below} · a/A give them back", icons.hot()),
+            theme.error(),
+        )
     } else if let Some(notice) = &app.notice {
         Line::styled(format!(" {notice}"), theme.manual())
     } else if let Some(fan) = app.held_elsewhere() {
@@ -117,7 +127,7 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     } else if app.page == Page::Sensors {
         Line::styled(" j/k scroll · ^d/^u ten lines · g/G ends · m mouse", theme.dim())
     } else if let Some(why) = app.read_only() {
-        Line::styled(format!(" {}", why.words()), theme.dim())
+        Line::styled(format!(" {}{}", icons.read_only(), why.words()), theme.dim())
     } else {
         let mut spans = Vec::new();
         if app.other_app {
@@ -150,10 +160,13 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
     let mut left = vec![Span::styled(" anemo ", theme.badge()), Span::raw(" ")];
     for (n, page) in Page::ALL.iter().enumerate() {
         let style = if *page == app.page { theme.heading() } else { theme.dim() };
-        left.push(Span::styled(format!(" {} {} ", n + 1, page_label(*page)), style));
+        let icon = match page {
+            Page::Overview => app.icons.overview(),
+            Page::Sensors => app.icons.sensors(),
+            Page::Curve => app.icons.curve(),
+        };
+        left.push(Span::styled(format!(" {} {icon}{} ", n + 1, page_label(*page)), style));
     }
-    left.push(Span::styled(format!("  {machine}"), theme.text()));
-    let left = Line::from(left);
     let right = Line::from(vec![
         Span::styled(
             format!("every {} · last {} · ", format::interval(app.interval), format::span(app.window())),
@@ -164,6 +177,15 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
     ]);
     let right_w = (right.width() as u16).min(area.width);
     let [left_area, right_area] = Layout::horizontal([Constraint::Min(0), Constraint::Length(right_w)]).areas(area);
+    // The machine whole or not at all, with its icon only when that fits too: never a stub of
+    // it, nor an icon whose space is cut against the right part.
+    let room = usize::from(left_area.width).saturating_sub(left.iter().map(Span::width).sum());
+    let with_icon = format!("  {}{machine}", app.icons.machine());
+    let plain = format!("  {machine}");
+    if let Some(text) = [with_icon, plain].into_iter().find(|t| Line::raw(t.as_str()).width() <= room) {
+        left.push(Span::styled(text, theme.text()));
+    }
+    let left = Line::from(left);
     frame.render_widget(Paragraph::new(left), left_area);
     frame.render_widget(Paragraph::new(right), right_area);
 }

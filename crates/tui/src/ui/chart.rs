@@ -73,7 +73,8 @@ pub fn fan_speeds(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot)
         .collect();
     let (lo, hi) = rpm_bounds(values(&series));
     let labels = [lo, (lo + hi) / 2.0, hi].map(format::kilo).to_vec();
-    draw(frame, area, &app.theme, "Fan rpm", &series, (lo, hi), labels, app.window());
+    let title = format!("{}Fan rpm", app.icons.fan_chart());
+    draw(frame, area, &app.theme, &title, &series, (lo, hi), labels, app.window());
 }
 
 pub fn temperatures(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
@@ -93,7 +94,8 @@ pub fn temperatures(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapsho
         .collect();
     let (lo, hi) = temperature_bounds(values(&series));
     let labels = [lo, (lo + hi) / 2.0, hi].map(|v| format!("{v:.0}°")).to_vec();
-    draw(frame, area, &app.theme, "Hottest °C", &series, (lo, hi), labels, app.window());
+    let title = format!("{}Hottest °C", app.icons.hottest());
+    draw(frame, area, &app.theme, &title, &series, (lo, hi), labels, app.window());
 }
 
 /// The y range for fan speeds: the window's data with 300 rpm of room, in steps of 500, at

@@ -14,6 +14,7 @@ use ratatui::style::Color;
 
 use super::render;
 use crate::app::{App, MOUSE_OFF, MOUSE_ON, Page, ReadOnly};
+use crate::icons::Icons;
 use crate::slider::Slides;
 use crate::spin::FRAME;
 use crate::theme::{Depth, Theme};
@@ -119,11 +120,11 @@ fn the_sensors_page_shows_every_sensor_by_group() {
         &screen,
         &[
             " Sensors · 12 ",
-            "CPU · P cores · 3 · max 87.8°",
-            "Tp0c 87.8",
-            "Other · 2 · max 47.6°",
-            "TaXX —",
-            "g/G ends",
+            "CPU · P cores · 3 sensors · avg 82.5° · max 87.8°",
+            "Tp0c ▇  87.8°",
+            "Other · 2 sensors",
+            "TaXX       — ",
+            "j/k scroll",
         ],
     );
     assert_hides(&screen, &[" Fans ", "Fan rpm"]);
@@ -134,7 +135,7 @@ fn tab_moves_between_the_pages() {
     let mut app = app();
     press(&mut app, KeyCode::Tab);
     assert_eq!(app.page, Page::Sensors);
-    assert_shows(&draw(&app, 140, 45), &["Tp0c 87.8"]);
+    assert_shows(&draw(&app, 140, 45), &["Tp0c ▇  87.8°"]);
     press(&mut app, KeyCode::Tab);
     assert_eq!(app.page, Page::Curve);
     press(&mut app, KeyCode::BackTab);
@@ -210,7 +211,7 @@ fn the_sensor_list_scrolls_to_its_end() {
     let before = draw(&app, 140, 10);
     assert_hides(&before, &["TaLP"]);
     press(&mut app, KeyCode::Char('G'));
-    assert_shows(&draw(&app, 140, 10), &["TaLP 47.6"]);
+    assert_shows(&draw(&app, 140, 10), &["TaLP ▃  47.6°"]);
     press(&mut app, KeyCode::Char('g'));
     assert_hides(&draw(&app, 140, 10), &["TaLP"]);
 }
@@ -233,8 +234,8 @@ fn a_held_value_is_marked_and_left_out_of_the_figures() {
     assert_shows(&draw(&app, 140, 45), &[" 0/3"]);
     press(&mut app, KeyCode::Char('2'));
     let sensors = draw(&app, 140, 45);
-    assert_shows(&sensors, &["Tp0c 87.8~", "CPU · P cores · 3"]);
-    assert_hides(&sensors, &["CPU · P cores · 3 · max"]);
+    assert_shows(&sensors, &["Tp0c ▇  87.8~", "CPU · P cores · 3 sensors"]);
+    assert_hides(&sensors, &["CPU · P cores · 3 sensors · avg"]);
 }
 
 #[test]
@@ -314,9 +315,9 @@ fn a_fan_anemo_could_not_hold_says_why_before_anything_else() {
 #[test]
 fn a_tripped_guard_takes_the_status_line() {
     let app = with_control(app(), vec![(0, FanControl::Held { target: 5349.0 })], Some(Guard::Hot(96.5)));
-    assert_shows(&draw(&app, 160, 45), &["96.5° reached: held fans at max until below 90.0° · a/A give them back"]);
+    assert_shows(&draw(&app, 160, 45), &["96.5° reached: fans at max until below 90.0° · a/A give them back"]);
     let blind = with_control(self::app(), vec![(0, FanControl::Held { target: 5349.0 })], Some(Guard::Blind));
-    assert_shows(&draw(&blind, 160, 45), &["no CPU/GPU temperature: held fans at max until below 90.0°"]);
+    assert_shows(&draw(&blind, 160, 45), &["no CPU/GPU temperature: fans at max until below 90.0°"]);
 }
 
 #[test]
@@ -377,7 +378,10 @@ fn on_80_columns_the_status_line_keeps_its_action() {
     let smc = FakeSmc::m3_pro();
     smc.set_u8("F0Md", 1);
     assert_shows(&draw(&app_from(smc, &[Duration::ZERO]), 80, 24), &["killed anemo? sudo anemo --restore"]);
-    let blind = with_control(app(), vec![(0, FanControl::Held { target: 5349.0 })], Some(Guard::Blind));
+    let mut blind = with_control(app(), vec![(0, FanControl::Held { target: 5349.0 })], Some(Guard::Blind));
+    assert_shows(&draw(&blind, 80, 24), &["a/A give them back"]);
+    // With icons too.
+    blind.icons = Icons::NERD;
     assert_shows(&draw(&blind, 80, 24), &["a/A give them back"]);
 }
 
@@ -1045,4 +1049,120 @@ fn the_sensors_page_says_what_m_did() {
     assert_shows(&draw(&app, 140, 45), &["j/k scroll"]);
     press(&mut app, KeyCode::Char('m'));
     assert_shows(&draw(&app, 140, 45), &[MOUSE_OFF]);
+}
+
+#[test]
+fn the_sensors_page_gives_each_group_room() {
+    let mut app = app();
+    press(&mut app, KeyCode::Char('2'));
+    let screen = draw(&app, 140, 45);
+    let rows: Vec<&str> = screen.lines().collect();
+    let heading = rows.iter().position(|r| r.contains("CPU · E cores")).unwrap();
+    // A blank line before each group but the first, a space inside the border, a rule to the edge.
+    assert!(rows[heading - 1].trim_matches(|c| c == '│' || c == ' ').is_empty(), "{screen}");
+    assert!(rows[heading].starts_with("│ CPU · E cores"), "{}", rows[heading]);
+    assert!(rows[heading].trim_end_matches('│').trim_end().ends_with('─'), "{}", rows[heading]);
+    // Cells stand apart.
+    let cells = rows.iter().find(|r| r.contains("Tp0a")).unwrap();
+    assert!(cells.contains("°   Tp0"), "{cells}");
+}
+
+#[test]
+fn with_icons_the_pages_panels_groups_and_states_carry_them() {
+    let mut app = app();
+    app.icons = Icons::NERD;
+    let screen = draw(&app, 140, 45);
+    assert_shows(
+        &screen,
+        &[
+            "\u{F056E} Overview",
+            "\u{F050F} Sensors",
+            "\u{F0C50} Curve",
+            "\u{F0035} Mac15,7",
+            "\u{F0210} Fans",
+            "\u{F171D} auto",
+            "\u{F050F} Temperatures",
+            "\u{F0EE0} CPU · P cores",
+            "\u{F07B1} Fan rpm",
+            "\u{F0E03} Hottest °C",
+            "\u{F0341} read-only",
+        ],
+    );
+    press(&mut app, KeyCode::Char('2'));
+    assert_shows(&draw(&app, 140, 45), &["\u{F050F} Sensors · 12", "\u{F02CA} SSD · 1 sensor"]);
+    press(&mut app, KeyCode::Char('m'));
+    assert_eq!(app.notice.as_deref(), Some(format!("\u{F037D} {MOUSE_OFF}").as_str()));
+}
+
+#[test]
+fn without_icons_nothing_from_the_icon_font_is_drawn() {
+    let mut app = app();
+    for page in ['1', '2', '3'] {
+        press(&mut app, KeyCode::Char(page));
+        let screen = draw(&app, 140, 45);
+        assert!(!screen.chars().any(|c| ('\u{F0000}'..='\u{F1AF0}').contains(&c)), "page {page}:\n{screen}");
+    }
+}
+
+#[test]
+fn with_icons_each_fan_state_carries_its_own() {
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("F0Md", 1);
+    smc.set_u8("F1Md", 1);
+    let mut held = app_from(smc, &[Duration::ZERO]);
+    held.icons = Icons::NERD;
+    let held = with_control(
+        held,
+        vec![(0, FanControl::Held { target: 2000.0 }), (1, FanControl::Following { target: 2100.0 })],
+        None,
+    );
+    assert_shows(&draw(&held, 140, 45), &["\u{F033E} held", "\u{F0C50} curve"]);
+
+    let mut taking = app();
+    taking.icons = Icons::NERD;
+    // Fan 1 held by anemo but reading automatic: the system took it back, anemo takes it again.
+    let taking = with_control(
+        taking,
+        vec![(0, FanControl::Taking { target: 2000.0 }), (1, FanControl::Held { target: 2000.0 })],
+        None,
+    );
+    assert_shows(&draw(&taking, 140, 45), &["\u{F051F} taking", "\u{F051F} retaking"]);
+
+    let mut not_back = app();
+    not_back.icons = Icons::NERD;
+    let not_back = with_control(not_back, vec![(0, FanControl::NotBack)], None);
+    assert_shows(&draw(&not_back, 140, 45), &["\u{F0026} NOT BACK", "\u{F0026} fan 0 did not go back"]);
+
+    let mut hot = app();
+    hot.icons = Icons::NERD;
+    let hot = with_control(hot, vec![(0, FanControl::Held { target: 5349.0 })], Some(Guard::Hot(96.5)));
+    assert_shows(&draw(&hot, 140, 45), &["\u{F0238} 96.5° reached"]);
+}
+
+#[test]
+fn with_icons_the_read_only_notice_keeps_its_icon() {
+    let mut app = app();
+    app.icons = Icons::NERD;
+    press(&mut app, KeyCode::Char('+'));
+    assert_eq!(app.notice.as_deref(), Some(format!("\u{F0341} {}", ReadOnly::NotRoot.words()).as_str()));
+}
+
+#[test]
+fn with_icons_80_columns_cut_nothing_in_half() {
+    let mut app = with_control(app(), vec![(0, FanControl::System), (1, FanControl::System)], None);
+    app.icons = Icons::NERD;
+    // The header shows the machine whole, or not at all.
+    for (interval, window_presses) in [(1.0, 0), (1.0, 1), (2.5, 0), (0.25, 0)] {
+        let mut app = App::new(machine(), Duration::from_secs_f64(interval), Theme::new(Depth::TrueColor));
+        app.icons = Icons::NERD;
+        for _ in 0..window_presses {
+            press(&mut app, KeyCode::Char('w'));
+        }
+        let header = draw(&app, 80, 24).lines().next().unwrap().to_owned();
+        assert!(header.contains("Mac15,7 · Apple M3 Pro") || !header.contains('M'), "{header}");
+        assert!(!header.contains("\u{F0035} every"), "{header}");
+    }
+    // The curve page's legend keeps its last entry.
+    press(&mut app, KeyCode::Char('3'));
+    assert_shows(&draw(&app, 80, 24), &["│ now"]);
 }

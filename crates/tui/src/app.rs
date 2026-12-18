@@ -22,6 +22,7 @@ use ratatui::layout::Rect;
 use crate::config::Curves;
 use crate::device::Message;
 use crate::format;
+use crate::icons::Icons;
 use crate::slider::{Slider, Slides, shared_range};
 use crate::spin::Spin;
 use crate::theme::Theme;
@@ -127,6 +128,8 @@ pub struct App {
     drag: Option<Drag>,
     /// anemo takes the mouse: a bar can be dragged. Off, the terminal selects text as usual.
     pub mouse: bool,
+    /// Nerd Font icons, or none (the default; `main` turns them on).
+    pub icons: Icons,
 }
 
 /// A bar held down with the mouse.
@@ -168,6 +171,7 @@ impl App {
             sliders: RefCell::new(Vec::new()),
             drag: None,
             mouse: true,
+            icons: Icons::NONE,
         }
     }
 
@@ -379,6 +383,11 @@ impl App {
         targets.iter().all(|t| (t - first).abs() < 1.0).then_some(first)
     }
 
+    /// Why anemo only reads, as a notice.
+    fn read_only_words(&self, why: ReadOnly) -> String {
+        format!("{}{}", self.icons.read_only(), why.words())
+    }
+
     /// Whether anemo is taking any fan.
     pub fn taking_any(&self) -> bool {
         let Some(snapshot) = &self.snapshot else { return false };
@@ -440,7 +449,7 @@ impl App {
                     return None;
                 }
                 if let Some(why) = self.read_only() {
-                    self.notice = Some(why.words().into());
+                    self.notice = Some(self.read_only_words(why));
                     return None;
                 }
                 self.drag = Some(Drag { slider, last: None });
@@ -505,7 +514,8 @@ impl App {
             KeyCode::Char('m') => {
                 self.mouse = !self.mouse;
                 self.drag = None;
-                self.notice = Some(if self.mouse { MOUSE_ON } else { MOUSE_OFF }.into());
+                let words = if self.mouse { MOUSE_ON } else { MOUSE_OFF };
+                self.notice = Some(format!("{}{words}", self.icons.mouse()));
             }
             _ if self.page == Page::Sensors => self.scroll_sensors(key.code, ctrl),
             _ if self.page == Page::Curve => return self.curve_key(key.code),
@@ -573,7 +583,7 @@ impl App {
             }
             KeyCode::Enter | KeyCode::Char('f') => {
                 if let Some(why) = self.read_only() {
-                    self.notice = Some(why.words().into());
+                    self.notice = Some(self.read_only_words(why));
                     return None;
                 }
                 self.curves.fan_mut(fan).follow = true;
@@ -628,7 +638,7 @@ impl App {
     /// by hand no longer follows its curve as anemo starts either.
     fn manual(&mut self, request: Request) -> Option<Request> {
         if let Some(why) = self.read_only() {
-            self.notice = Some(why.words().into());
+            self.notice = Some(self.read_only_words(why));
             return None;
         }
         match request {

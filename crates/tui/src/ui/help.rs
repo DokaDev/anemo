@@ -46,7 +46,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) -> Rect {
     let height = (lines.len() as u16 + 2).min(area.height);
     let popup = Rect { x: area.x + (area.width - width) / 2, y: area.y + (area.height - height) / 2, width, height };
     frame.render_widget(Clear, popup);
-    frame.render_widget(Paragraph::new(lines).block(panel(theme, "Keys")), popup);
+    frame.render_widget(Paragraph::new(lines).block(panel(theme, format!("{}Keys", app.icons.keys()))), popup);
     popup
 }
 

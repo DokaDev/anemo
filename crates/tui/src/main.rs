@@ -16,6 +16,7 @@ mod cli;
 mod config;
 mod device;
 mod format;
+mod icons;
 mod slider;
 mod spin;
 mod theme;
@@ -50,6 +51,7 @@ use tokio::time::{self, MissedTickBehavior};
 use crate::app::{App, ReadOnly};
 use crate::cli::Parsed;
 use crate::device::{Command, Device, Message};
+use crate::icons::Icons;
 use crate::theme::{Depth, Theme};
 
 /// SIGCONT on macOS: the process was stopped and goes on, so the screen needs drawing again.
@@ -95,6 +97,7 @@ fn main() -> ExitCode {
     };
     let other_app = system::running(OTHER_FAN_APP) == Some(true);
     let mut app = App::new(Machine::detect(), opts.interval, Theme::new(Depth::detect()));
+    app.icons = if opts.icons { Icons::NERD } else { Icons::NONE };
     app.set_control(control.as_ref().map(Controller::status).map_err(|r| *r), other_app);
     let mut curves_file = config::path();
     if let Some(path) = &curves_file {

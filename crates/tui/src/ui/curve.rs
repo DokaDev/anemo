@@ -66,7 +66,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         Dataset::default().marker(Marker::Dot).graph_type(GraphType::Scatter).style(heat).data(&now_dot),
     ];
     let preset = preset_of(curve).map_or_else(|| "custom".to_owned(), |p| format!("{p:?}"));
-    let title = vec![
+    let mut title = vec![
         Span::styled(format!(" Fan {index} curve "), theme.title()),
         Span::styled(format!("· {preset} "), theme.dim()),
         Span::styled(" ● ", Style::new().fg(theme.rgb(YELLOW))),
@@ -74,6 +74,12 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         Span::styled(" │ ", heat),
         Span::styled("now ", theme.dim()),
     ];
+    // The icon only when the whole legend still fits inside the corners.
+    let icon = app.icons.curve();
+    let room = usize::from(chart_area.width).saturating_sub(2);
+    if !icon.is_empty() && Line::from(title.clone()).width() + Line::raw(icon).width() <= room {
+        title[0] = Span::styled(format!(" {icon}Fan {index} curve "), theme.title());
+    }
     let chart = Chart::new(datasets)
         .block(panel_titled(Line::from(title)).border_style(theme.border()))
         .style(theme.text())
@@ -147,6 +153,6 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             ),
         ]));
     }
-    let block = panel(theme, format!("Fan {index}"));
+    let block = panel(theme, format!("{}Fan {index}", app.icons.fans()));
     frame.render_widget(Paragraph::new(lines).block(block), side);
 }

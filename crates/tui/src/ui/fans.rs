@@ -25,6 +25,7 @@ use ratatui::widgets::Paragraph;
 use super::{fan_art, panel};
 use crate::app::App;
 use crate::format;
+use crate::icons::Icons;
 use crate::slider::{Slider, Slides};
 use crate::theme::Theme;
 
@@ -36,7 +37,7 @@ const PARTIAL: [&str; 8] = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"]
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
     let theme = &app.theme;
-    let block = panel(theme, "Fans");
+    let block = panel(theme, format!("{}Fans", app.icons.fans()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if snapshot.fans.is_empty() {
@@ -52,7 +53,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
         let range = fan.min.zip(fan.max).filter(|(min, max)| max > min);
         let thumb = range.and_then(|(min, max)| Some(((app.thumb(slides)? - min) / (max - min)).clamp(0.0, 1.0)));
         let selected = i == app.selected && !app.together;
-        lines.extend(fan_lines(fan, app.fan_control(fan.index), selected, thumb, width, theme));
+        lines.extend(fan_lines(fan, app.fan_control(fan.index), selected, thumb, width, app));
         if let Some((low, high)) = range {
             sliders.push((slides, low, high));
         }
@@ -97,8 +98,9 @@ fn fan_lines(
     selected: bool,
     thumb: Option<f64>,
     width: usize,
-    theme: &Theme,
+    app: &App,
 ) -> [Line<'static>; 2] {
+    let (theme, icons) = (&app.theme, app.icons);
     let speed = fan.actual.map_or_else(|| "—".to_owned(), format::rpm);
     let spinning = fan.actual.is_some_and(|a| a > 0.0);
     let (marker, name_style) = if selected { ("▸", theme.heading()) } else { (" ", theme.text()) };
@@ -111,17 +113,21 @@ fn fan_lines(
     first.push(Span::styled(" rpm", theme.dim()));
 
     let held_by_anemo = control.is_some_and(FanControl::owned);
+    let word = |icon: &str, words: &str| format!("{icon}{words}");
     let mode = match control {
-        Some(FanControl::Taking { .. }) => Span::styled("taking", theme.manual()),
-        Some(FanControl::Held { .. }) if fan.mode == Some(FanMode::Manual) => Span::styled("held", theme.manual()),
-        Some(FanControl::Following { .. }) if fan.mode == Some(FanMode::Manual) => {
-            Span::styled("curve", theme.manual())
+        Some(FanControl::Taking { .. }) => Span::styled(word(icons.taking(), "taking"), theme.manual()),
+        Some(FanControl::Held { .. }) if fan.mode == Some(FanMode::Manual) => {
+            Span::styled(word(icons.held(), "held"), theme.manual())
         }
-        Some(FanControl::Following { .. }) => Span::styled("retaking", theme.manual()),
+        Some(FanControl::Following { .. }) if fan.mode == Some(FanMode::Manual) => {
+            Span::styled(word(icons.curve(), "curve"), theme.manual())
+        }
         // The system took it back (a sleep); anemo takes it again shortly.
-        Some(FanControl::Held { .. }) => Span::styled("retaking", theme.manual()),
-        Some(FanControl::NotBack) => Span::styled("NOT BACK", theme.error()),
-        _ => mode(fan.mode, theme),
+        Some(FanControl::Following { .. } | FanControl::Held { .. }) => {
+            Span::styled(word(icons.taking(), "retaking"), theme.manual())
+        }
+        Some(FanControl::NotBack) => Span::styled(word(icons.alert(), "NOT BACK"), theme.error()),
+        _ => mode(fan.mode, icons, theme),
     };
     let range = match (fan.min, fan.max) {
         (Some(min), Some(max)) => Some(format!(" · {}–{}", format::rpm(min), format::rpm(max))),
@@ -189,9 +195,10 @@ fn together_lines(
     first.push(Span::styled(" rpm", theme.dim()));
 
     let held = app.held_together();
+    let icons = app.icons;
     let mode = match held {
-        _ if app.taking_any() => Span::styled("taking", theme.manual()),
-        Some(_) => Span::styled("held", theme.manual()),
+        _ if app.taking_any() => Span::styled(format!("{}taking", icons.taking()), theme.manual()),
+        Some(_) => Span::styled(format!("{}held", icons.held()), theme.manual()),
         None => Span::styled("together", theme.dim()),
     };
     let range = format!(" · {}–{}", format::rpm(low), format::rpm(high));
@@ -207,10 +214,10 @@ fn together_lines(
     [Line::from(first), Line::from(second)]
 }
 
-fn mode(mode: Option<FanMode>, theme: &Theme) -> Span<'static> {
+fn mode(mode: Option<FanMode>, icons: Icons, theme: &Theme) -> Span<'static> {
     match mode {
-        Some(FanMode::Auto) => Span::styled("auto", theme.dim()),
-        Some(FanMode::System) => Span::styled("system", theme.dim()),
+        Some(FanMode::Auto) => Span::styled(format!("{}auto", icons.auto()), theme.dim()),
+        Some(FanMode::System) => Span::styled(format!("{}system", icons.auto()), theme.dim()),
         Some(FanMode::Manual) => Span::styled("manual", theme.manual()),
         Some(FanMode::Other(v)) => Span::styled(format!("mode {v}"), theme.manual()),
         None => Span::styled("mode ?", theme.dim()),

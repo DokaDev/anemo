@@ -19,6 +19,7 @@ ends. A small root daemon that keeps curves running without the TUI comes next.
 - An Apple Silicon Mac (it is developed on an M3 Pro, `Mac15,7`). It does not build elsewhere.
 - Rust 1.93 (pinned in `rust-toolchain.toml`; rustup picks it up).
 - A terminal with truecolor for the full palette; others get the nearest 256 colours.
+- A [Nerd Font](https://www.nerdfonts.com) (v3) for the icons, or run with `--no-icons`.
 
 ## Run
 
@@ -27,6 +28,7 @@ cargo build --release -p anemo-tui
 ./target/release/anemo                    # read only
 sudo ./target/release/anemo               # and control the fans
 ./target/release/anemo --interval 0.5     # read every half second
+./target/release/anemo --no-icons         # for a font without Nerd Font icons
 ```
 
 | Key | |

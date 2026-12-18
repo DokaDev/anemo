@@ -7,11 +7,12 @@ use std::time::Duration;
 
 pub const USAGE: &str = "anemo: fans and temperatures of your Mac, in the terminal
 
-usage: anemo [--interval SECONDS]
+usage: anemo [--interval SECONDS] [--no-icons]
        sudo anemo           to control the fans too
        sudo anemo --restore
 
   --interval S   seconds between reads (default 1, from 0.25 to 10)
+  --no-icons     no Nerd Font icons, for a font without them
   --restore      hand every fan back to the system and exit, after anemo was killed
                  while it held one
   -h, --help     this text
@@ -20,6 +21,8 @@ usage: anemo [--interval SECONDS]
 #[derive(Debug, PartialEq)]
 pub struct Opts {
     pub interval: Duration,
+    /// Nerd Font icons beside names and states.
+    pub icons: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -38,13 +41,14 @@ pub enum Parsed {
 }
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Parsed {
-    let mut opts = Opts { interval: Duration::from_secs(1) };
+    let mut opts = Opts { interval: Duration::from_secs(1), icons: true };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Parsed::Exit(USAGE.into()),
             "-V" | "--version" => return Parsed::Exit(format!("anemo {}", env!("CARGO_PKG_VERSION"))),
             "--restore" => return Parsed::Restore,
+            "--no-icons" => opts.icons = false,
             flag @ (crate::config::READ_FLAG | crate::config::WRITE_FLAG) => {
                 let Some(path) = args.next() else { return Parsed::Fail(format!("{flag} needs a path")) };
                 let path = std::path::PathBuf::from(path);
