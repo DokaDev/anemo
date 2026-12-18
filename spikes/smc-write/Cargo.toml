@@ -1,0 +1,13 @@
+[package]
+name = "smc-write-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Spike: can a plain root process take one fan of this Mac into manual mode and give it back?"
+
+[[bin]]
+name = "smc-write"
+path = "src/main.rs"
+
+[profile.release]
+debug = false
