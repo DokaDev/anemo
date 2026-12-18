@@ -1,16 +1,17 @@
 //! The fans panel: a gauge from each fan's minimum to its maximum, its speed and mode, what
-//! anemo does with it, and which fan the fan keys act on (`▸`).
+//! anemo does with it, and which fan the fan keys act on (`▸`); below, when there is room, each
+//! fan drawn turning (`fan_art`).
 
 use anemo_core::control::FanControl;
 use anemo_core::fan::{FanMode, FanReading};
 use anemo_core::sample::Snapshot;
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::panel;
+use super::{fan_art, panel};
 use crate::app::App;
 use crate::format;
 use crate::theme::Theme;
@@ -38,7 +39,12 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
             fan_lines(fan, app.fan_control(fan.index), i == app.selected, usize::from(inner.width), theme)
         })
         .collect();
-    frame.render_widget(Paragraph::new(lines), inner);
+    let lines_h = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+    let [lines_area, art_area] = Layout::vertical([Constraint::Length(lines_h), Constraint::Min(0)]).areas(inner);
+    frame.render_widget(Paragraph::new(lines), lines_area);
+    if let Some(turning) = fan_art::render(frame, art_area, app, &snapshot.fans) {
+        app.set_spin_area(Some(turning));
+    }
 }
 
 fn fan_lines(

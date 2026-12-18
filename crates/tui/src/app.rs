@@ -7,7 +7,7 @@ mod tests;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anemo_core::control::{ControlError, ControlStatus, FanControl, Request};
 use anemo_core::curve::{self, Curve, Preset};
@@ -17,10 +17,12 @@ use anemo_core::sample::Snapshot;
 use anemo_core::sensor::Group;
 use anemo_core::system::Machine;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
 
 use crate::config::Curves;
 use crate::device::Message;
 use crate::format;
+use crate::spin::Spin;
 use crate::theme::Theme;
 
 /// Why anemo only reads.
@@ -108,6 +110,10 @@ pub struct App {
     pub curves_problem: Option<String>,
     /// The hottest CPU or GPU sensor smoothed as curves read it, for the curve page.
     smoothed: Option<f64>,
+    /// How far each fan's drawing has turned.
+    pub spin: Spin,
+    /// Where the last frame drew fans that turn, if it did: the screen must be drawn again soon.
+    spin_area: Cell<Option<Rect>>,
 }
 
 impl App {
@@ -136,6 +142,8 @@ impl App {
             curves_changed: false,
             curves_problem: None,
             smoothed: None,
+            spin: Spin::default(),
+            spin_area: Cell::new(None),
         }
     }
 
@@ -291,6 +299,28 @@ impl App {
     /// How far back the charts reach.
     pub fn window(&self) -> Duration {
         WINDOWS[self.window]
+    }
+
+    /// Turns the fans' drawings by the time since the last frame.
+    pub fn advance_spin(&mut self, now: Instant) {
+        if let Some(snapshot) = &self.snapshot {
+            self.spin.advance(now, &snapshot.fans);
+        }
+    }
+
+    /// Whether the last frame showed a fan that turns.
+    pub fn spin_drawn(&self) -> bool {
+        self.spin_area.get().is_some()
+    }
+
+    /// Where the last frame drew fans that turn, if it did.
+    pub fn spin_area(&self) -> Option<Rect> {
+        self.spin_area.get()
+    }
+
+    /// Called as a frame draws: where it drew fans that turn, or none.
+    pub fn set_spin_area(&self, area: Option<Rect>) {
+        self.spin_area.set(area);
     }
 
     /// Called by the sensor list as it draws: the last line it can start at.

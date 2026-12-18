@@ -16,6 +16,7 @@ mod cli;
 mod config;
 mod device;
 mod format;
+mod spin;
 mod theme;
 mod ui;
 
@@ -40,6 +41,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::{DefaultTerminal, Terminal};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
+use tokio::time::{self, MissedTickBehavior};
 
 use crate::app::{App, ReadOnly};
 use crate::cli::Parsed;
@@ -312,7 +314,11 @@ async fn event_loop(
     // and once more as anemo ends.
     let mut unsaved = false;
     let mut saved_at = Instant::now();
+    // While a fan drawing turns, the screen is drawn every frame; else only when something comes.
+    let mut frames = time::interval(spin::FRAME);
+    frames.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let result = loop {
+        app.advance_spin(Instant::now());
         if let Err(e) = terminal.draw(|frame| ui::render(frame, app)) {
             break Err(e);
         }
@@ -345,6 +351,7 @@ async fn event_loop(
             _ = interrupt.recv() => break Ok(()),
             _ = quit.recv() => break Ok(()),
             _ = stop.recv() => {}
+            _ = frames.tick(), if app.spin_drawn() => {}
             _ = resumed.recv() => {
                 if let Err(e) = terminal.clear() {
                     break Err(e);

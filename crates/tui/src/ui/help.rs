@@ -11,7 +11,8 @@ use super::panel;
 use crate::app::{App, WINDOWS};
 use crate::format;
 
-pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+/// Draws the help over `area`, and says where it lies.
+pub fn render(frame: &mut Frame, area: Rect, app: &App) -> Rect {
     let theme = &app.theme;
     let windows = WINDOWS.map(format::span).join(", ");
     let keys: [(&str, String); 15] = [
@@ -45,6 +46,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let popup = Rect { x: area.x + (area.width - width) / 2, y: area.y + (area.height - height) / 2, width, height };
     frame.render_widget(Clear, popup);
     frame.render_widget(Paragraph::new(lines).block(panel(theme, "Keys")), popup);
+    popup
 }
 
 /// What to do when anemo could not hand a fan back.

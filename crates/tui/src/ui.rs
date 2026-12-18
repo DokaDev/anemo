@@ -14,6 +14,7 @@
 
 mod chart;
 mod curve;
+mod fan_art;
 mod fans;
 pub(crate) mod help;
 mod sensors;
@@ -38,6 +39,8 @@ use crate::theme::Theme;
 const LEFT: u16 = 46;
 
 pub fn render(frame: &mut Frame, app: &App) {
+    // The fans panel says where it draws fans that turn.
+    app.set_spin_area(None);
     let area = frame.area();
     let [header, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
     render_header(frame, header, app);
@@ -52,7 +55,11 @@ pub fn render(frame: &mut Frame, app: &App) {
         }
     }
     if app.help {
-        help::render(frame, area, app);
+        let popup = help::render(frame, area, app);
+        // Fans that turn wholly under the help need no frames; any part in view does.
+        if app.spin_area().is_some_and(|fans| fans.intersection(popup) == fans) {
+            app.set_spin_area(None);
+        }
     }
 }
 

@@ -6,7 +6,9 @@ anemo reads the System Management Controller (SMC) directly: every fan's speed a
 own minimum and maximum, and every temperature sensor the Mac has, found at run time and
 grouped into CPU performance cores, efficiency cores, GPU, SSD, battery and the rest. Two
 time-series charts follow the fans and the hottest sensor of each group over the last 1, 5 or
-10 minutes. Reading needs no root.
+10 minutes, and when the terminal has room, each fan is drawn turning, faster as it speeds up
+(a pace of its own: a real fan turns far faster than a terminal can show). Reading needs no
+root.
 
 Run as root (`sudo anemo`), it also holds a fan at a speed you pick, or has it follow a
 temperature curve you draw, and hands it back to the system when you say so or when anemo

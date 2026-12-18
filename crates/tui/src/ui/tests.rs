@@ -8,10 +8,13 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
+use ratatui::style::Color;
 
 use super::render;
 use crate::app::{App, Page, ReadOnly};
+use crate::spin::FRAME;
 use crate::theme::{Depth, Theme};
+use crate::ui::fan_art::{Part, art};
 use crate::ui::help::RESTORE_NOTE;
 
 fn machine() -> Machine {
@@ -466,4 +469,258 @@ fn the_curve_page_says_what_anemo_does_with_the_fan() {
     let mut none = with_control(app(), vec![(1, FanControl::System)], None);
     press(&mut none, KeyCode::Char('3'));
     assert_shows(&draw(&none, 140, 45), &[" anemo cannot control this fan"]);
+}
+
+fn is_braille(c: char) -> bool {
+    ('\u{2801}'..='\u{28ff}').contains(&c)
+}
+
+/// The braille cells in these rows and columns of the screen.
+fn braille_in(screen: &str, rows: std::ops::Range<usize>, cols: std::ops::Range<usize>) -> usize {
+    screen
+        .lines()
+        .skip(rows.start)
+        .take(rows.len())
+        .map(|l| l.chars().skip(cols.start).take(cols.len()).filter(|c| is_braille(*c)).count())
+        .sum()
+}
+
+/// The braille cells in the fans panel at 140×45 (rows 2 to 16, columns 1 to 44): the drawings.
+fn fan_drawing(screen: &str) -> usize {
+    braille_in(screen, 2..17, 1..45)
+}
+
+/// The screen at 140×45 with the fans panel's braille blanked: what must stay as the fans turn.
+fn without_drawings(screen: &str) -> String {
+    screen
+        .lines()
+        .enumerate()
+        .map(|(r, l)| {
+            l.chars()
+                .enumerate()
+                .map(|(c, ch)| if (2..17).contains(&r) && (1..45).contains(&c) && is_braille(ch) { ' ' } else { ch })
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The names under the drawings: the lines of the fans panel with a fan's name and no figures.
+fn drawing_names(screen: &str) -> Vec<String> {
+    screen
+        .lines()
+        .take(18)
+        .map(|l| l.chars().take(46).collect::<String>())
+        .filter(|l| l.contains("Fan ") && !l.contains("Fans") && !l.contains("rpm"))
+        .map(|l| l.trim_matches(|c: char| c == '│' || c.is_whitespace()).to_owned())
+        .collect()
+}
+
+#[test]
+fn the_overview_draws_each_fan_turning_when_there_is_room() {
+    let mut app = app();
+    app.advance_spin(Instant::now());
+    let screen = draw(&app, 140, 45);
+    // Side by side, a drawing in each half of the panel.
+    let (left, right) = (braille_in(&screen, 6..17, 1..23), braille_in(&screen, 6..17, 23..45));
+    assert!(left > 80 && right > 80, "{left} and {right} cells\n{screen}");
+    // Each has its fan's name below, the selected one marked.
+    let names = drawing_names(&screen);
+    assert_eq!(names.len(), 1, "{names:?}\n{screen}");
+    assert!(names[0].starts_with("▸Fan 0") && names[0].ends_with("Fan 1") && !names[0].contains("▸Fan 1"), "{names:?}");
+    assert!(app.spin_drawn());
+}
+
+#[test]
+fn the_drawings_turn_as_time_passes_and_nothing_else_moves() {
+    let mut app = app();
+    let t0 = Instant::now();
+    app.advance_spin(t0);
+    let before = draw(&app, 140, 45);
+    app.advance_spin(t0 + Duration::from_millis(200));
+    let after = draw(&app, 140, 45);
+    assert_ne!(before, after);
+    assert_eq!(without_drawings(&before), without_drawings(&after));
+}
+
+#[test]
+fn the_mark_under_the_drawings_follows_the_selected_fan() {
+    let mut app = app();
+    app.advance_spin(Instant::now());
+    press(&mut app, KeyCode::Char('j'));
+    let names = drawing_names(&draw(&app, 140, 45));
+    assert!(names[0].starts_with("Fan 0") && names[0].ends_with("▸Fan 1"), "{names:?}");
+}
+
+#[test]
+fn a_fan_is_turned_and_named_by_its_index_not_its_place() {
+    // A Mac where fan 0 does not answer: fan 1 is the first and only fan.
+    let smc = FakeSmc::m3_pro();
+    smc.remove("F0Ac");
+    let mut app = app_from(smc, &[Duration::ZERO]);
+    let t0 = Instant::now();
+    app.advance_spin(t0);
+    let before = draw(&app, 140, 45);
+    assert_eq!(drawing_names(&before), ["▸Fan 1"], "{before}");
+    assert!(app.spin_drawn());
+    app.advance_spin(t0 + Duration::from_millis(200));
+    assert_ne!(before, draw(&app, 140, 45));
+}
+
+#[test]
+fn a_short_terminal_leaves_the_fans_undrawn() {
+    let mut app = app();
+    app.advance_spin(Instant::now());
+    draw(&app, 140, 45);
+    assert!(app.spin_drawn());
+    let screen = draw(&app, 80, 24);
+    assert_eq!(braille_in(&screen, 2..9, 1..39), 0, "{screen}");
+    assert!(!app.spin_drawn(), "a frame without drawings still asks for the next");
+    // Nor does anything break smaller still.
+    for (w, h) in [(20, 8), (46, 12), (60, 10), (1, 1)] {
+        draw(&app, w, h);
+    }
+}
+
+#[test]
+fn stopped_fans_are_drawn_still() {
+    let smc = FakeSmc::m3_pro();
+    smc.set_flt("F0Ac", 0.0);
+    smc.set_flt("F1Ac", 0.0);
+    let mut app = app_from(smc, &[Duration::ZERO]);
+    let t0 = Instant::now();
+    app.advance_spin(t0);
+    let before = draw(&app, 140, 45);
+    assert!(fan_drawing(&before) > 160, "{before}");
+    assert!(!app.spin_drawn(), "a still screen is drawn again every frame");
+    app.advance_spin(t0 + Duration::from_millis(200));
+    assert_eq!(before, draw(&app, 140, 45));
+}
+
+#[test]
+fn fans_that_stop_let_the_screen_rest() {
+    let smc = std::sync::Arc::new(FakeSmc::m3_pro());
+    let mut sampler = Sampler::discover(smc.clone()).unwrap();
+    let mut app = App::new(machine(), Duration::from_secs(1), Theme::new(Depth::TrueColor));
+    let t0 = Instant::now();
+    app.on_snapshot(sampler.sample(t0), 0);
+    app.advance_spin(t0);
+    draw(&app, 140, 45);
+    assert!(app.spin_drawn());
+    smc.set_flt("F0Ac", 0.0);
+    smc.set_flt("F1Ac", 0.0);
+    app.on_snapshot(sampler.sample(t0 + Duration::from_secs(1)), 0);
+    let mut t = t0;
+    for _ in 0..100 {
+        t += Duration::from_millis(70);
+        app.advance_spin(t);
+    }
+    draw(&app, 140, 45);
+    assert!(!app.spin_drawn());
+}
+
+#[test]
+fn only_the_overview_in_view_draws_the_fans_turning() {
+    let mut app = app();
+    app.advance_spin(Instant::now());
+    draw(&app, 140, 45);
+    assert!(app.spin_drawn());
+    for page in ['2', '3'] {
+        press(&mut app, KeyCode::Char(page));
+        draw(&app, 140, 45);
+        assert!(!app.spin_drawn(), "page {page}");
+    }
+    press(&mut app, KeyCode::Char('1'));
+    draw(&app, 140, 45);
+    assert!(app.spin_drawn());
+}
+
+#[test]
+fn the_fans_keep_turning_beside_the_help_and_rest_under_it() {
+    let mut app = app();
+    app.advance_spin(Instant::now());
+    press(&mut app, KeyCode::Char('?'));
+    // At 140×45 the help sits mid-screen and the drawings stay in view: they go on turning.
+    let screen = draw(&app, 140, 45);
+    assert!(fan_drawing(&screen) > 160, "{screen}");
+    assert!(app.spin_drawn());
+    // At 60×34 the help covers them both: nothing turning is in view.
+    press(&mut app, KeyCode::Char('?'));
+    draw(&app, 60, 34);
+    assert!(app.spin_drawn(), "no drawings at 60×34 to cover");
+    press(&mut app, KeyCode::Char('?'));
+    let screen = draw(&app, 60, 34);
+    assert_eq!(braille_in(&screen, 0..34, 0..28), 0, "{screen}");
+    assert!(!app.spin_drawn());
+    press(&mut app, KeyCode::Char('?'));
+    draw(&app, 60, 34);
+    assert!(app.spin_drawn());
+}
+
+/// The style of each cell of a drawing `cols`×`rows` at `x`, `y`, after checking the screen shows
+/// the drawing `turn` there, by its part.
+fn drawing_styles(buffer: &Buffer, x: u16, y: u16, cols: u16, rows: u16, turn: f64) -> Vec<(Part, Color)> {
+    let mut out = Vec::new();
+    for (r, row) in art(usize::from(cols), usize::from(rows), turn).iter().enumerate() {
+        for (c, dots) in row.iter().enumerate() {
+            let cell = buffer.cell((x + c as u16, y + r as u16)).unwrap();
+            assert_eq!(cell.symbol(), dots.symbol().to_string(), "the drawing is not at {x},{y}");
+            if let Some(part) = dots.part() {
+                out.push((part, cell.fg));
+            }
+        }
+    }
+    out
+}
+
+fn draw_buffer(app: &App, width: u16, height: u16) -> Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| render(frame, app)).unwrap();
+    terminal.backend().buffer().clone()
+}
+
+#[test]
+fn the_blades_take_their_fans_colour_and_the_ring_and_hub_keep_theirs() {
+    let mut app = app();
+    let theme = Theme::new(Depth::TrueColor);
+    let fg = |style: ratatui::style::Style| style.fg.unwrap();
+    let t0 = Instant::now();
+    for step in 0..8u32 {
+        app.advance_spin(t0 + FRAME * step);
+        let buffer = draw_buffer(&app, 140, 45);
+        // At 140×45 the two drawings are 18×9, at columns 3 and 25 from row 7.
+        for (i, x) in [(0usize, 3u16), (1, 25)] {
+            let fan = &app.snapshot().unwrap().fans[i];
+            let blade = theme.fan_level(fan.fraction().unwrap());
+            let mut parts = Vec::new();
+            for (part, colour) in drawing_styles(&buffer, x, 7, 18, 9, app.spin.turn(fan.index)) {
+                let wanted = match part {
+                    Part::Ring => fg(theme.border()),
+                    Part::Hub => fg(theme.text()),
+                    Part::Blade => blade,
+                };
+                assert_eq!(colour, wanted, "fan {i}, step {step}: a {part:?} cell");
+                parts.push(part);
+            }
+            assert!(parts.contains(&Part::Ring) && parts.contains(&Part::Hub) && parts.contains(&Part::Blade));
+        }
+    }
+}
+
+#[test]
+fn a_stopped_fan_is_drawn_dim_throughout() {
+    let smc = FakeSmc::m3_pro();
+    smc.set_flt("F0Ac", 0.0);
+    smc.set_flt("F1Ac", 0.0);
+    let mut app = app_from(smc, &[Duration::ZERO]);
+    app.advance_spin(Instant::now());
+    let buffer = draw_buffer(&app, 140, 45);
+    let dim = Theme::new(Depth::TrueColor).dim().fg.unwrap();
+    for (i, x) in [(0u8, 3u16), (1, 25)] {
+        let styles = drawing_styles(&buffer, x, 7, 18, 9, app.spin.turn(i));
+        assert!(!styles.is_empty());
+        for (part, colour) in styles {
+            assert_eq!(colour, dim, "fan {i}: a {part:?} cell is not dim");
+        }
+    }
 }
