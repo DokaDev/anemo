@@ -91,13 +91,13 @@ impl AppleSmc {
         unsafe {
             let service = IOServiceGetMatchingService(0, IOServiceMatching(name.as_ptr()));
             if service == 0 {
-                return Err(SmcError::Unavailable("no AppleSMC service".into()));
+                return Err(SmcError::NoService);
             }
             let mut conn = 0u32;
             let kr = IOServiceOpen(service, mach_task_self_, 0, &mut conn);
             IOObjectRelease(service);
             if kr != 0 {
-                return Err(SmcError::Unavailable(format!("IOServiceOpen failed ({:#x})", kr as u32)));
+                return Err(SmcError::Open(kr));
             }
             Ok(AppleSmc { conn })
         }
@@ -144,13 +144,13 @@ impl SmcIo for AppleSmc {
     fn key_info(&self, key: Key) -> Result<KeyInfo, SmcError> {
         let input = KeyData { key: key.code(), data8: CMD_KEY_INFO, ..Default::default() };
         let info = self.call(&input)?.key_info;
-        Ok(KeyInfo { size: info.data_size, ty: Key::from_code(info.data_type), attributes: info.data_attributes })
+        Ok(KeyInfo { size: info.data_size, ty: Key::from_code(info.data_type) })
     }
 
     fn read_with(&self, key: Key, info: KeyInfo) -> Result<Vec<u8>, SmcError> {
         let size = info.size as usize;
         if size == 0 || size > 32 {
-            return Err(SmcError::Size { key, want: info.size, got: size.min(32) });
+            return Err(SmcError::TooLarge { key, size: info.size });
         }
         let mut input = KeyData { key: key.code(), data8: CMD_READ, ..Default::default() };
         input.key_info.data_size = info.size;

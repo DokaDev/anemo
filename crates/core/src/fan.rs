@@ -17,7 +17,7 @@ pub enum FanMode {
 }
 
 impl FanMode {
-    pub fn from_raw(v: u8) -> FanMode {
+    pub(crate) fn from_raw(v: u8) -> FanMode {
         match v {
             0 => FanMode::Auto,
             1 => FanMode::Manual,

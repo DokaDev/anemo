@@ -83,7 +83,7 @@ impl SmcIo for FakeSmc {
     fn key_info(&self, key: Key) -> Result<KeyInfo, SmcError> {
         let keys = self.keys.borrow();
         let (ty, bytes) = keys.get(&key).ok_or(SmcError::Result(RESULT_NO_KEY))?;
-        Ok(KeyInfo { size: bytes.len() as u32, ty: *ty, attributes: 0x80 })
+        Ok(KeyInfo { size: bytes.len() as u32, ty: *ty })
     }
 
     fn read_with(&self, key: Key, info: KeyInfo) -> Result<Vec<u8>, SmcError> {

@@ -32,7 +32,7 @@ fn a_missing_key_is_result_0x84() {
     let smc = FakeSmc::new();
     let err = smc.key_info(Key::from_static("F0Ac")).unwrap_err();
     assert!(err.is_missing_key());
-    assert_eq!(err.to_string(), "no such SMC key");
+    assert_eq!(err.to_string(), "SMC result 0x84");
     assert!(!SmcError::Result(0x82).is_missing_key());
 }
 

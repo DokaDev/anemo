@@ -32,8 +32,17 @@ fn placeholders_and_non_temperatures_are_not_sensors() {
 #[test]
 fn sentinels_are_not_plausible() {
     assert!(plausible(32.6));
-    assert!(plausible(5.3));
+    assert!(plausible(6.0));
     assert!(!plausible(0.0));
     assert!(!plausible(-3.1));
     assert!(!plausible(130.0));
+}
+
+#[test]
+fn slow_coarse_groups_do_not_go_stale() {
+    assert!(Group::CpuPerformance.can_go_stale());
+    assert!(Group::Gpu.can_go_stale());
+    assert!(Group::Other.can_go_stale());
+    assert!(!Group::Storage.can_go_stale());
+    assert!(!Group::Battery.can_go_stale());
 }

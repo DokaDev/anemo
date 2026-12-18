@@ -42,5 +42,7 @@ fn numeric_types_are_known_by_type_and_size() {
     assert!(is_numeric(FLT, 4));
     assert!(is_numeric(IOFT, 8));
     assert!(!is_numeric(FLT, 8));
+    assert!(!is_numeric(IOFT, 12));
+    assert!(!is_numeric(UI8, 0));
     assert!(!is_numeric(Key::from_static("ch8*"), 4));
 }

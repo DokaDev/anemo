@@ -1,6 +1,8 @@
-//! Sampling: the sensors and fans found once at start, then read together as a [`Snapshot`],
-//! with sensors that stopped changing marked stale. Some core sensors hold a fixed value while
-//! their cluster idles; a fixed value for [`STALE_AFTER`] leaves the group's figures.
+//! Sampling: the sensors and fans found once at start, then read together as a [`Snapshot`].
+//! Some core and GPU sensors hold a fixed value while their cluster idles, and some keys of the
+//! other group are constants: a value held exactly for [`STALE_AFTER`] marks such a sensor
+//! stale, which leaves its group's figures. The SSD and the battery are exempt (see
+//! `Group::can_go_stale`).
 
 #[cfg(test)]
 mod tests;
@@ -16,14 +18,15 @@ use crate::value;
 pub const STALE_AFTER: Duration = Duration::from_secs(30);
 
 const FNUM: Key = Key::from_static("FNum");
-/// More fans than this is not a Mac: a misread `FNum`.
+/// More fans than this is not a Mac: a misread `FNum`. Fan keys go up to `F9..` anyway.
 const MAX_FANS: u8 = 10;
+/// How many times to read `FNum` before giving up.
+const FNUM_TRIES: u32 = 3;
 
 /// A temperature sensor found on this Mac.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SensorDef {
-    pub key: Key,
-    pub group: Group,
+struct SensorDef {
+    key: Key,
+    group: Group,
     info: KeyInfo,
 }
 
@@ -39,10 +42,10 @@ struct FanDef {
     max: Option<f64>,
 }
 
-/// The last value of a sensor and when it first read that value.
+/// The value a sensor holds and since when.
 #[derive(Clone, Copy)]
-struct Seen {
-    value: Option<f64>,
+struct Held {
+    value: f64,
     since: Instant,
 }
 
@@ -50,12 +53,14 @@ pub struct Sampler<S> {
     smc: S,
     fans: Vec<FanDef>,
     sensors: Vec<SensorDef>,
-    seen: Vec<Option<Seen>>,
+    held: Vec<Option<Held>>,
 }
 
 impl<S: SmcIo> Sampler<S> {
-    /// Finds the fans (`FNum`) and every temperature sensor (see `sensor::classify`) the SMC
-    /// has. A key that cannot be read is skipped; only failing to list the keys is an error.
+    /// Finds the fans and every temperature sensor (see `sensor::classify`) the SMC has. A
+    /// sensor key that cannot be read is skipped, and so is a fan whose speed (`F{n}Ac`) does
+    /// not answer. Failing to list the keys, or to read the number of fans after a few tries, is
+    /// an error: a fan monitor that silently shows no fans would mislead.
     pub fn discover(smc: S) -> Result<Sampler<S>, SmcError> {
         let count = smc.key_count()?;
         let mut sensors = Vec::new();
@@ -68,46 +73,53 @@ impl<S: SmcIo> Sampler<S> {
             }
         }
         sensors.sort_by_key(|s| (s.group, s.key));
-        let fan_count = match smc.read(FNUM) {
-            Ok((info, bytes)) => value::decode(info.ty, &bytes).map_or(0, |n| n.clamp(0.0, f64::from(MAX_FANS)) as u8),
-            Err(e) if e.is_missing_key() => 0,
-            Err(e) => return Err(e),
-        };
-        let fans = (0..fan_count).map(|n| FanDef::find(&smc, n)).collect();
-        let seen = vec![None; sensors.len()];
-        Ok(Sampler { smc, fans, sensors, seen })
-    }
-
-    pub fn sensors(&self) -> &[SensorDef] {
-        &self.sensors
-    }
-
-    pub fn fan_count(&self) -> usize {
-        self.fans.len()
+        let fans = (0..fan_count(&smc)?).map(|n| FanDef::find(&smc, n)).filter(|f| f.actual.is_some()).collect();
+        let held = sensors.iter().map(|_| None).collect();
+        Ok(Sampler { smc, fans, sensors, held })
     }
 
     /// Reads every fan and sensor once. `now` is when, for staleness.
     pub fn sample(&mut self, now: Instant) -> Snapshot {
         let fans = self.fans.iter().map(|fan| fan.read(&self.smc)).collect();
         let mut sensors = Vec::with_capacity(self.sensors.len());
-        for (def, seen) in self.sensors.iter().zip(self.seen.iter_mut()) {
+        for (def, held) in self.sensors.iter().zip(self.held.iter_mut()) {
             let celsius = self
                 .smc
                 .read_with(def.key, def.info)
                 .ok()
                 .and_then(|b| value::decode(def.info.ty, &b))
                 .filter(|c| sensor::plausible(*c));
-            let since = match seen {
-                Some(s) if s.value == celsius => s.since,
-                _ => {
-                    *seen = Some(Seen { value: celsius, since: now });
-                    now
+            // A missing or implausible reading neither starts nor ends a hold.
+            if let Some(c) = celsius {
+                match held {
+                    Some(h) if h.value == c => {}
+                    _ => *held = Some(Held { value: c, since: now }),
                 }
+            }
+            let held_for = match (celsius, *held) {
+                (Some(_), Some(h)) => now.saturating_duration_since(h.since),
+                _ => Duration::ZERO,
             };
-            let stale = celsius.is_some() && now.saturating_duration_since(since) >= STALE_AFTER;
+            let stale = def.group.can_go_stale() && held_for >= STALE_AFTER;
             sensors.push(SensorReading { key: def.key, group: def.group, celsius, stale });
         }
         Snapshot { fans, sensors }
+    }
+}
+
+/// The number of fans (`FNum`): 0 when the key does not exist, at most [`MAX_FANS`].
+fn fan_count<S: SmcIo>(smc: &S) -> Result<u8, SmcError> {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match smc.read(FNUM) {
+            Ok((info, bytes)) => {
+                return Ok(value::decode(info.ty, &bytes).map_or(0, |n| n.clamp(0.0, f64::from(MAX_FANS)) as u8));
+            }
+            Err(e) if e.is_missing_key() => return Ok(0),
+            Err(e) if tries >= FNUM_TRIES => return Err(e),
+            Err(_) => {}
+        }
     }
 }
 
@@ -159,13 +171,14 @@ pub struct SensorReading {
     pub group: Group,
     /// `None` when unreadable or not a plausible temperature.
     pub celsius: Option<f64>,
-    /// It has read exactly this value for [`STALE_AFTER`] or longer.
+    /// It has read exactly this value for [`STALE_AFTER`] or longer, in a group where that
+    /// means it stopped reporting.
     pub stale: bool,
 }
 
 impl SensorReading {
     /// The temperature, when it is one and is not stale.
-    pub fn live(&self) -> Option<f64> {
+    pub(crate) fn live(&self) -> Option<f64> {
         if self.stale { None } else { self.celsius }
     }
 }
@@ -184,6 +197,13 @@ pub struct GroupSummary {
 }
 
 impl Snapshot {
+    /// The groups that have sensors, in order.
+    pub fn groups(&self) -> Vec<Group> {
+        let mut groups: Vec<Group> = self.sensors.iter().map(|s| s.group).collect();
+        groups.dedup();
+        groups
+    }
+
     pub fn summary(&self, group: Group) -> GroupSummary {
         let mut summary = GroupSummary { group, max: None, hottest: None, avg: None, live: 0, total: 0 };
         let mut sum = 0.0;

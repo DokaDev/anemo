@@ -31,20 +31,20 @@ impl Key {
     }
 
     /// The key whose code the SMC gives as a number.
-    pub const fn from_code(code: u32) -> Key {
+    pub(crate) const fn from_code(code: u32) -> Key {
         Key(code)
     }
 
-    pub const fn code(self) -> u32 {
+    pub(crate) const fn code(self) -> u32 {
         self.0
     }
 
-    pub const fn bytes(self) -> [u8; 4] {
+    pub(crate) const fn bytes(self) -> [u8; 4] {
         self.0.to_be_bytes()
     }
 
     /// The key of a field of fan `n`: `fan(0, "Ac")` is `F0Ac`. `None` past fan 9.
-    pub fn fan(n: u8, field: &str) -> Option<Key> {
+    pub(crate) fn fan(n: u8, field: &str) -> Option<Key> {
         if n > 9 {
             return None;
         }
@@ -68,31 +68,36 @@ impl fmt::Debug for Key {
     }
 }
 
-/// What the SMC says about a key: the size of its value, its type and its attribute bits.
+/// What the SMC says about a key: the size of its value and its type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeyInfo {
     pub size: u32,
     pub ty: Key,
-    pub attributes: u8,
 }
 
 /// The SMC result byte for a key that does not exist.
-pub const RESULT_NO_KEY: u8 = 0x84;
+pub(crate) const RESULT_NO_KEY: u8 = 0x84;
 
+/// Why the SMC could not be read. `Display` gives developer detail; the TUI words the cases a
+/// user meets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SmcError {
-    /// The AppleSMC service is missing or could not be opened.
-    Unavailable(String),
-    /// IOKit refused the call: a `kern_return_t`.
+    /// There is no AppleSMC service.
+    NoService,
+    /// Opening AppleSMC failed with this `kern_return_t`.
+    Open(i32),
+    /// IOKit refused a call: a `kern_return_t`.
     Kern(i32),
     /// The SMC answered with a non-zero result byte.
     Result(u8),
     /// A value was not the size its key info gave.
     Size { key: Key, want: u32, got: usize },
+    /// A key whose values are larger than a request carries (32 bytes).
+    TooLarge { key: Key, size: u32 },
 }
 
 impl SmcError {
-    pub fn is_missing_key(&self) -> bool {
+    pub(crate) fn is_missing_key(&self) -> bool {
         matches!(self, SmcError::Result(RESULT_NO_KEY))
     }
 }
@@ -100,11 +105,12 @@ impl SmcError {
 impl fmt::Display for SmcError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SmcError::Unavailable(why) => write!(f, "the SMC is not available: {why}"),
-            SmcError::Kern(kr) => write!(f, "IOKit refused the call ({:#x})", *kr as u32),
-            SmcError::Result(RESULT_NO_KEY) => write!(f, "no such SMC key"),
-            SmcError::Result(r) => write!(f, "the SMC answered {r:#04x}"),
-            SmcError::Size { key, want, got } => write!(f, "{key} is {got} bytes, its info says {want}"),
+            SmcError::NoService => write!(f, "no AppleSMC service"),
+            SmcError::Open(kr) => write!(f, "IOServiceOpen {:#x}", *kr as u32),
+            SmcError::Kern(kr) => write!(f, "kern {:#x}", *kr as u32),
+            SmcError::Result(r) => write!(f, "SMC result {r:#04x}"),
+            SmcError::Size { key, want, got } => write!(f, "{key}: {got} bytes, its info says {want}"),
+            SmcError::TooLarge { key, size } => write!(f, "{key}: {size} bytes, more than 32"),
         }
     }
 }
