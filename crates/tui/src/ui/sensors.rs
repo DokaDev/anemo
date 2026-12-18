@@ -4,7 +4,6 @@
 //! scrolls (j/k).
 
 use anemo_core::sample::{SensorReading, Snapshot};
-use anemo_core::sensor::Group;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -28,11 +27,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
 
     let per_row = usize::from((inner.width / CELL_W).max(1));
     let mut lines = Vec::new();
-    for group in Group::ALL {
+    for group in snapshot.groups() {
         let sensors: Vec<&SensorReading> = snapshot.sensors.iter().filter(|s| s.group == group).collect();
-        if sensors.is_empty() {
-            continue;
-        }
         let mut heading = vec![
             Span::styled(group_label(group), theme.heading()),
             Span::styled(format!(" · {}", sensors.len()), theme.dim()),

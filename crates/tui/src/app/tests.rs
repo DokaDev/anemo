@@ -28,7 +28,7 @@ fn snapshots_feed_one_history_per_group_and_per_fan() {
     let mut app = app(Duration::from_secs(1));
     let t0 = Instant::now();
     for i in 0..3 {
-        app.on_snapshot(sampler.sample(t0 + Duration::from_secs(i)));
+        app.on_snapshot(sampler.sample(t0 + Duration::from_secs(i)), 0);
     }
     let p = app.group_history(Group::CpuPerformance).unwrap();
     assert_eq!(p.len(), 3);
@@ -120,5 +120,38 @@ fn scrolling_stays_within_what_the_list_drew() {
     assert_eq!(a.scroll, 12);
     a.set_scroll_max(4);
     press(&mut a, KeyCode::Char('k'));
-    assert_eq!(a.scroll, 4, "a shorter list pulls the scroll back in");
+    assert_eq!(a.scroll, 3, "a shorter list: up moves from where the list shows, its end");
+}
+
+#[test]
+fn missed_samples_stay_as_gaps() {
+    let mut sampler = Sampler::discover(FakeSmc::m3_pro()).unwrap();
+    let mut app = app(Duration::from_secs(1));
+    let t0 = Instant::now();
+    app.on_snapshot(sampler.sample(t0), 0);
+    app.on_snapshot(sampler.sample(t0 + Duration::from_secs(4)), 3);
+    let fan = app.fan_history(0).unwrap();
+    assert_eq!(fan.len(), 5);
+    assert_eq!(fan.tail(5).filter(Option::is_none).count(), 3);
+    let p = app.group_history(Group::CpuPerformance).unwrap();
+    assert_eq!(p.tail(5).map(|v| v.is_some()).collect::<Vec<_>>(), [true, false, false, false, true]);
+}
+
+#[test]
+fn a_long_absence_fills_the_history_with_gaps_and_no_more() {
+    let mut sampler = Sampler::discover(FakeSmc::m3_pro()).unwrap();
+    let mut app = app(Duration::from_secs(10));
+    app.on_snapshot(sampler.sample(Instant::now()), 1_000_000);
+    let fan = app.fan_history(0).unwrap();
+    assert_eq!(fan.len(), 60);
+    assert_eq!(fan.last(), Some(1349.1f32 as f64));
+}
+
+#[test]
+fn other_has_no_chart_history() {
+    let mut sampler = Sampler::discover(FakeSmc::m3_pro()).unwrap();
+    let mut app = app(Duration::from_secs(1));
+    app.on_snapshot(sampler.sample(Instant::now()), 0);
+    assert!(app.group_history(Group::Other).is_none());
+    assert!(app.group_history(Group::Battery).is_some());
 }

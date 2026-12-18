@@ -35,21 +35,39 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
 
 fn fan_lines(fan: &FanReading, width: usize, theme: &Theme) -> [Line<'static>; 2] {
     let speed = fan.actual.map_or_else(|| "—".to_owned(), format::rpm);
+    let spinning = fan.actual.is_some_and(|a| a > 0.0);
     let mut first = vec![Span::styled(format!("{:<NAME_W$}", format!("Fan {}", fan.index)), theme.text())];
-    first.extend(gauge(width.saturating_sub(NAME_W + SPEED_W), fan.fraction().unwrap_or(0.0), theme));
+    first.extend(gauge(width.saturating_sub(NAME_W + SPEED_W), fan.fraction(), spinning, theme));
     first.push(Span::styled(format!(" {speed:>6}"), theme.text().add_modifier(Modifier::BOLD)));
     first.push(Span::styled(" rpm", theme.dim()));
 
-    let mut second = vec![Span::raw(" ".repeat(NAME_W)), mode(fan.mode, theme)];
-    if let (Some(min), Some(max)) = (fan.min, fan.max) {
-        second.push(Span::styled(format!(" · {}–{}", format::rpm(min), format::rpm(max)), theme.dim()));
-    }
+    let mode = mode(fan.mode, theme);
+    let range = match (fan.min, fan.max) {
+        (Some(min), Some(max)) => Some(format!(" · {}–{}", format::rpm(min), format::rpm(max))),
+        _ => None,
+    };
     let away_from_target = matches!((fan.target, fan.actual), (Some(t), Some(a)) if (t - a).abs() > 100.0);
-    if let Some(target) = fan.target
-        && (fan.mode == Some(FanMode::Manual) || away_from_target)
-    {
-        second.push(Span::styled(format!(" · target {}", format::rpm(target)), theme.dim()));
-    }
+    let target = fan
+        .target
+        .filter(|_| fan.mode == Some(FanMode::Manual) || away_from_target)
+        .map(|t| format!(" · target {}", format::rpm(t)));
+    // Whole parts only, never a cut number; the target before the range, since it is the figure
+    // that matters when there is one.
+    let room = width.saturating_sub(NAME_W + mode.width());
+    let fits = |parts: &[&Option<String>]| {
+        parts.iter().map(|p| p.as_ref().map_or(0, |s| s.chars().count())).sum::<usize>() <= room
+    };
+    let shown: Vec<String> = if fits(&[&target, &range]) {
+        [range, target].into_iter().flatten().collect()
+    } else if target.is_some() && fits(&[&target]) {
+        target.into_iter().collect()
+    } else if range.is_some() && target.is_none() && fits(&[&range]) {
+        range.into_iter().collect()
+    } else {
+        Vec::new()
+    };
+    let mut second = vec![Span::raw(" ".repeat(NAME_W)), mode];
+    second.extend(shown.into_iter().map(|s| Span::styled(s, theme.dim())));
     [Line::from(first), Line::from(second)]
 }
 
@@ -64,9 +82,16 @@ fn mode(mode: Option<FanMode>, theme: &Theme) -> Span<'static> {
 }
 
 /// A gauge `width` cells wide, filled to `fraction` by eighths of a cell. Each filled cell takes
-/// the colour of its place on the ramp, so a full gauge runs from cool to hot.
-pub(crate) fn gauge(width: usize, fraction: f64, theme: &Theme) -> Vec<Span<'static>> {
-    let eighths = (fraction.clamp(0.0, 1.0) * width as f64 * 8.0).round() as usize;
+/// the colour of its place on the ramp, so a full gauge runs from cool to hot. A fan that spins
+/// at its minimum shows a sliver rather than a bare track; an unknown fraction is a dotted track.
+pub(crate) fn gauge(width: usize, fraction: Option<f64>, spinning: bool, theme: &Theme) -> Vec<Span<'static>> {
+    let Some(fraction) = fraction else {
+        return (0..width).map(|_| Span::styled("·", theme.dim())).collect();
+    };
+    let mut eighths = (fraction.clamp(0.0, 1.0) * width as f64 * 8.0).round() as usize;
+    if spinning && width > 0 {
+        eighths = eighths.max(1);
+    }
     let (full, part) = (eighths / 8, eighths % 8);
     (0..width)
         .map(|i| {

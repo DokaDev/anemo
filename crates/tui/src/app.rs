@@ -20,6 +20,11 @@ pub const HISTORY_SPAN: Duration = Duration::from_secs(600);
 /// The time windows the charts show, cycled with `w`.
 pub const WINDOWS: [Duration; 3] = [Duration::from_secs(60), Duration::from_secs(300), Duration::from_secs(600)];
 
+/// Whether the temperature chart draws a group: all but Other, whose keys mix unrelated parts.
+pub fn charted(group: Group) -> bool {
+    group != Group::Other
+}
+
 /// The pages, switched with Tab and Shift-Tab, or by number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -44,7 +49,7 @@ pub struct App {
     pub interval: Duration,
     pub theme: Theme,
     snapshot: Option<Snapshot>,
-    /// The hottest live sensor of each group, per sample.
+    /// The hottest live sensor of each charted group, per sample.
     groups: BTreeMap<Group, Ring>,
     /// Each fan's actual speed, per sample.
     fans: Vec<Ring>,
@@ -83,18 +88,24 @@ impl App {
         self.snapshot.as_ref()
     }
 
-    pub fn on_snapshot(&mut self, snapshot: Snapshot) {
-        for group in Group::ALL {
-            let summary = snapshot.summary(group);
-            if summary.total == 0 {
-                continue;
+    /// Takes a snapshot, after `missed` samples that never came (the Mac slept, the sampler fell
+    /// behind): those stay in the histories as gaps, so the charts keep real time.
+    pub fn on_snapshot(&mut self, snapshot: Snapshot, missed: usize) {
+        let gaps = missed.min(self.cap);
+        for group in snapshot.groups().into_iter().filter(|g| charted(*g)) {
+            let ring = self.groups.entry(group).or_insert_with(|| Ring::new(self.cap));
+            for _ in 0..gaps {
+                ring.push(None);
             }
-            self.groups.entry(group).or_insert_with(|| Ring::new(self.cap)).push(summary.max);
+            ring.push(snapshot.summary(group).max);
         }
         for fan in &snapshot.fans {
             let i = usize::from(fan.index);
             while self.fans.len() <= i {
                 self.fans.push(Ring::new(self.cap));
+            }
+            for _ in 0..gaps {
+                self.fans[i].push(None);
             }
             self.fans[i].push(fan.actual);
         }
@@ -146,19 +157,21 @@ impl App {
         }
     }
 
-    /// The sensor page's keys: they move the list.
+    /// The sensor page's keys: they move the list, from where it shows (the list may have grown
+    /// shorter since the last key).
     fn scroll_sensors(&mut self, code: KeyCode, ctrl: bool) {
         let max = self.scroll_max.get();
-        match code {
-            KeyCode::Char('j') | KeyCode::Down => self.scroll = self.scroll.saturating_add(1).min(max),
-            KeyCode::Char('k') | KeyCode::Up => self.scroll = self.scroll.saturating_sub(1).min(max),
-            KeyCode::Char('d') if ctrl => self.scroll = self.scroll.saturating_add(10).min(max),
-            KeyCode::Char('u') if ctrl => self.scroll = self.scroll.saturating_sub(10).min(max),
-            KeyCode::PageDown => self.scroll = self.scroll.saturating_add(10).min(max),
-            KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(10).min(max),
-            KeyCode::Char('g') | KeyCode::Home => self.scroll = 0,
-            KeyCode::Char('G') | KeyCode::End => self.scroll = max,
-            _ => {}
-        }
+        let at = self.scroll.min(max);
+        self.scroll = match code {
+            KeyCode::Char('j') | KeyCode::Down => at.saturating_add(1).min(max),
+            KeyCode::Char('k') | KeyCode::Up => at.saturating_sub(1),
+            KeyCode::Char('d') if ctrl => at.saturating_add(10).min(max),
+            KeyCode::Char('u') if ctrl => at.saturating_sub(10),
+            KeyCode::PageDown => at.saturating_add(10).min(max),
+            KeyCode::PageUp => at.saturating_sub(10),
+            KeyCode::Char('g') | KeyCode::Home => 0,
+            KeyCode::Char('G') | KeyCode::End => max,
+            _ => return,
+        };
     }
 }

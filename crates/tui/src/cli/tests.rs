@@ -1,0 +1,43 @@
+use std::time::Duration;
+
+use super::*;
+
+fn parse_str(args: &[&str]) -> Parsed {
+    parse(args.iter().map(|a| a.to_string()))
+}
+
+fn interval(secs: f64) -> Parsed {
+    Parsed::Run(Opts { interval: Duration::from_secs_f64(secs) })
+}
+
+#[test]
+fn no_arguments_read_every_second() {
+    assert_eq!(parse_str(&[]), interval(1.0));
+}
+
+#[test]
+fn the_interval_takes_its_bounds() {
+    assert_eq!(parse_str(&["--interval", "0.25"]), interval(0.25));
+    assert_eq!(parse_str(&["--interval", "10"]), interval(10.0));
+    assert_eq!(parse_str(&["--interval", "2.5"]), interval(2.5));
+}
+
+#[test]
+fn an_interval_out_of_range_or_not_a_number_fails() {
+    for bad in ["0.24", "10.5", "-1", "NaN", "inf", "soon"] {
+        assert!(matches!(parse_str(&["--interval", bad]), Parsed::Fail(_)), "{bad}");
+    }
+    assert!(matches!(parse_str(&["--interval"]), Parsed::Fail(_)), "a missing value");
+}
+
+#[test]
+fn unknown_arguments_fail() {
+    assert_eq!(parse_str(&["--fast"]), Parsed::Fail("unknown argument --fast".into()));
+}
+
+#[test]
+fn help_and_version_exit() {
+    assert_eq!(parse_str(&["-h"]), Parsed::Exit(USAGE.into()));
+    assert_eq!(parse_str(&["--help", "--fast"]), Parsed::Exit(USAGE.into()));
+    assert!(matches!(parse_str(&["-V"]), Parsed::Exit(v) if v.starts_with("anemo ")));
+}

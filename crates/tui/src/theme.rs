@@ -100,7 +100,8 @@ impl Theme {
 
     /// A place between a fan's minimum (0) and maximum (1), on the heat ramp's colours.
     pub fn fan_level(&self, fraction: f64) -> Color {
-        self.rgb(ramp(HEAT[0].0 + fraction.clamp(0.0, 1.0) * (HEAT[4].0 - HEAT[0].0)))
+        let (first, last) = (HEAT[0].0, HEAT[HEAT.len() - 1].0);
+        self.rgb(ramp(first + fraction.clamp(0.0, 1.0) * (last - first)))
     }
 
     pub fn fan_series(&self, index: usize) -> Color {

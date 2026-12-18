@@ -22,7 +22,7 @@ fn app_from(smc: FakeSmc, times: &[Duration]) -> App {
     let mut app = App::new(machine(), Duration::from_secs(1), Theme::new(Depth::TrueColor));
     let t0 = Instant::now();
     for t in times {
-        app.on_snapshot(sampler.sample(t0 + *t));
+        app.on_snapshot(sampler.sample(t0 + *t), 0);
     }
     app
 }
@@ -82,9 +82,10 @@ fn the_overview_shows_fans_charts_and_figures_but_not_the_sensors() {
             "auto · 1,350–5,349",
             "Fan 1",
             "1,495 rpm",
-            " Fan speed · rpm ",
-            "● Fan 1",
-            "6k",
+            " Fan rpm ",
+            "● Fan 0 1,349",
+            "● Fan 1 1,495",
+            "2k",
             "-5m",
             "-2m30s",
             "now",
@@ -93,8 +94,9 @@ fn the_overview_shows_fans_charts_and_figures_but_not_the_sensors() {
             "87.8°",
             "avg 82.5°",
             " 3/3",
-            " Temperature · °C, hottest per group ",
-            "● CPU P",
+            " Hottest °C ",
+            "● CPU P 87.8°",
+            "● Battery 33.6°",
         ],
     );
     assert_hides(&screen, &["Sensors · 12", "Tp0c"]);
@@ -116,7 +118,7 @@ fn the_sensors_page_shows_every_sensor_by_group() {
             "g/G ends",
         ],
     );
-    assert_hides(&screen, &[" Fans ", "Fan speed"]);
+    assert_hides(&screen, &[" Fans ", "Fan rpm"]);
 }
 
 #[test]
@@ -170,7 +172,7 @@ fn help_lists_the_keys() {
     app.help = true;
     assert_shows(
         &draw(&app, 120, 40),
-        &[" Keys ", "quit", "page: overview, sensors", "chart window: 1m, 5m, 10m", "held for 30 s"],
+        &[" Keys ", "quit", "page: overview, sensors", "chart window: 1m, 5m, 10m", "held for 30s"],
     );
 }
 
@@ -232,4 +234,17 @@ fn a_mac_without_fans_says_so() {
     smc.remove("FNum");
     let app = app_from(smc, &[Duration::ZERO]);
     assert_shows(&draw(&app, 140, 45), &["the SMC reports no fans"]);
+}
+
+#[test]
+fn a_narrow_screen_drops_whole_parts_and_never_cuts_a_number() {
+    let screen = draw(&app(), 80, 24);
+    assert_shows(&screen, &["CPU · P cores   87.8°   3/3", "Other           47.6°   1/2"]);
+    assert_hides(&screen, &["avg 82.5°"]);
+    for line in screen.lines() {
+        assert!(
+            !line.contains("●") || !line.trim_end_matches(['─', '╮', '│']).ends_with('.'),
+            "a cut legend value: {line}"
+        );
+    }
 }
