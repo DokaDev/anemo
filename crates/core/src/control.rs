@@ -155,6 +155,14 @@ pub enum Guard {
 pub enum Request {
     /// Hold fan `fan` at `rpm` (clamped to its range).
     Hold { fan: u8, rpm: f64 },
+    /// Hold every fan anemo can control at one speed, `rpm` within the range they share: from
+    /// the highest minimum to the lowest maximum, so together no fan goes past the slowest
+    /// one's maximum.
+    HoldAll { rpm: f64 },
+    /// Hold the fans together `by` rpm faster (or slower) than they are held together, else than
+    /// the average of what they are held at or turn at, in whole hundreds; within the range
+    /// they share.
+    StepAll { by: f64 },
     /// Hold fan `fan` `by` rpm faster (or slower) than anemo holds it, else than it turns, in
     /// whole hundreds.
     Step { fan: u8, by: f64 },
@@ -360,6 +368,21 @@ impl Controller {
             Request::Hold { fan, rpm } => {
                 self.stop_following(fan);
                 self.hold(smc, fan, rpm, now);
+            }
+            Request::HoldAll { rpm } => self.hold_all(smc, rpm, now),
+            Request::StepAll { by } => {
+                let speeds: Vec<f64> = self.slots.iter().filter_map(|s| s.state.target().or(s.actual)).collect();
+                let together = self.slots.iter().map(|s| s.state.target()).collect::<Option<Vec<f64>>>();
+                let from = match together {
+                    Some(targets) if targets.windows(2).all(|w| (w[0] - w[1]).abs() < 1.0) => targets.first().copied(),
+                    _ if !speeds.is_empty() => {
+                        Some((speeds.iter().sum::<f64>() / speeds.len() as f64 / 100.0).round() * 100.0)
+                    }
+                    _ => None,
+                };
+                if let Some(from) = from {
+                    self.hold_all(smc, from + by, now);
+                }
             }
             Request::Step { fan, by } => {
                 self.stop_following(fan);
@@ -629,6 +652,21 @@ impl Controller {
     }
 
     /// The fan goes back to a fixed target (or to the system) rather than its curve.
+    /// Holds every fan at `rpm`, within the range they share.
+    fn hold_all<S: SmcIo>(&mut self, smc: &S, rpm: f64, now: Instant) {
+        let low = self.slots.iter().map(|s| s.min).fold(f64::MIN, f64::max);
+        let high = self.slots.iter().map(|s| s.max).fold(f64::MAX, f64::min);
+        if self.slots.is_empty() || !rpm.is_finite() || low > high {
+            return;
+        }
+        let rpm = rpm.clamp(low, high);
+        let fans: Vec<u8> = self.slots.iter().map(|s| s.index).collect();
+        for fan in fans {
+            self.stop_following(fan);
+            self.hold(smc, fan, rpm, now);
+        }
+    }
+
     fn stop_following(&mut self, fan: u8) {
         if let Some(slot) = self.slots.iter_mut().find(|s| s.index == fan) {
             slot.curve = None;

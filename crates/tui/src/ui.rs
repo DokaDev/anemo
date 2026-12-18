@@ -39,15 +39,20 @@ use crate::theme::Theme;
 const LEFT: u16 = 46;
 
 pub fn render(frame: &mut Frame, app: &App) {
-    // The fans panel says where it draws fans that turn.
+    // The fans panel says where it draws fans that turn, and where its bars are.
     app.set_spin_area(None);
+    app.set_sliders(Vec::new());
     let area = frame.area();
     let [header, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
     render_header(frame, header, app);
     match (app.snapshot(), app.page) {
         (None, _) => frame.render_widget(Paragraph::new("reading the SMC…").style(app.theme.dim()), body),
         (Some(snapshot), Page::Overview) => render_overview(frame, body, app, snapshot),
-        (Some(snapshot), Page::Sensors) => sensors::render(frame, body, app, snapshot),
+        (Some(snapshot), Page::Sensors) => {
+            let [page, status] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(body);
+            sensors::render(frame, page, app, snapshot);
+            render_status(frame, status, app);
+        }
         (Some(_), Page::Curve) => {
             let [page, status] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(body);
             curve::render(frame, page, app);
@@ -67,7 +72,9 @@ pub fn render(frame: &mut Frame, app: &App) {
 /// left; a status line at the bottom.
 fn render_overview(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
     let [area, status] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
-    let fans_h = (snapshot.fans.len().max(1) as u16) * 2 + 2;
+    // Each fan's two lines, and two for the fans together.
+    let together = u16::from(app.shared_range().is_some());
+    let fans_h = (snapshot.fans.len().max(1) as u16 + together) * 2 + 2;
     let top_h = (area.height * 2 / 5).max(fans_h.max(9)).min(area.height);
     let [top, bottom] = Layout::vertical([Constraint::Length(top_h), Constraint::Min(0)]).areas(area);
     let left = LEFT.min(area.width / 2);
@@ -107,6 +114,8 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
         Line::styled(format!(" {problem}"), theme.manual())
     } else if app.page == Page::Curve {
         Line::styled(" h/l pick · H/L ±1° · j/k ±5% · n/d · p preset · Enter follow · a auto · [ ] fan", theme.dim())
+    } else if app.page == Page::Sensors {
+        Line::styled(" j/k scroll · ^d/^u ten lines · g/G ends · m mouse", theme.dim())
     } else if let Some(why) = app.read_only() {
         Line::styled(format!(" {}", why.words()), theme.dim())
     } else {

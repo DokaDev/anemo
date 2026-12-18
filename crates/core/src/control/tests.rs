@@ -147,6 +147,76 @@ fn steps_start_from_the_held_target_else_the_speed_in_hundreds() {
 }
 
 #[test]
+fn the_fans_are_held_together_at_one_speed() {
+    let mut r = rig(FakeSmc::m3_pro());
+    r.request(Request::HoldAll { rpm: 3000.0 }, 0);
+    assert_eq!(r.control.status().fans, [(0, held(3000.0)), (1, held(3000.0))]);
+    assert_eq!(r.written(), ["F0Md=1", "F0Tg=3000", "F1Md=1", "F1Tg=3000"]);
+    // Within the range they share: no faster than fan 0's maximum, no slower than fan 1's
+    // minimum, so they stay together.
+    r.request(Request::HoldAll { rpm: 99_999.0 }, 10);
+    assert_eq!(r.control.status().fans, [(0, held(5349.0)), (1, held(5349.0))]);
+    r.request(Request::HoldAll { rpm: 0.0 }, 20);
+    assert_eq!(r.control.status().fans, [(0, held(1458.0)), (1, held(1458.0))]);
+    r.request(Request::HoldAll { rpm: f64::NAN }, 30);
+    assert_eq!(r.control.status().fans, [(0, held(1458.0)), (1, held(1458.0))], "NaN is ignored");
+}
+
+#[test]
+fn together_steps_start_from_the_shared_target_else_the_average_in_hundreds() {
+    let mut r = rig(FakeSmc::m3_pro());
+    // Fan 0 turns at 1,349.1 and fan 1 at 1,495: 1,422 on average, 1,400 in hundreds.
+    r.request(Request::StepAll { by: 100.0 }, 0);
+    assert_eq!(r.control.status().fans, [(0, held(1500.0)), (1, held(1500.0))]);
+    // Quick steps all count: each starts from the target the last one set.
+    r.request(Request::StepAll { by: 100.0 }, 10);
+    r.request(Request::StepAll { by: 500.0 }, 20);
+    assert_eq!(r.control.status().fans, [(0, held(2100.0)), (1, held(2100.0))]);
+    // Fans held apart start from the average of their targets.
+    r.request(hold(0, 2000.0), 30);
+    r.request(hold(1, 3000.0), 40);
+    r.request(Request::StepAll { by: -100.0 }, 50);
+    assert_eq!(r.control.status().fans, [(0, held(2400.0)), (1, held(2400.0))]);
+    // Not past the range they share.
+    r.request(Request::StepAll { by: 99_000.0 }, 60);
+    assert_eq!(r.control.status().fans, [(0, held(5349.0)), (1, held(5349.0))]);
+    r.request(Request::StepAll { by: -99_000.0 }, 70);
+    assert_eq!(r.control.status().fans, [(0, held(1458.0)), (1, held(1458.0))]);
+    // Held together off the hundreds: the step starts from there.
+    r.request(Request::HoldAll { rpm: 2340.0 }, 80);
+    r.request(Request::StepAll { by: 100.0 }, 90);
+    assert_eq!(r.control.status().fans, [(0, held(2440.0)), (1, held(2440.0))]);
+    // Held apart at 2,000 and 3,100: 2,550 on average, 2,600 in hundreds.
+    r.request(hold(0, 2000.0), 100);
+    r.request(hold(1, 3100.0), 110);
+    r.request(Request::StepAll { by: 100.0 }, 120);
+    assert_eq!(r.control.status().fans, [(0, held(2700.0)), (1, held(2700.0))]);
+}
+
+#[test]
+fn holding_the_fans_together_stops_their_curves() {
+    let mut r = rig_at(70.0);
+    r.request(follow(0, crate::curve::Preset::Cool), 0);
+    assert!(matches!(r.fan(0), FanControl::Following { .. }));
+    r.request(Request::HoldAll { rpm: 2000.0 }, 10);
+    assert_eq!(r.control.status().fans, [(0, held(2000.0)), (1, held(2000.0))]);
+    // Later steps leave the held target alone.
+    r.tick(2000);
+    assert_eq!(r.fan(0), held(2000.0));
+}
+
+#[test]
+fn a_fan_held_elsewhere_is_left_out_of_the_fans_together() {
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("F1Md", 1);
+    let mut r = rig(smc);
+    r.request(Request::HoldAll { rpm: 2500.0 }, 0);
+    assert_eq!(r.fan(0), held(2500.0));
+    assert_eq!(r.fan(1), FanControl::Failed(ControlError::Busy));
+    assert!(!r.written().iter().any(|w| w.starts_with("F1")), "{:?}", r.written());
+}
+
+#[test]
 fn a_fan_handed_back_just_after_it_was_taken_stays_back() {
     // Just after a write the real SMC can still read the value before it. A hand-back that
     // trusted that read would write nothing, and the fan would stay manual with nobody holding
@@ -159,6 +229,18 @@ fn a_fan_handed_back_just_after_it_was_taken_stays_back() {
     r.smc.land_writes();
     assert_eq!(r.smc.u8_of("F0Md"), Some(0));
     assert_eq!(r.fan(0), FanControl::System);
+}
+
+#[test]
+fn fans_handed_back_together_just_after_they_were_taken_stay_back() {
+    let smc = FakeSmc::m3_pro();
+    smc.lag_writes("F0Md", 3);
+    smc.lag_writes("F1Md", 3);
+    let mut r = rig(smc);
+    r.request(Request::HoldAll { rpm: 2000.0 }, 0);
+    r.request(Request::ReleaseAll, 5);
+    r.smc.land_writes();
+    assert_eq!((r.smc.u8_of("F0Md"), r.smc.u8_of("F1Md")), (Some(0), Some(0)));
 }
 
 #[test]

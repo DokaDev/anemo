@@ -5,7 +5,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -16,12 +16,13 @@ use anemo_core::history::Ring;
 use anemo_core::sample::Snapshot;
 use anemo_core::sensor::Group;
 use anemo_core::system::Machine;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
 use crate::config::Curves;
 use crate::device::Message;
 use crate::format;
+use crate::slider::{Slider, Slides, shared_range};
 use crate::spin::Spin;
 use crate::theme::Theme;
 
@@ -42,6 +43,10 @@ impl ReadOnly {
         }
     }
 }
+
+/// What `m` says.
+pub const MOUSE_ON: &str = "mouse on: drag a fan's bar to set its speed · m lets the terminal select text";
+pub const MOUSE_OFF: &str = "mouse off: the terminal selects text · m to drag the fans' bars again";
 
 /// How far back the histories go.
 pub const HISTORY_SPAN: Duration = Duration::from_secs(600);
@@ -114,6 +119,21 @@ pub struct App {
     pub spin: Spin,
     /// Where the last frame drew fans that turn, if it did: the screen must be drawn again soon.
     spin_area: Cell<Option<Rect>>,
+    /// On the overview, the fans together are picked (the line below the fans), not one fan.
+    pub together: bool,
+    /// The fans' bars as the last frame drew them, for the mouse.
+    sliders: RefCell<Vec<Slider>>,
+    /// The bar being dragged, and the speed last asked for from it.
+    drag: Option<Drag>,
+    /// anemo takes the mouse: a bar can be dragged. Off, the terminal selects text as usual.
+    pub mouse: bool,
+}
+
+/// A bar held down with the mouse.
+#[derive(Clone, Copy, Debug)]
+struct Drag {
+    slider: Slider,
+    last: Option<f64>,
 }
 
 impl App {
@@ -144,6 +164,10 @@ impl App {
             smoothed: None,
             spin: Spin::default(),
             spin_area: Cell::new(None),
+            together: false,
+            sliders: RefCell::new(Vec::new()),
+            drag: None,
+            mouse: true,
         }
     }
 
@@ -323,6 +347,129 @@ impl App {
         self.spin_area.set(area);
     }
 
+    /// Called by the fans panel as it draws: where its bars are.
+    pub fn set_sliders(&self, sliders: Vec<Slider>) {
+        *self.sliders.borrow_mut() = sliders;
+    }
+
+    /// The bars as the last frame drew them.
+    #[cfg(test)]
+    pub fn sliders(&self) -> Vec<Slider> {
+        self.sliders.borrow().clone()
+    }
+
+    /// The range the fans share, when they can be moved together.
+    pub fn shared_range(&self) -> Option<(f64, f64)> {
+        shared_range(&self.snapshot.as_ref()?.fans)
+    }
+
+    /// The speed every fan is held at by anemo, when they are all held (not following curves)
+    /// at one, and each reads manual, as a fan's own line says `held`.
+    pub fn held_together(&self) -> Option<f64> {
+        let fans = &self.snapshot.as_ref()?.fans;
+        let targets: Option<Vec<f64>> = fans
+            .iter()
+            .map(|f| match self.fan_control(f.index) {
+                Some(FanControl::Held { target }) if f.mode == Some(FanMode::Manual) => Some(target),
+                _ => None,
+            })
+            .collect();
+        let targets = targets?;
+        let first = *targets.first()?;
+        targets.iter().all(|t| (t - first).abs() < 1.0).then_some(first)
+    }
+
+    /// Whether anemo is taking any fan.
+    pub fn taking_any(&self) -> bool {
+        let Some(snapshot) = &self.snapshot else { return false };
+        snapshot.fans.iter().any(|f| matches!(self.fan_control(f.index), Some(FanControl::Taking { .. })))
+    }
+
+    /// Where a bar's handle goes: the speed being dragged to, else the one anemo holds.
+    pub fn thumb(&self, slides: Slides) -> Option<f64> {
+        if let Some(Drag { slider, last: Some(rpm) }) = self.drag
+            && slider.slides == slides
+        {
+            return Some(rpm);
+        }
+        match slides {
+            Slides::Fan { index, .. } => self.fan_control(index).and_then(FanControl::target),
+            Slides::All => self.held_together(),
+        }
+    }
+
+    /// The mouse. The wheel scrolls as the arrow keys do (the terminal turned it into arrows
+    /// before anemo took the mouse), but not on the curve page, where arrows move a point. On
+    /// the overview a press on a fan's lines picks it; dragging along its bar then holds it at
+    /// the speed under the pointer until the button lifts. A press alone asks for nothing, so a
+    /// click that only brings the window or pane forward cannot set a fan. The line below the
+    /// fans moves them all together.
+    pub fn on_mouse(&mut self, event: MouseEvent) -> Option<Request> {
+        if !self.mouse {
+            self.drag = None;
+            return None;
+        }
+        let arrow = match event.kind {
+            MouseEventKind::ScrollUp => Some(KeyCode::Up),
+            MouseEventKind::ScrollDown => Some(KeyCode::Down),
+            _ => None,
+        };
+        if let Some(code) = arrow {
+            if self.page == Page::Curve && !self.help {
+                return None;
+            }
+            return self.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+        if self.help || self.page != Page::Overview {
+            self.drag = None;
+            return None;
+        }
+        match event.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.notice = None;
+                self.drag = None;
+                let slider = self.sliders.borrow().iter().find(|s| s.on_lines(event.column, event.row)).copied()?;
+                match slider.slides {
+                    Slides::Fan { position, .. } => {
+                        self.selected = position;
+                        self.together = false;
+                    }
+                    Slides::All => self.together = true,
+                }
+                if !slider.on_bar(event.column, event.row) {
+                    return None;
+                }
+                if let Some(why) = self.read_only() {
+                    self.notice = Some(why.words().into());
+                    return None;
+                }
+                self.drag = Some(Drag { slider, last: None });
+                None
+            }
+            MouseEventKind::Drag(MouseButton::Left) => self.slide(event.column),
+            MouseEventKind::Up(_) => {
+                self.drag = None;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// The dragged bar at this column: a request when the speed there is new.
+    fn slide(&mut self, column: u16) -> Option<Request> {
+        let drag = self.drag.as_mut()?;
+        let rpm = drag.slider.rpm_at(column);
+        if drag.last == Some(rpm) {
+            return None;
+        }
+        drag.last = Some(rpm);
+        let request = match drag.slider.slides {
+            Slides::Fan { index, .. } => Request::Hold { fan: index, rpm },
+            Slides::All => Request::HoldAll { rpm },
+        };
+        self.manual(request)
+    }
+
     /// Called by the sensor list as it draws: the last line it can start at.
     pub fn set_scroll_max(&self, max: u16) {
         self.scroll_max.set(max);
@@ -331,6 +478,8 @@ impl App {
     /// Acts on a key; a key that acts on a fan comes back as a request for the device thread.
     pub fn on_key(&mut self, key: KeyEvent) -> Option<Request> {
         self.notice = None;
+        // A key ends a drag: the handle no longer stands for what the fans are asked.
+        self.drag = None;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
             self.quit = true;
@@ -353,6 +502,11 @@ impl App {
             KeyCode::Char('1') => self.page = Page::Overview,
             KeyCode::Char('2') => self.page = Page::Sensors,
             KeyCode::Char('3') => self.page = Page::Curve,
+            KeyCode::Char('m') => {
+                self.mouse = !self.mouse;
+                self.drag = None;
+                self.notice = Some(if self.mouse { MOUSE_ON } else { MOUSE_OFF }.into());
+            }
             _ if self.page == Page::Sensors => self.scroll_sensors(key.code, ctrl),
             _ if self.page == Page::Curve => return self.curve_key(key.code),
             KeyCode::Char('c') => self.page = Page::Curve,
@@ -450,47 +604,80 @@ impl App {
         self.curves.fan_mut(fan).curve.nudge(self.point, celsius, fraction);
     }
 
-    /// The overview's keys: they pick a fan and ask for a speed for it.
+    /// The overview's keys: they pick a fan, or below the last the fans together, and ask for a
+    /// speed for it.
     fn fan_key(&mut self, code: KeyCode) -> Option<Request> {
         let count = self.snapshot.as_ref().map_or(0, |s| s.fans.len());
         match code {
-            KeyCode::Char('j') | KeyCode::Down => self.selected = (self.selected + 1).min(count.saturating_sub(1)),
-            KeyCode::Char('k') | KeyCode::Up => self.selected = self.selected.saturating_sub(1),
-            _ => {
-                let request = self.fan_request(code)?;
-                if let Some(why) = self.read_only() {
-                    self.notice = Some(why.words().into());
-                    return None;
+            KeyCode::Char('j') | KeyCode::Down if !self.together => {
+                if self.selected + 1 < count {
+                    self.selected += 1;
+                } else if self.shared_range().is_some() {
+                    self.together = true;
                 }
-                match request {
-                    Request::Release { fan } if self.is_held_elsewhere(fan) => {
-                        self.notice = Some(elsewhere_words(fan));
-                        return None;
-                    }
-                    Request::ReleaseAll => self.notice = self.held_elsewhere().map(elsewhere_words),
-                    _ => {}
-                }
-                // A fan set by hand no longer follows its curve as anemo starts either.
-                let manual: Vec<u8> = match &request {
-                    Request::Hold { fan, .. } | Request::Step { fan, .. } | Request::Release { fan } => vec![*fan],
-                    Request::ReleaseAll => self.curves.fans.keys().copied().collect(),
-                    Request::Follow { .. } => Vec::new(),
-                };
-                for fan in manual {
-                    if self.curves.fan(fan).follow {
-                        self.curves.fan_mut(fan).follow = false;
-                        self.curves_changed = true;
-                    }
-                }
-                return Some(request);
             }
+            KeyCode::Char('k') | KeyCode::Up if self.together => self.together = false,
+            KeyCode::Char('k') | KeyCode::Up => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Char('j') | KeyCode::Down => {}
+            _ => return self.fan_request(code).and_then(|request| self.manual(request)),
         }
         None
+    }
+
+    /// A speed asked for by hand, by key or mouse: refused while anemo only reads, and a fan set
+    /// by hand no longer follows its curve as anemo starts either.
+    fn manual(&mut self, request: Request) -> Option<Request> {
+        if let Some(why) = self.read_only() {
+            self.notice = Some(why.words().into());
+            return None;
+        }
+        match request {
+            Request::Release { fan } if self.is_held_elsewhere(fan) => {
+                self.notice = Some(elsewhere_words(fan));
+                return None;
+            }
+            Request::ReleaseAll | Request::HoldAll { .. } | Request::StepAll { .. } => {
+                self.notice = self.held_elsewhere().map(elsewhere_words);
+            }
+            _ => {}
+        }
+        let every_fan = || -> Vec<u8> {
+            let mut fans: Vec<u8> = self.curves.fans.keys().copied().collect();
+            fans.extend(self.snapshot.iter().flat_map(|s| s.fans.iter().map(|f| f.index)));
+            fans
+        };
+        let manual: Vec<u8> = match &request {
+            Request::Hold { fan, .. } | Request::Step { fan, .. } | Request::Release { fan } => vec![*fan],
+            Request::ReleaseAll | Request::HoldAll { .. } | Request::StepAll { .. } => every_fan(),
+            Request::Follow { .. } => Vec::new(),
+        };
+        for fan in manual {
+            if self.curves.fan(fan).follow {
+                self.curves.fan_mut(fan).follow = false;
+                self.curves_changed = true;
+            }
+        }
+        Some(request)
     }
 
     fn fan_request(&self, code: KeyCode) -> Option<Request> {
         if code == KeyCode::Char('A') {
             return Some(Request::ReleaseAll);
+        }
+        if self.together
+            && let Some((_, high)) = self.shared_range()
+        {
+            let by = match code {
+                KeyCode::Char('+') | KeyCode::Char('=') => 100.0,
+                KeyCode::Char('-') | KeyCode::Char('_') => -100.0,
+                KeyCode::PageUp => 500.0,
+                KeyCode::PageDown => -500.0,
+                KeyCode::Char('x') => return Some(Request::HoldAll { rpm: high }),
+                KeyCode::Char('a') => return Some(Request::ReleaseAll),
+                _ => return None,
+            };
+            // The device thread steps from the speed it holds them at, so quick presses all count.
+            return Some(Request::StepAll { by });
         }
         let fan = self.snapshot.as_ref()?.fans.get(self.selected)?;
         let by = match code {

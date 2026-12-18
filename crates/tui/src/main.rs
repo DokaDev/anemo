@@ -16,9 +16,13 @@ mod cli;
 mod config;
 mod device;
 mod format;
+mod slider;
 mod spin;
 mod theme;
 mod ui;
+
+#[cfg(test)]
+mod tests;
 
 use std::io::{self, IsTerminal, Write};
 use std::mem::ManuallyDrop;
@@ -170,10 +174,36 @@ fn install_panic_hook() {
     }));
 }
 
-/// Leaves the full-screen view and shows the cursor, printing nothing whatever fails.
+/// Leaves the full-screen view, gives the mouse back and shows the cursor, printing nothing
+/// whatever fails.
 fn restore_terminal() {
+    let _ = give_back_mouse(&mut io::stdout());
     let _ = ratatui::try_restore();
     let _ = execute!(io::stdout(), Show);
+}
+
+/// Stops the terminal reporting the mouse to anemo.
+fn give_back_mouse(out: &mut impl Write) -> io::Result<()> {
+    execute!(out, MouseOff)
+}
+
+/// Has the terminal report mouse presses, releases and drags, not mere moves (those would wake
+/// anemo at every twitch of the pointer), in SGR form, which has no column limit.
+struct MouseOn;
+
+impl crossterm::Command for MouseOn {
+    fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
+        f.write_str("\x1b[?1000h\x1b[?1002h\x1b[?1006h")
+    }
+}
+
+/// Stops every mouse report `MouseOn` or anything else asked for.
+struct MouseOff;
+
+impl crossterm::Command for MouseOff {
+    fn write_ansi(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
+        f.write_str("\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l")
+    }
 }
 
 /// Writes a line to stderr, ignoring a closed one.
@@ -290,7 +320,7 @@ async fn run(
 /// The full-screen terminal, set up without ratatui's panic hook (see `install_panic_hook`).
 fn open_terminal() -> io::Result<DefaultTerminal> {
     enable_raw_mode()?;
-    execute!(io::stdout(), EnterAlternateScreen)?;
+    execute!(io::stdout(), EnterAlternateScreen, MouseOn)?;
     Terminal::new(CrosstermBackend::new(io::stdout()))
 }
 
@@ -315,6 +345,8 @@ async fn event_loop(
     let mut unsaved = false;
     let mut saved_at = Instant::now();
     // While a fan drawing turns, the screen is drawn every frame; else only when something comes.
+    // The mouse as the terminal was told (it is turned on as the terminal opens).
+    let mut mouse_on = true;
     let mut frames = time::interval(spin::FRAME);
     frames.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let result = loop {
@@ -341,6 +373,16 @@ async fn event_loop(
                         let _ = commands.send(Command::Control(request));
                     }
                     unsaved |= app.take_curves_changed();
+                    if app.mouse != mouse_on {
+                        mouse_on = app.mouse;
+                        let _ = if mouse_on { execute!(io::stdout(), MouseOn) } else { execute!(io::stdout(), MouseOff) };
+                    }
+                }
+                Some(Ok(Event::Mouse(mouse))) => {
+                    if let Some(request) = app.on_mouse(mouse) {
+                        let _ = commands.send(Command::Control(request));
+                    }
+                    unsaved |= app.take_curves_changed();
                 }
                 Some(Ok(_)) => {}
                 Some(Err(e)) => break Err(e),
@@ -353,6 +395,10 @@ async fn event_loop(
             _ = stop.recv() => {}
             _ = frames.tick(), if app.spin_drawn() => {}
             _ = resumed.recv() => {
+                // Whatever ran meanwhile may have turned the mouse off.
+                if mouse_on {
+                    let _ = execute!(io::stdout(), MouseOn);
+                }
                 if let Err(e) = terminal.clear() {
                     break Err(e);
                 }

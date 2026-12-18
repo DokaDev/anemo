@@ -1,17 +1,20 @@
 use std::time::{Duration, Instant};
 
+use anemo_core::control::Request;
 use anemo_core::control::{ControlError, ControlStatus, FanControl, Guard};
 use anemo_core::sample::{STALE_AFTER, Sampler};
 use anemo_core::smc::fake::FakeSmc;
 use anemo_core::system::Machine;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
 use ratatui::style::Color;
 
 use super::render;
-use crate::app::{App, Page, ReadOnly};
+use crate::app::{App, MOUSE_OFF, MOUSE_ON, Page, ReadOnly};
+use crate::slider::Slides;
 use crate::spin::FRAME;
 use crate::theme::{Depth, Theme};
 use crate::ui::fan_art::{Part, art};
@@ -184,6 +187,8 @@ fn help_lists_the_keys() {
             "chart window: 1m, 5m, 10m",
             "+ -  PgUp PgDn  overview: ±100, ±500 rpm (sudo)",
             "x  a  A  overview: max, auto, all auto",
+            "j k  ↓ ↑  overview: pick a fan, or All below them",
+            "m  mouse on/off (off: select text)",
             "held for 30s",
             RESTORE_NOTE.trim(),
         ],
@@ -523,7 +528,7 @@ fn the_overview_draws_each_fan_turning_when_there_is_room() {
     let screen = draw(&app, 140, 45);
     // Side by side, a drawing in each half of the panel.
     let (left, right) = (braille_in(&screen, 6..17, 1..23), braille_in(&screen, 6..17, 23..45));
-    assert!(left > 80 && right > 80, "{left} and {right} cells\n{screen}");
+    assert!(left > 50 && right > 50, "{left} and {right} cells\n{screen}");
     // Each has its fan's name below, the selected one marked.
     let names = drawing_names(&screen);
     assert_eq!(names.len(), 1, "{names:?}\n{screen}");
@@ -591,7 +596,7 @@ fn stopped_fans_are_drawn_still() {
     let t0 = Instant::now();
     app.advance_spin(t0);
     let before = draw(&app, 140, 45);
-    assert!(fan_drawing(&before) > 160, "{before}");
+    assert!(fan_drawing(&before) > 100, "{before}");
     assert!(!app.spin_drawn(), "a still screen is drawn again every frame");
     app.advance_spin(t0 + Duration::from_millis(200));
     assert_eq!(before, draw(&app, 140, 45));
@@ -642,18 +647,18 @@ fn the_fans_keep_turning_beside_the_help_and_rest_under_it() {
     press(&mut app, KeyCode::Char('?'));
     // At 140×45 the help sits mid-screen and the drawings stay in view: they go on turning.
     let screen = draw(&app, 140, 45);
-    assert!(fan_drawing(&screen) > 160, "{screen}");
+    assert!(fan_drawing(&screen) > 100, "{screen}");
     assert!(app.spin_drawn());
-    // At 60×34 the help covers them both: nothing turning is in view.
+    // At 60×40 the help covers them both: nothing turning is in view.
     press(&mut app, KeyCode::Char('?'));
-    draw(&app, 60, 34);
-    assert!(app.spin_drawn(), "no drawings at 60×34 to cover");
+    draw(&app, 60, 40);
+    assert!(app.spin_drawn(), "no drawings at 60×40 to cover");
     press(&mut app, KeyCode::Char('?'));
-    let screen = draw(&app, 60, 34);
-    assert_eq!(braille_in(&screen, 0..34, 0..28), 0, "{screen}");
+    let screen = draw(&app, 60, 40);
+    assert_eq!(braille_in(&screen, 0..40, 0..28), 0, "{screen}");
     assert!(!app.spin_drawn());
     press(&mut app, KeyCode::Char('?'));
-    draw(&app, 60, 34);
+    draw(&app, 60, 40);
     assert!(app.spin_drawn());
 }
 
@@ -673,6 +678,23 @@ fn drawing_styles(buffer: &Buffer, x: u16, y: u16, cols: u16, rows: u16, turn: f
     out
 }
 
+/// Where the two drawings lie at 140×45: the box round the braille in each half of the fans
+/// panel (the ring meets all four sides of a drawing).
+fn drawing_rects(buffer: &Buffer) -> Vec<(u16, u16, u16, u16)> {
+    [(1u16, 23u16), (23, 45)]
+        .into_iter()
+        .map(|(x0, x1)| {
+            let cells: Vec<(u16, u16)> = (2..17u16)
+                .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+                .filter(|&(x, y)| buffer.cell((x, y)).unwrap().symbol().chars().next().is_some_and(is_braille))
+                .collect();
+            let (left, right) = (cells.iter().map(|c| c.0).min().unwrap(), cells.iter().map(|c| c.0).max().unwrap());
+            let (top, bottom) = (cells.iter().map(|c| c.1).min().unwrap(), cells.iter().map(|c| c.1).max().unwrap());
+            (left, top, right - left + 1, bottom - top + 1)
+        })
+        .collect()
+}
+
 fn draw_buffer(app: &App, width: u16, height: u16) -> Buffer {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|frame| render(frame, app)).unwrap();
@@ -688,12 +710,11 @@ fn the_blades_take_their_fans_colour_and_the_ring_and_hub_keep_theirs() {
     for step in 0..8u32 {
         app.advance_spin(t0 + FRAME * step);
         let buffer = draw_buffer(&app, 140, 45);
-        // At 140×45 the two drawings are 18×9, at columns 3 and 25 from row 7.
-        for (i, x) in [(0usize, 3u16), (1, 25)] {
+        for (i, (x, y, cols, rows)) in drawing_rects(&buffer).into_iter().enumerate() {
             let fan = &app.snapshot().unwrap().fans[i];
             let blade = theme.fan_level(fan.fraction().unwrap());
             let mut parts = Vec::new();
-            for (part, colour) in drawing_styles(&buffer, x, 7, 18, 9, app.spin.turn(fan.index)) {
+            for (part, colour) in drawing_styles(&buffer, x, y, cols, rows, app.spin.turn(fan.index)) {
                 let wanted = match part {
                     Part::Ring => fg(theme.border()),
                     Part::Hub => fg(theme.text()),
@@ -716,11 +737,312 @@ fn a_stopped_fan_is_drawn_dim_throughout() {
     app.advance_spin(Instant::now());
     let buffer = draw_buffer(&app, 140, 45);
     let dim = Theme::new(Depth::TrueColor).dim().fg.unwrap();
-    for (i, x) in [(0u8, 3u16), (1, 25)] {
-        let styles = drawing_styles(&buffer, x, 7, 18, 9, app.spin.turn(i));
+    for (i, (x, y, cols, rows)) in drawing_rects(&buffer).into_iter().enumerate() {
+        let i = i as u8;
+        let styles = drawing_styles(&buffer, x, y, cols, rows, app.spin.turn(i));
         assert!(!styles.is_empty());
         for (part, colour) in styles {
             assert_eq!(colour, dim, "fan {i}: a {part:?} cell is not dim");
         }
     }
+}
+
+/// An app that may control the fans (as with root), both with the system.
+fn root_app() -> App {
+    let mut app = app();
+    let fans = vec![(0, FanControl::System), (1, FanControl::System)];
+    app.set_control(Ok(ControlStatus { fans, guard: None, unlock_not_back: false }), false);
+    app
+}
+
+fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }
+}
+
+fn down(column: u16, row: u16) -> MouseEvent {
+    mouse(MouseEventKind::Down(MouseButton::Left), column, row)
+}
+
+fn drag(column: u16, row: u16) -> MouseEvent {
+    mouse(MouseEventKind::Drag(MouseButton::Left), column, row)
+}
+
+fn up(column: u16, row: u16) -> MouseEvent {
+    mouse(MouseEventKind::Up(MouseButton::Left), column, row)
+}
+
+/// The bar of what `slides` moves, as the last frame drew it.
+fn bar(app: &App, slides: Slides) -> Rect {
+    app.sliders().into_iter().find(|s| s.slides == slides).unwrap_or_else(|| panic!("no bar for {slides:?}")).bar
+}
+
+const FAN0: Slides = Slides::Fan { position: 0, index: 0 };
+const FAN1: Slides = Slides::Fan { position: 1, index: 1 };
+
+#[test]
+fn the_overview_has_a_line_for_the_fans_together() {
+    let screen = draw(&app(), 140, 45);
+    assert_shows(&screen, &[" All ", "together · 1,458–5,349"]);
+}
+
+#[test]
+fn dragging_a_fans_bar_holds_it_where_the_pointer_is() {
+    let mut app = root_app();
+    draw(&app, 140, 45);
+    let b = bar(&app, FAN0);
+    assert_eq!(app.on_mouse(down(b.x + 4, b.y)), None, "a press alone asks for nothing");
+    assert_eq!(app.on_mouse(drag(b.x, b.y)), Some(Request::Hold { fan: 0, rpm: 1350.0 }));
+    assert_eq!(app.on_mouse(drag(b.right() - 1, b.y + 3)), Some(Request::Hold { fan: 0, rpm: 5349.0 }), "any row");
+    assert_eq!(app.on_mouse(drag(b.right() + 20, b.y)), None, "past the end is the end, asked once");
+    let middle = app.on_mouse(drag(b.x + b.width / 2, b.y));
+    assert!(matches!(middle, Some(Request::Hold { fan: 0, rpm }) if (3000.0..3700.0).contains(&rpm)), "{middle:?}");
+    assert_eq!(app.on_mouse(up(b.x, b.y)), None);
+    assert_eq!(app.on_mouse(drag(b.x, b.y)), None, "the button is up");
+}
+
+#[test]
+fn a_press_on_a_fans_name_picks_it_and_asks_for_nothing() {
+    let mut app = root_app();
+    draw(&app, 140, 45);
+    let b = bar(&app, FAN1);
+    assert_eq!(app.on_mouse(down(2, b.y + 1)), None);
+    assert_eq!(app.selected, 1);
+    assert!(!app.together);
+    assert_eq!(app.on_mouse(drag(b.x + 3, b.y)), None, "no bar was pressed");
+}
+
+#[test]
+fn the_together_bar_holds_every_fan_within_the_range_they_share() {
+    let mut app = root_app();
+    draw(&app, 140, 45);
+    let b = bar(&app, Slides::All);
+    assert_eq!(app.on_mouse(down(b.x + 3, b.y)), None);
+    assert!(app.together);
+    assert_eq!(app.on_mouse(drag(b.right() - 1, b.y)), Some(Request::HoldAll { rpm: 5349.0 }));
+    assert_eq!(app.on_mouse(drag(b.x, b.y)), Some(Request::HoldAll { rpm: 1458.0 }));
+}
+
+#[test]
+fn a_bar_shows_its_handle_where_it_is_dragged() {
+    let mut app = root_app();
+    draw(&app, 140, 45);
+    let b = bar(&app, FAN0);
+    app.on_mouse(down(b.x + 3, b.y));
+    app.on_mouse(drag(b.x + 10, b.y));
+    let screen = draw(&app, 140, 45);
+    let row: String = screen.lines().nth(usize::from(b.y)).unwrap().chars().collect();
+    assert_eq!(row.chars().position(|c| c == '┃'), Some(usize::from(b.x + 10)), "{row}");
+}
+
+#[test]
+fn the_mouse_asks_for_nothing_when_anemo_only_reads() {
+    let mut app = app();
+    draw(&app, 140, 45);
+    let b = bar(&app, FAN0);
+    assert_eq!(app.on_mouse(down(b.x + 5, b.y)), None);
+    assert_eq!(app.notice.as_deref(), Some(ReadOnly::NotRoot.words()));
+    assert_eq!(app.on_mouse(drag(b.x + 9, b.y)), None);
+    let screen = draw(&app, 140, 45);
+    assert_hides(&screen, &["┃"]);
+}
+
+#[test]
+fn the_mouse_does_nothing_off_the_overview_under_the_help_or_turned_off() {
+    let mut app = root_app();
+    draw(&app, 140, 45);
+    let b = bar(&app, FAN0);
+    press(&mut app, KeyCode::Char('?'));
+    assert_eq!(app.on_mouse(down(b.x, b.y)), None);
+    press(&mut app, KeyCode::Char('?'));
+    press(&mut app, KeyCode::Char('2'));
+    assert_eq!(app.on_mouse(down(b.x, b.y)), None);
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Char('m'));
+    assert!(!app.mouse);
+    assert_eq!(app.notice.as_deref(), Some(MOUSE_OFF));
+    assert_eq!(app.on_mouse(down(b.x, b.y)), None);
+    press(&mut app, KeyCode::Char('m'));
+    assert_eq!(app.notice.as_deref(), Some(MOUSE_ON));
+    app.on_mouse(down(b.x, b.y));
+    assert!(app.on_mouse(drag(b.x + 5, b.y)).is_some());
+}
+
+#[test]
+fn turning_the_mouse_off_ends_a_drag() {
+    let mut app = root_app();
+    draw(&app, 140, 45);
+    let b = bar(&app, FAN0);
+    app.on_mouse(down(b.x, b.y));
+    assert!(app.on_mouse(drag(b.x + 3, b.y)).is_some());
+    press(&mut app, KeyCode::Char('m'));
+    press(&mut app, KeyCode::Char('m'));
+    assert_eq!(app.on_mouse(drag(b.x + 8, b.y)), None);
+}
+
+#[test]
+fn the_keys_reach_the_fans_together_below_the_last_fan() {
+    let mut app = root_app();
+    press(&mut app, KeyCode::Char('j'));
+    press(&mut app, KeyCode::Char('j'));
+    assert!(app.together);
+    let screen = draw(&app, 140, 45);
+    assert_shows(&screen, &["▸All"]);
+    // The fans' own lines are not marked.
+    let rows: Vec<&str> = screen.lines().collect();
+    assert!(rows[2].starts_with("│ Fan 0") && rows[4].starts_with("│ Fan 1"), "{screen}");
+    // The drawings both carry the mark.
+    let names = drawing_names(&screen);
+    assert!(names[0].starts_with("▸Fan 0") && names[0].ends_with("▸Fan 1"), "{names:?}");
+    assert_eq!(app.on_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE)), Some(Request::StepAll { by: 100.0 }));
+    assert_eq!(app.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE)), Some(Request::StepAll { by: -500.0 }));
+    assert_eq!(
+        app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+        Some(Request::HoldAll { rpm: 5349.0 })
+    );
+    assert_eq!(app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)), Some(Request::ReleaseAll));
+    press(&mut app, KeyCode::Char('j'));
+    assert!(app.together, "nothing below");
+    press(&mut app, KeyCode::Char('k'));
+    assert!(!app.together);
+    assert_eq!(app.selected, 1);
+}
+
+#[test]
+fn moving_the_fans_together_stops_their_curves_as_anemo_starts() {
+    let mut app = root_app();
+    app.curves.fan_mut(0).follow = true;
+    app.curves.fan_mut(1).follow = true;
+    app.together = true;
+    assert!(app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)).is_some());
+    assert!(!app.curves.fan(0).follow && !app.curves.fan(1).follow);
+    assert!(app.take_curves_changed());
+}
+
+#[test]
+fn a_single_fan_has_no_line_for_the_fans_together() {
+    let smc = FakeSmc::m3_pro();
+    smc.remove("F0Ac");
+    let mut app = app_from(smc, &[Duration::ZERO]);
+    let screen = draw(&app, 140, 45);
+    assert_hides(&screen, &[" All ", "together"]);
+    press(&mut app, KeyCode::Char('j'));
+    assert!(!app.together);
+}
+
+#[test]
+fn a_click_that_only_brings_the_pane_forward_sets_no_fan() {
+    let mut app = root_app();
+    app.curves.fan_mut(0).follow = true;
+    draw(&app, 140, 45);
+    let b = bar(&app, FAN0);
+    assert_eq!(app.on_mouse(down(b.x + 6, b.y)), None);
+    assert_eq!(app.on_mouse(up(b.x + 6, b.y)), None);
+    assert!(app.curves.fan(0).follow, "its curve is still followed as anemo starts");
+    assert!(!app.take_curves_changed());
+    assert_hides(&draw(&app, 140, 45), &["┃"]);
+}
+
+#[test]
+fn dragging_a_bar_stops_its_fans_curves_as_anemo_starts() {
+    let mut app = root_app();
+    app.curves.fan_mut(0).follow = true;
+    app.curves.fan_mut(1).follow = true;
+    draw(&app, 140, 45);
+    let b = bar(&app, FAN0);
+    app.on_mouse(down(b.x, b.y));
+    assert!(app.on_mouse(drag(b.x + 4, b.y)).is_some());
+    assert!(!app.curves.fan(0).follow && app.curves.fan(1).follow);
+    assert!(app.take_curves_changed());
+    app.on_mouse(up(b.x + 4, b.y));
+    let all = bar(&app, Slides::All);
+    app.on_mouse(down(all.x, all.y));
+    assert!(app.on_mouse(drag(all.x + 4, all.y)).is_some());
+    assert!(!app.curves.fan(1).follow);
+}
+
+#[test]
+fn a_press_on_a_fan_after_the_together_line_picks_that_fan() {
+    let mut app = root_app();
+    draw(&app, 140, 45);
+    let all = bar(&app, Slides::All);
+    app.on_mouse(down(all.x, all.y));
+    assert!(app.together);
+    let b = bar(&app, FAN1);
+    app.on_mouse(down(2, b.y));
+    assert!(!app.together);
+    assert_eq!(
+        app.on_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE)),
+        Some(Request::Step { fan: 1, by: 100.0 })
+    );
+}
+
+#[test]
+fn a_key_ends_a_drag_and_its_handle() {
+    let mut app = root_app();
+    draw(&app, 140, 45);
+    let b = bar(&app, FAN0);
+    app.on_mouse(down(b.x, b.y));
+    app.on_mouse(drag(b.x + 6, b.y));
+    press(&mut app, KeyCode::Char('w'));
+    assert_hides(&draw(&app, 140, 45), &["┃"]);
+    assert_eq!(app.on_mouse(drag(b.x + 9, b.y)), None);
+}
+
+#[test]
+fn the_wheel_scrolls_the_sensors_and_picks_fans_but_leaves_curves_alone() {
+    let mut app = app();
+    let wheel = |app: &mut App, kind| app.on_mouse(mouse(kind, 50, 10));
+    press(&mut app, KeyCode::Char('2'));
+    // Short enough that the fake's few sensors scroll.
+    draw(&app, 140, 8);
+    wheel(&mut app, MouseEventKind::ScrollDown);
+    wheel(&mut app, MouseEventKind::ScrollDown);
+    assert_eq!(app.scroll, 2);
+    wheel(&mut app, MouseEventKind::ScrollUp);
+    assert_eq!(app.scroll, 1);
+    press(&mut app, KeyCode::Char('1'));
+    wheel(&mut app, MouseEventKind::ScrollDown);
+    assert_eq!(app.selected, 1);
+    press(&mut app, KeyCode::Char('3'));
+    let before = app.curves.fan(1).curve;
+    assert_eq!(wheel(&mut app, MouseEventKind::ScrollUp), None);
+    assert_eq!(app.curves.fan(1).curve, before, "the wheel moved a point");
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Char('m'));
+    wheel(&mut app, MouseEventKind::ScrollUp);
+    assert_eq!(app.selected, 1, "the mouse is off");
+}
+
+#[test]
+fn the_together_line_keeps_its_target_on_a_narrow_screen() {
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("F0Md", 1);
+    smc.set_u8("F1Md", 1);
+    let mut app = app_from(smc, &[Duration::ZERO]);
+    let fans = vec![(0, FanControl::Held { target: 2000.0 }), (1, FanControl::Held { target: 2000.0 })];
+    app.set_control(Ok(ControlStatus { fans, guard: None, unlock_not_back: false }), false);
+    let screen = draw(&app, 80, 24);
+    assert_shows(&screen, &["held · target 2,000"]);
+}
+
+#[test]
+fn the_together_line_says_taking_while_a_fan_is_taken_and_held_only_when_all_are() {
+    let mut app = app();
+    let fans = vec![(0, FanControl::Taking { target: 2000.0 }), (1, FanControl::Held { target: 2000.0 })];
+    app.set_control(Ok(ControlStatus { fans, guard: None, unlock_not_back: false }), false);
+    let screen = draw(&app, 140, 45);
+    assert_shows(&screen, &["taking · 1,458–5,349"]);
+    // Held by anemo, but the fans still read automatic: not held yet.
+    let fans = vec![(0, FanControl::Held { target: 2000.0 }), (1, FanControl::Held { target: 2000.0 })];
+    app.set_control(Ok(ControlStatus { fans, guard: None, unlock_not_back: false }), false);
+    assert_shows(&draw(&app, 140, 45), &["together · 1,458–5,349"]);
+}
+
+#[test]
+fn the_sensors_page_says_what_m_did() {
+    let mut app = app();
+    press(&mut app, KeyCode::Char('2'));
+    assert_shows(&draw(&app, 140, 45), &["j/k scroll"]);
+    press(&mut app, KeyCode::Char('m'));
+    assert_shows(&draw(&app, 140, 45), &[MOUSE_OFF]);
 }

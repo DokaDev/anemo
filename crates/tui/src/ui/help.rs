@@ -15,14 +15,15 @@ use crate::format;
 pub fn render(frame: &mut Frame, area: Rect, app: &App) -> Rect {
     let theme = &app.theme;
     let windows = WINDOWS.map(format::span).join(", ");
-    let keys: [(&str, String); 15] = [
+    let keys: [(&str, String); 16] = [
         ("q  Esc", "quit".into()),
         ("?", "this help".into()),
         ("Tab  1 2 3", "page: overview, sensors, curve".into()),
         ("w", format!("chart window: {windows}")),
-        ("j k  ↓ ↑", "overview: pick a fan".into()),
+        ("j k  ↓ ↑", "overview: pick a fan, or All below them".into()),
         ("+ -  PgUp PgDn", "overview: ±100, ±500 rpm (sudo)".into()),
         ("x  a  A", "overview: max, auto, all auto".into()),
+        ("m", "mouse on/off (off: select text)".into()),
         ("c  3", "the selected fan's curve".into()),
         ("h l H L j k", "curve: pick and move a point".into()),
         ("n d p", "curve: add, delete, preset".into()),

@@ -20,8 +20,7 @@ const CELL_W: u16 = 11;
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
     let theme = &app.theme;
-    let block = panel(theme, format!("Sensors · {}", snapshot.sensors.len()))
-        .title_bottom(Line::styled(" j/k scroll · g/G ends ", theme.dim()).right_aligned());
+    let block = panel(theme, format!("Sensors · {}", snapshot.sensors.len()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 

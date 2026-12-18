@@ -33,10 +33,12 @@ sudo ./target/release/anemo               # and control the fans
 |---|---|
 | `Tab`, `1`, `2`, `3` | overview, sensors, curve |
 | `w` | chart window: 1, 5 or 10 minutes |
-| `j` `k` | overview: pick a fan; sensors: scroll (`g` `G` ends) |
+| `j` `k` | overview: pick a fan, or All below them; sensors: scroll (`g` `G` ends) |
 | `+` `-`, `PgUp` `PgDn` | hold the fan 100 or 500 rpm faster or slower (root) |
 | `x` | hold it at its maximum (root) |
 | `a`, `A` | hand it, or every fan, back to the system (root) |
+| `m` | mouse on or off (on at start; off, the terminal selects text) |
+| mouse | overview: drag a fan's bar to hold it where the pointer is (root; a press alone does nothing); All's bar moves them together. The wheel scrolls as the arrow keys do, except on the curve page |
 | `c` | the selected fan's curve |
 | curve: `h` `l`, `H` `L`, `j` `k` (`J` `K`) | pick a point, move it 1 °C, 5% (1%) |
 | curve: `n` `d`, `p`, `[` `]` | add, delete a point; next preset; the other fan |
@@ -48,7 +50,9 @@ sudo ./target/release/anemo               # and control the fans
 
 The SMC enforces nothing, so anemo does:
 
-- A target stays within the fan's own minimum and maximum, as the firmware reports them.
+- A target stays within the fan's own minimum and maximum, as the firmware reports them. The
+  fans moved together (All) go at one speed within the range they share, so none goes past
+  the slowest one's maximum.
 - A fan is handed back by writing automatic whatever its mode reads (a read just after anemo's
   own write can still show the mode before it), and for 5 seconds after anemo makes sure it
   stays back: a fan that turns manual again at anemo's target is handed back again, one that

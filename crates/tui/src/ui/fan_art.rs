@@ -191,7 +191,7 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, app: &App, fans: &[FanReadin
             })
             .collect();
         frame.render_widget(Paragraph::new(lines), drawing);
-        let name = if i == app.selected {
+        let name = if app.together || i == app.selected {
             Line::from(vec![
                 Span::styled("▸", theme.heading()),
                 Span::styled(format!("Fan {}", fan.index), theme.heading()),
