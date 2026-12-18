@@ -83,13 +83,17 @@ fn tab_and_numbers_switch_pages() {
     press(&mut a, KeyCode::Tab);
     assert_eq!(a.page, Page::Sensors);
     press(&mut a, KeyCode::Tab);
+    assert_eq!(a.page, Page::Curve);
+    press(&mut a, KeyCode::Tab);
     assert_eq!(a.page, Page::Overview, "Tab wraps around");
     press(&mut a, KeyCode::BackTab);
-    assert_eq!(a.page, Page::Sensors, "Shift-Tab wraps the other way");
+    assert_eq!(a.page, Page::Curve, "Shift-Tab wraps the other way");
     press(&mut a, KeyCode::Char('1'));
     assert_eq!(a.page, Page::Overview);
     press(&mut a, KeyCode::Char('2'));
     assert_eq!(a.page, Page::Sensors);
+    press(&mut a, KeyCode::Char('3'));
+    assert_eq!(a.page, Page::Curve);
 }
 
 #[test]
@@ -303,4 +307,104 @@ fn a_on_any_fan_held_elsewhere_says_so() {
     key(&mut a, KeyCode::Char('j'));
     assert_eq!(key(&mut a, KeyCode::Char('a')), None);
     assert!(a.notice.as_deref().is_some_and(|n| n.starts_with("fan 1 manual")));
+}
+
+fn on_curve_page(root: bool) -> App {
+    let mut a = app_with_fans(root);
+    key(&mut a, KeyCode::Char('c'));
+    assert_eq!(a.page, Page::Curve, "c on the overview opens the curve");
+    a
+}
+
+#[test]
+fn curve_keys_pick_and_move_points_and_mark_the_curves_changed() {
+    use anemo_core::curve::{Point, Preset};
+    let mut a = on_curve_page(true);
+    assert_eq!(a.curves.fan(0).curve, Preset::Balanced.curve());
+    assert!(!a.take_curves_changed());
+    key(&mut a, KeyCode::Char('l'));
+    assert_eq!(a.point, 1);
+    assert_eq!(key(&mut a, KeyCode::Char('L')), None, "not following: nothing to tell the device");
+    key(&mut a, KeyCode::Char('k'));
+    key(&mut a, KeyCode::Char('J'));
+    assert_eq!(a.curves.fan(0).curve.points()[1], Point::new(61.0, 0.29));
+    assert!(a.take_curves_changed());
+    assert!(!a.take_curves_changed(), "taken once");
+    for _ in 0..10 {
+        key(&mut a, KeyCode::Char('l'));
+    }
+    assert_eq!(a.point, 3, "not past the last point");
+    key(&mut a, KeyCode::Char('n'));
+    assert_eq!(a.curves.fan(0).curve.points().len(), 5);
+    key(&mut a, KeyCode::Char('d'));
+    key(&mut a, KeyCode::Char('d'));
+    key(&mut a, KeyCode::Char('d'));
+    assert_eq!(a.curves.fan(0).curve.points().len(), 2);
+    key(&mut a, KeyCode::Char('d'));
+    assert!(a.notice.as_deref().is_some_and(|n| n.contains("at least 2 points")));
+}
+
+#[test]
+fn p_cycles_the_presets() {
+    use anemo_core::curve::Preset;
+    let mut a = on_curve_page(true);
+    key(&mut a, KeyCode::Char('p'));
+    assert_eq!(a.curves.fan(0).curve, Preset::Cool.curve(), "after Balanced");
+    key(&mut a, KeyCode::Char('p'));
+    assert_eq!(a.curves.fan(0).curve, Preset::Quiet.curve());
+    key(&mut a, KeyCode::Char('L'));
+    key(&mut a, KeyCode::Char('p'));
+    assert_eq!(a.curves.fan(0).curve, Preset::Quiet.curve(), "a custom curve starts the presets over");
+}
+
+#[test]
+fn enter_follows_the_curve_and_a_stops() {
+    use anemo_core::curve::Preset;
+    let mut a = on_curve_page(true);
+    assert_eq!(key(&mut a, KeyCode::Enter), Some(Request::Follow { fan: 0, curve: Preset::Balanced.curve() }));
+    assert!(a.curves.fan(0).follow);
+    assert!(a.take_curves_changed());
+    assert_eq!(key(&mut a, KeyCode::Char('a')), Some(Request::Release { fan: 0 }));
+    assert!(!a.curves.fan(0).follow);
+}
+
+#[test]
+fn an_edit_to_a_followed_curve_goes_to_the_device_at_once() {
+    let mut a = on_curve_page(true);
+    a.on_message(Message::Control(status(vec![(0, FanControl::Following { target: 3000.0 })])));
+    let request = key(&mut a, KeyCode::Char('k'));
+    let Some(Request::Follow { fan: 0, curve }) = request else { panic!("{request:?}") };
+    assert_eq!(curve.points()[0].fraction, 0.05);
+}
+
+#[test]
+fn without_root_the_curve_is_edited_and_kept_but_not_followed() {
+    let mut a = on_curve_page(false);
+    assert_eq!(key(&mut a, KeyCode::Enter), None);
+    assert_eq!(a.notice.as_deref(), Some(ReadOnly::NotRoot.words()));
+    assert!(!a.curves.fan(0).follow);
+    key(&mut a, KeyCode::Char('k'));
+    assert!(a.take_curves_changed(), "the edit is saved for a later sudo run");
+}
+
+#[test]
+fn brackets_pick_the_other_fan_on_the_curve_page() {
+    let mut a = on_curve_page(true);
+    key(&mut a, KeyCode::Char('l'));
+    key(&mut a, KeyCode::Char(']'));
+    assert_eq!((a.selected, a.point), (1, 0));
+    key(&mut a, KeyCode::Char(']'));
+    assert_eq!(a.selected, 1);
+    key(&mut a, KeyCode::Char('['));
+    assert_eq!(a.selected, 0);
+}
+
+#[test]
+fn what_the_curve_asks_for_now_is_worked_out() {
+    let a = on_curve_page(true);
+    // The hottest is Tp0c at 87.8 °C; Balanced there is 0.6 + 0.4 * 12.8 / 15.
+    let (c, f, rpm) = a.curve_now().unwrap();
+    assert!((c - 87.8).abs() < 0.01);
+    assert!((f - (0.6 + 0.4 * 12.8 / 15.0)).abs() < 0.001);
+    assert_eq!(rpm, (1350.0 + f * 3999.0).round());
 }

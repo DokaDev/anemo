@@ -10,13 +10,15 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anemo_core::control::{ControlError, ControlStatus, FanControl, Request};
-use anemo_core::fan::FanMode;
+use anemo_core::curve::{self, Curve, Preset};
+use anemo_core::fan::{FanMode, FanReading};
 use anemo_core::history::Ring;
 use anemo_core::sample::Snapshot;
 use anemo_core::sensor::Group;
 use anemo_core::system::Machine;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::config::Curves;
 use crate::device::Message;
 use crate::format;
 use crate::theme::Theme;
@@ -56,10 +58,12 @@ pub enum Page {
     Overview,
     /// Every sensor.
     Sensors,
+    /// The selected fan's curve, to edit and follow.
+    Curve,
 }
 
 impl Page {
-    pub const ALL: [Page; 2] = [Page::Overview, Page::Sensors];
+    pub const ALL: [Page; 3] = [Page::Overview, Page::Sensors, Page::Curve];
 
     /// The page `by` places after this one, wrapping around.
     fn step(self, by: isize) -> Page {
@@ -94,6 +98,12 @@ pub struct App {
     pub selected: usize,
     /// A word for the last key, shown in the status line until the next key.
     pub notice: Option<String>,
+    /// Each fan's curve, and whether anemo follows it as it starts.
+    pub curves: Curves,
+    /// The point the curve keys move, on the curve page.
+    pub point: usize,
+    /// The curves changed since they were last saved.
+    curves_changed: bool,
 }
 
 impl App {
@@ -117,7 +127,30 @@ impl App {
             other_app: false,
             selected: 0,
             notice: None,
+            curves: Curves::default(),
+            point: 0,
+            curves_changed: false,
         }
+    }
+
+    /// Whether the curves changed since the last call: the caller saves them.
+    pub fn take_curves_changed(&mut self) -> bool {
+        std::mem::take(&mut self.curves_changed)
+    }
+
+    /// The fan the fan keys and the curve page act on.
+    pub fn selected_fan(&self) -> Option<&FanReading> {
+        self.snapshot.as_ref()?.fans.get(self.selected)
+    }
+
+    /// What the selected fan's curve asks for now: the hottest CPU or GPU sensor, the place
+    /// in the range at it, and the rpm for that place.
+    pub fn curve_now(&self) -> Option<(f64, f64, f64)> {
+        let fan = self.selected_fan()?;
+        let hottest = hottest_cpu_or_gpu(self.snapshot.as_ref()?)?;
+        let fraction = self.curves.fan(fan.index).curve.fraction_at(hottest);
+        let (min, max) = (fan.min?, fan.max?);
+        Some((hottest, fraction, (min + fraction * (max - min)).round()))
     }
 
     /// The first state of control, or why anemo only reads, and whether another fan app runs.
@@ -281,10 +314,98 @@ impl App {
             KeyCode::BackTab => self.page = self.page.step(-1),
             KeyCode::Char('1') => self.page = Page::Overview,
             KeyCode::Char('2') => self.page = Page::Sensors,
+            KeyCode::Char('3') => self.page = Page::Curve,
             _ if self.page == Page::Sensors => self.scroll_sensors(key.code, ctrl),
+            _ if self.page == Page::Curve => return self.curve_key(key.code),
+            KeyCode::Char('c') => self.page = Page::Curve,
             _ => return self.fan_key(key.code),
         }
         None
+    }
+
+    /// The curve page's keys: they pick a fan and a point, move it, add and remove points, try
+    /// a preset, and start or stop following. An edit to a curve the fan follows takes effect
+    /// at once.
+    fn curve_key(&mut self, code: KeyCode) -> Option<Request> {
+        let count = self.snapshot.as_ref().map_or(0, |s| s.fans.len());
+        let fan = self.selected_fan()?.index;
+        let points = self.curves.fan(fan).curve.points().len();
+        let mut edited = true;
+        match code {
+            KeyCode::Char('[') => {
+                self.selected = self.selected.saturating_sub(1);
+                self.point = 0;
+                return None;
+            }
+            KeyCode::Char(']') => {
+                self.selected = (self.selected + 1).min(count.saturating_sub(1));
+                self.point = 0;
+                return None;
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                self.point = self.point.saturating_sub(1);
+                return None;
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                self.point = (self.point + 1).min(points - 1);
+                return None;
+            }
+            KeyCode::Char('H') => self.nudge(fan, -1.0, 0.0),
+            KeyCode::Char('L') => self.nudge(fan, 1.0, 0.0),
+            KeyCode::Char('k') | KeyCode::Up => self.nudge(fan, 0.0, 0.05),
+            KeyCode::Char('j') | KeyCode::Down => self.nudge(fan, 0.0, -0.05),
+            KeyCode::Char('K') => self.nudge(fan, 0.0, 0.01),
+            KeyCode::Char('J') => self.nudge(fan, 0.0, -0.01),
+            KeyCode::Char('n') => match self.curves.fan_mut(fan).curve.insert_after(self.point) {
+                Some(i) => self.point = i,
+                None => {
+                    self.notice = Some(format!("no room for another point here (at most {})", curve::MAX_POINTS));
+                    edited = false;
+                }
+            },
+            KeyCode::Char('d') => {
+                if self.curves.fan_mut(fan).curve.remove(self.point) {
+                    self.point = self.point.min(points - 2);
+                } else {
+                    self.notice = Some(format!("a curve keeps at least {} points", curve::MIN_POINTS));
+                    edited = false;
+                }
+            }
+            KeyCode::Char('p') => {
+                let next = preset_of(&self.curves.fan(fan).curve).map_or(Preset::Quiet, Preset::next);
+                self.curves.fan_mut(fan).curve = next.curve();
+                self.point = 0;
+            }
+            KeyCode::Enter | KeyCode::Char('f') => {
+                if let Some(why) = self.read_only() {
+                    self.notice = Some(why.words().into());
+                    return None;
+                }
+                self.curves.fan_mut(fan).follow = true;
+                self.curves_changed = true;
+                return Some(Request::Follow { fan, curve: self.curves.fan(fan).curve });
+            }
+            KeyCode::Char('a') => {
+                self.curves.fan_mut(fan).follow = false;
+                self.curves_changed = true;
+                if self.read_only().is_some() {
+                    return None;
+                }
+                return Some(Request::Release { fan });
+            }
+            _ => return None,
+        }
+        if !edited {
+            return None;
+        }
+        self.curves_changed = true;
+        // A fan that follows this curve follows the edit.
+        let following = matches!(self.fan_control(fan), Some(FanControl::Following { .. }));
+        following.then(|| Request::Follow { fan, curve: self.curves.fan(fan).curve })
+    }
+
+    fn nudge(&mut self, fan: u8, celsius: f64, fraction: f64) {
+        self.curves.fan_mut(fan).curve.nudge(self.point, celsius, fraction);
     }
 
     /// The overview's keys: they pick a fan and ask for a speed for it.
@@ -364,4 +485,20 @@ pub fn control_error(e: ControlError) -> String {
 /// What to say about a fan that reads manual though anemo does not hold it.
 pub fn elsewhere_words(fan: u8) -> String {
     format!("fan {fan} manual, not anemo's · killed anemo? sudo anemo --restore")
+}
+
+/// The preset a curve is, when it is one.
+pub fn preset_of(curve: &Curve) -> Option<Preset> {
+    Preset::ALL.into_iter().find(|p| p.curve() == *curve)
+}
+
+/// The hottest CPU or GPU sensor that reads, parked or not: what curves follow.
+pub fn hottest_cpu_or_gpu(snapshot: &Snapshot) -> Option<f64> {
+    use anemo_core::sensor::Group;
+    snapshot
+        .sensors
+        .iter()
+        .filter(|s| matches!(s.group, Group::CpuPerformance | Group::CpuEfficiency | Group::Gpu))
+        .filter_map(|s| s.celsius)
+        .reduce(f64::max)
 }

@@ -130,7 +130,7 @@ fn tab_moves_between_the_pages() {
     assert_eq!(app.page, Page::Sensors);
     assert_shows(&draw(&app, 140, 45), &["Tp0c 87.8"]);
     press(&mut app, KeyCode::Tab);
-    assert_eq!(app.page, Page::Overview);
+    assert_eq!(app.page, Page::Curve);
     press(&mut app, KeyCode::BackTab);
     assert_eq!(app.page, Page::Sensors);
     press(&mut app, KeyCode::Char('1'));
@@ -281,7 +281,10 @@ fn without_root_the_status_line_says_how_to_control() {
 #[test]
 fn with_root_the_status_line_lists_the_fan_keys_and_j_moves_the_marker() {
     let mut app = with_control(app(), vec![(0, FanControl::System), (1, FanControl::System)], None);
-    assert_shows(&draw(&app, 140, 45), &["j/k fan · +/- 100 rpm · PgUp/PgDn 500 · x max · a auto · A all auto"]);
+    assert_shows(
+        &draw(&app, 140, 45),
+        &["j/k fan · +/- 100 rpm · PgUp/PgDn 500 · x max · c curve · a auto · A all auto"],
+    );
     press(&mut app, KeyCode::Char('j'));
     let screen = draw(&app, 140, 45);
     assert_shows(&screen, &["▸Fan 1", " Fan 0"]);
@@ -380,4 +383,48 @@ fn what_did_not_go_back_comes_before_a_notice() {
     let mut unlock = with_control(self::app(), vec![(0, FanControl::System)], None);
     unlock.set_control(Ok(ControlStatus { fans: vec![], guard: None, unlock_not_back: true }), false);
     assert_shows(&draw(&unlock, 140, 45), &["Ftst did not go back · sudo anemo --restore if it stays"]);
+}
+
+#[test]
+fn the_curve_page_shows_the_curve_its_points_and_now() {
+    let mut app = with_control(app(), vec![(0, FanControl::System), (1, FanControl::System)], None);
+    press(&mut app, KeyCode::Char('3'));
+    let screen = draw(&app, 140, 45);
+    assert_shows(
+        &screen,
+        &[
+            " 3 Curve ",
+            " Fan 0 curve ",
+            "· Balanced",
+            "now 87.8°",
+            " 1,350–5,349 rpm",
+            " not following · Enter follows it",
+            "▸ 1     45      0%    1,350",
+            "   4     90    100%    5,349",
+            "min",
+            "max",
+            "110°",
+        ],
+    );
+}
+
+#[test]
+fn a_followed_curve_says_so_on_the_curve_page_and_the_fan_line() {
+    let mut app = with_control(app(), vec![(0, FanControl::Following { target: 4000.0 })], None);
+    app.curves.fan_mut(0).follow = true;
+    let smc_mode_manual = draw(&app, 140, 45);
+    // The fake reads mode 0, so the fan line says it is being taken back.
+    assert_shows(&smc_mode_manual, &["retaking · 1,350–5,349 · target 4,000"]);
+    press(&mut app, KeyCode::Char('3'));
+    let screen = draw(&app, 140, 45);
+    assert_shows(&screen, &[" following · at 4,000 rpm", " followed as anemo starts"]);
+}
+
+#[test]
+fn the_curve_page_draws_at_any_size() {
+    let mut app = app();
+    press(&mut app, KeyCode::Char('3'));
+    for (w, h) in [(1, 1), (20, 5), (60, 15), (80, 24), (250, 80)] {
+        draw(&app, w, h);
+    }
 }

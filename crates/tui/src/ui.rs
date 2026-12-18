@@ -13,6 +13,7 @@
 //! The sensors page is one panel: every sensor, by group, coloured by heat; it scrolls.
 
 mod chart;
+mod curve;
 mod fans;
 pub(crate) mod help;
 mod sensors;
@@ -44,6 +45,7 @@ pub fn render(frame: &mut Frame, app: &App) {
         (None, _) => frame.render_widget(Paragraph::new("reading the SMC…").style(app.theme.dim()), body),
         (Some(snapshot), Page::Overview) => render_overview(frame, body, app, snapshot),
         (Some(snapshot), Page::Sensors) => sensors::render(frame, body, app, snapshot),
+        (Some(_), Page::Curve) => curve::render(frame, body, app),
     }
     if app.help {
         help::render(frame, area, app);
@@ -97,7 +99,10 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
         if app.other_app {
             spans.push(Span::styled(" Macs Fan Control runs and may fight anemo ·", theme.manual()));
         }
-        spans.push(Span::styled(" j/k fan · +/- 100 rpm · PgUp/PgDn 500 · x max · a auto · A all auto", theme.dim()));
+        spans.push(Span::styled(
+            " j/k fan · +/- 100 rpm · PgUp/PgDn 500 · x max · c curve · a auto · A all auto",
+            theme.dim(),
+        ));
         Line::from(spans)
     };
     frame.render_widget(Paragraph::new(line), area);
@@ -107,6 +112,7 @@ fn page_label(page: Page) -> &'static str {
     match page {
         Page::Overview => "Overview",
         Page::Sensors => "Sensors",
+        Page::Curve => "Curve",
     }
 }
 

@@ -63,6 +63,10 @@ fn fan_lines(
     let mode = match control {
         Some(FanControl::Taking { .. }) => Span::styled("taking", theme.manual()),
         Some(FanControl::Held { .. }) if fan.mode == Some(FanMode::Manual) => Span::styled("held", theme.manual()),
+        Some(FanControl::Following { .. }) if fan.mode == Some(FanMode::Manual) => {
+            Span::styled("curve", theme.manual())
+        }
+        Some(FanControl::Following { .. }) => Span::styled("retaking", theme.manual()),
         // The system took it back (a sleep); anemo takes it again shortly.
         Some(FanControl::Held { .. }) => Span::styled("retaking", theme.manual()),
         Some(FanControl::NotBack) => Span::styled("NOT BACK", theme.error()),

@@ -13,6 +13,7 @@ compile_error!("anemo runs on Apple Silicon Macs only");
 
 mod app;
 mod cli;
+mod config;
 mod device;
 mod format;
 mod theme;
@@ -21,11 +22,12 @@ mod ui;
 use std::io::{self, IsTerminal, Write};
 use std::mem::ManuallyDrop;
 use std::panic::{self, AssertUnwindSafe};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::mpsc as std_mpsc;
 use std::time::Instant;
 
-use anemo_core::control::{self, Controller};
+use anemo_core::control::{self, Controller, Request};
 use anemo_core::sample::Sampler;
 use anemo_core::smc::{AppleSmc, SmcError};
 use anemo_core::system::{self, Machine};
@@ -86,11 +88,32 @@ fn main() -> ExitCode {
     let other_app = system::running(OTHER_FAN_APP) == Some(true);
     let mut app = App::new(Machine::detect(), opts.interval, Theme::new(Depth::detect()));
     app.set_control(control.as_ref().map(Controller::status).map_err(|r| *r), other_app);
+    let curves_file = config::path();
+    if let Some(path) = &curves_file {
+        match config::load(path) {
+            Ok(curves) => app.curves = curves,
+            Err(why) => app.notice = Some(format!("{why}; using the default curves")),
+        }
+    }
+    // With root, the fans whose curve is followed as anemo starts.
+    let follow: Vec<Request> = if control.is_ok() {
+        first
+            .fans
+            .iter()
+            .filter(|f| app.curves.fan(f.index).follow)
+            .map(|f| Request::Follow { fan: f.index, curve: app.curves.fan(f.index).curve })
+            .collect()
+    } else {
+        Vec::new()
+    };
     app.on_snapshot(first, 0);
 
     let (out, messages) = mpsc::channel(8);
     let (commands, inbox) = std_mpsc::channel();
     let device = Device::new(sampler, control.ok());
+    for request in follow {
+        let _ = commands.send(Command::Control(request));
+    }
     let interval = opts.interval;
     let thread = match std::thread::Builder::new().name("device".into()).spawn(move || device.run(interval, inbox, out))
     {
@@ -102,7 +125,9 @@ fn main() -> ExitCode {
     };
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
     let outcome = match runtime {
-        Ok(runtime) => panic::catch_unwind(AssertUnwindSafe(|| runtime.block_on(run(app, messages, commands.clone())))),
+        Ok(runtime) => panic::catch_unwind(AssertUnwindSafe(|| {
+            runtime.block_on(run(app, messages, commands.clone(), curves_file.as_deref()))
+        })),
         Err(e) => Ok((Err(e), false)),
     };
     // Ending the device thread hands back every fan anemo holds: wait for it, whatever happened.
@@ -199,13 +224,14 @@ async fn run(
     mut app: App,
     mut messages: mpsc::Receiver<Message>,
     commands: std_mpsc::Sender<Command>,
+    curves_file: Option<&Path>,
 ) -> (io::Result<()>, bool) {
     let result = match open_terminal() {
         // Never dropped: ratatui's Terminal prints from its drop when it cannot show the cursor,
         // and printing to a dead terminal panics (see install_panic_hook).
         Ok(terminal) => {
             let mut terminal = ManuallyDrop::new(terminal);
-            event_loop(&mut terminal, &mut app, &mut messages, &commands).await
+            event_loop(&mut terminal, &mut app, &mut messages, &commands, curves_file).await
         }
         Err(e) => Err(e),
     };
@@ -225,6 +251,7 @@ async fn event_loop(
     app: &mut App,
     messages: &mut mpsc::Receiver<Message>,
     commands: &std_mpsc::Sender<Command>,
+    curves_file: Option<&Path>,
 ) -> io::Result<()> {
     let mut events = EventStream::new();
     // Asked to end from outside: leave through the same door as `q`. Registering SIGINT and
@@ -254,6 +281,12 @@ async fn event_loop(
                         // The device thread outlives this loop; a failed send means it died,
                         // which the next message reports.
                         let _ = commands.send(Command::Control(request));
+                    }
+                    if app.take_curves_changed()
+                        && let Some(path) = curves_file
+                        && let Err(e) = config::save(path, &app.curves)
+                    {
+                        app.notice = Some(format!("cannot save the curves to {}: {e}", path.display()));
                     }
                 }
                 Some(Ok(_)) => {}

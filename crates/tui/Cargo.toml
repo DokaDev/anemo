@@ -18,7 +18,9 @@ anemo-core.workspace = true
 crossterm.workspace = true
 futures-util.workspace = true
 ratatui.workspace = true
+serde.workspace = true
 tokio.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 anemo-core = { workspace = true, features = ["test-util"] }
