@@ -65,3 +65,40 @@ fn keys_are_listed_by_index() {
     assert_eq!(smc.key_at(1).unwrap(), Key::from_static("FNum"));
     assert!(smc.key_at(2).unwrap_err().is_missing_key());
 }
+
+#[test]
+fn writes_are_recorded_and_need_the_right_size() {
+    let smc = FakeSmc::m3_pro();
+    let k = Key::from_static("F0Tg");
+    let info = smc.key_info(k).unwrap();
+    smc.write_with(k, info, &2683.0f32.to_le_bytes()).unwrap();
+    assert_eq!(smc.flt_of("F0Tg"), Some(2683.0));
+    assert!(matches!(smc.write_with(k, info, &[1]), Err(SmcError::Size { .. })));
+    assert_eq!(smc.writes(), [("F0Tg".to_string(), 2683.0f32.to_le_bytes().to_vec())]);
+}
+
+#[test]
+fn a_read_only_smc_refuses_writes_as_without_root() {
+    let smc = FakeSmc::m3_pro();
+    smc.read_only();
+    let k = Key::from_static("F0Md");
+    let err = smc.write_with(k, smc.key_info(k).unwrap(), &[1]).unwrap_err();
+    assert!(err.is_not_permitted());
+    assert_eq!(smc.u8_of("F0Md"), Some(0));
+}
+
+#[test]
+fn a_locked_smc_wants_the_unlock_then_some_tries() {
+    let smc = FakeSmc::m3_pro();
+    smc.lock_manual(2);
+    let (md, ftst) = (Key::from_static("F0Md"), Key::from_static("Ftst"));
+    let (md_info, ftst_info) = (smc.key_info(md).unwrap(), smc.key_info(ftst).unwrap());
+    assert_eq!(smc.write_with(md, md_info, &[1]), Err(SmcError::Result(fake::RESULT_LOCKED)));
+    smc.write_with(ftst, ftst_info, &[1]).unwrap();
+    assert!(smc.write_with(md, md_info, &[1]).is_err());
+    assert!(smc.write_with(md, md_info, &[1]).is_err());
+    smc.write_with(md, md_info, &[1]).unwrap();
+    assert_eq!(smc.u8_of("F0Md"), Some(1));
+    // Handing back is never refused.
+    smc.write_with(md, md_info, &[0]).unwrap();
+}

@@ -1,5 +1,6 @@
 //! The real SMC: AppleSMC's user client over IOKit, struct method 2 with an 80-byte request.
-//! Reads need no privileges. This is the only module of the core with unsafe code.
+//! Reads need no privileges; writes need root. This is the only module of the core with unsafe
+//! code.
 #![allow(unsafe_code)]
 
 use std::ffi::{CString, c_char, c_void};
@@ -74,6 +75,7 @@ unsafe extern "C" {
 
 const SELECTOR: u32 = 2;
 const CMD_READ: u8 = 5;
+const CMD_WRITE: u8 = 6;
 const CMD_KEY_AT: u8 = 8;
 const CMD_KEY_INFO: u8 = 9;
 const KEY_COUNT: Key = Key::from_static("#KEY");
@@ -155,6 +157,19 @@ impl SmcIo for AppleSmc {
         let mut input = KeyData { key: key.code(), data8: CMD_READ, ..Default::default() };
         input.key_info.data_size = info.size;
         Ok(self.call(&input)?.bytes[..size].to_vec())
+    }
+
+    fn write_with(&self, key: Key, info: KeyInfo, bytes: &[u8]) -> Result<(), SmcError> {
+        if info.size as usize > 32 {
+            return Err(SmcError::TooLarge { key, size: info.size });
+        }
+        if bytes.len() != info.size as usize {
+            return Err(SmcError::Size { key, want: info.size, got: bytes.len() });
+        }
+        let mut input = KeyData { key: key.code(), data8: CMD_WRITE, ..Default::default() };
+        input.key_info.data_size = info.size;
+        input.bytes[..bytes.len()].copy_from_slice(bytes);
+        self.call(&input).map(|_| ())
     }
 }
 

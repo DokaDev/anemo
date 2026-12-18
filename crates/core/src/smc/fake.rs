@@ -1,13 +1,31 @@
-//! A scripted SMC for tests: keys with a type and bytes, which a test changes between reads.
+//! A scripted SMC for tests: keys with a type and bytes, which a test changes between reads,
+//! and writes that are recorded and can be refused the ways the real SMC refuses them.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard};
 
-use super::{Key, KeyInfo, RESULT_NO_KEY, SmcError, SmcIo};
+use super::{KERN_NOT_PRIVILEGED, Key, KeyInfo, RESULT_NO_KEY, SmcError, SmcIo};
+
+/// The result byte the firmware gives a mode write while it holds the fans itself.
+pub const RESULT_LOCKED: u8 = 0x82;
 
 #[derive(Default)]
 pub struct FakeSmc {
-    keys: RefCell<BTreeMap<Key, (Key, Vec<u8>)>>,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    keys: BTreeMap<Key, (Key, Vec<u8>)>,
+    writes: Vec<(Key, Vec<u8>)>,
+    /// Writes fail as from a process without root.
+    read_only: bool,
+    /// Mode writes (`F{n}Md=1`) fail with [`RESULT_LOCKED`] until `Ftst=1` is written and this
+    /// many more of them have been tried.
+    locked: Option<u32>,
+    tries_since_unlock: u32,
+    /// Writes to these keys fail with this result byte.
+    refused: BTreeMap<Key, u8>,
 }
 
 fn key(s: &str) -> Key {
@@ -19,9 +37,13 @@ impl FakeSmc {
         FakeSmc::default()
     }
 
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Sets a key to a value of a type, as raw bytes.
     pub fn set_raw(&self, name: &str, ty: &str, bytes: &[u8]) {
-        self.keys.borrow_mut().insert(key(name), (key(ty), bytes.to_vec()));
+        self.state().keys.insert(key(name), (key(ty), bytes.to_vec()));
     }
 
     pub fn set_flt(&self, name: &str, v: f32) {
@@ -33,15 +55,57 @@ impl FakeSmc {
     }
 
     pub fn remove(&self, name: &str) {
-        self.keys.borrow_mut().remove(&key(name));
+        self.state().keys.remove(&key(name));
+    }
+
+    /// A `ui8` key's value, as it stands.
+    pub fn u8_of(&self, name: &str) -> Option<u8> {
+        self.state().keys.get(&key(name)).and_then(|(_, b)| b.first().copied())
+    }
+
+    /// A `flt ` key's value, as it stands.
+    pub fn flt_of(&self, name: &str) -> Option<f32> {
+        let state = self.state();
+        let (_, b) = state.keys.get(&key(name))?;
+        Some(f32::from_le_bytes(b.as_slice().try_into().ok()?))
+    }
+
+    /// Every write so far, oldest first, as `("F0Md", [1])`.
+    pub fn writes(&self) -> Vec<(String, Vec<u8>)> {
+        self.state().writes.iter().map(|(k, b)| (k.to_string(), b.clone())).collect()
+    }
+
+    /// From now on writes fail as from a process without root.
+    pub fn read_only(&self) {
+        self.state().read_only = true;
+    }
+
+    /// The firmware holds the fans, as on chips where it does: every fan's mode reads 3, mode
+    /// writes need the `Ftst` unlock and then `tries` more attempts, and writing `Ftst` back to
+    /// 0 puts every fan in automatic mode back to 3.
+    pub fn lock_manual(&self, tries: u32) {
+        let mut state = self.state();
+        state.locked = Some(tries);
+        state.hold_automatic_fans();
+    }
+
+    /// From now on writes to `name` fail with `result`.
+    pub fn refuse(&self, name: &str, result: u8) {
+        self.state().refused.insert(key(name), result);
+    }
+
+    /// Writes to `name` go through again.
+    pub fn allow(&self, name: &str) {
+        self.state().refused.remove(&key(name));
     }
 
     /// A Mac shaped like a 16-inch M3 Pro MacBook Pro: two fans with their real ranges, and a
     /// few sensors of each group with values read on one, plus a placeholder (`Tz11`, always 0),
-    /// a sentinel (`TaXX`, -3.1) and a battery key of type `ioft`.
+    /// a sentinel (`TaXX`, -3.1) and a battery key of type `ioft`. `Ftst` reads 0.
     pub fn m3_pro() -> FakeSmc {
         let smc = FakeSmc::new();
         smc.set_u8("FNum", 2);
+        smc.set_u8("Ftst", 0);
         for (n, min, max, actual) in [(0u8, 1350.0f32, 5349.0f32, 1349.1f32), (1, 1458.0, 5777.0, 1495.2)] {
             smc.set_flt(&format!("F{n}Ac"), actual);
             smc.set_flt(&format!("F{n}Tg"), min);
@@ -73,25 +137,77 @@ impl FakeSmc {
 
 impl SmcIo for FakeSmc {
     fn key_count(&self) -> Result<u32, SmcError> {
-        Ok(self.keys.borrow().len() as u32)
+        Ok(self.state().keys.len() as u32)
     }
 
     fn key_at(&self, index: u32) -> Result<Key, SmcError> {
-        self.keys.borrow().keys().nth(index as usize).copied().ok_or(SmcError::Result(RESULT_NO_KEY))
+        self.state().keys.keys().nth(index as usize).copied().ok_or(SmcError::Result(RESULT_NO_KEY))
     }
 
     fn key_info(&self, key: Key) -> Result<KeyInfo, SmcError> {
-        let keys = self.keys.borrow();
-        let (ty, bytes) = keys.get(&key).ok_or(SmcError::Result(RESULT_NO_KEY))?;
+        let state = self.state();
+        let (ty, bytes) = state.keys.get(&key).ok_or(SmcError::Result(RESULT_NO_KEY))?;
         Ok(KeyInfo { size: bytes.len() as u32, ty: *ty })
     }
 
     fn read_with(&self, key: Key, info: KeyInfo) -> Result<Vec<u8>, SmcError> {
-        let keys = self.keys.borrow();
-        let (_, bytes) = keys.get(&key).ok_or(SmcError::Result(RESULT_NO_KEY))?;
+        let state = self.state();
+        let (_, bytes) = state.keys.get(&key).ok_or(SmcError::Result(RESULT_NO_KEY))?;
         if bytes.len() != info.size as usize {
             return Err(SmcError::Size { key, want: info.size, got: bytes.len() });
         }
         Ok(bytes.clone())
+    }
+
+    fn write_with(&self, key: Key, info: KeyInfo, bytes: &[u8]) -> Result<(), SmcError> {
+        let mut state = self.state();
+        if state.read_only {
+            return Err(SmcError::Kern(KERN_NOT_PRIVILEGED));
+        }
+        if let Some(result) = state.refused.get(&key) {
+            return Err(SmcError::Result(*result));
+        }
+        let Some((ty, current)) = state.keys.get(&key).cloned() else {
+            return Err(SmcError::Result(RESULT_NO_KEY));
+        };
+        if bytes.len() != info.size as usize || bytes.len() != current.len() {
+            return Err(SmcError::Size { key, want: current.len() as u32, got: bytes.len() });
+        }
+        let is_mode = matches!(key.bytes(), [b'F', _, b'M', b'd']);
+        if let (true, Some(tries), [1]) = (is_mode, state.locked, bytes) {
+            let unlocked = state.keys.get(&Key::from_static("Ftst")).is_some_and(|(_, b)| b == &[1]);
+            if !unlocked {
+                return Err(SmcError::Result(RESULT_LOCKED));
+            }
+            state.tries_since_unlock += 1;
+            if state.tries_since_unlock <= tries {
+                return Err(SmcError::Result(RESULT_LOCKED));
+            }
+        }
+        state.store(key, ty, bytes);
+        Ok(())
+    }
+}
+
+impl State {
+    fn store(&mut self, key: Key, ty: Key, bytes: &[u8]) {
+        let ftst = key == Key::from_static("Ftst");
+        if ftst && bytes == [1] {
+            self.tries_since_unlock = 0;
+        }
+        self.keys.insert(key, (ty, bytes.to_vec()));
+        self.writes.push((key, bytes.to_vec()));
+        if ftst && bytes == [0] && self.locked.is_some() {
+            self.hold_automatic_fans();
+        }
+    }
+
+    /// Every fan mode that reads 0 now reads 3: the firmware holds it.
+    fn hold_automatic_fans(&mut self) {
+        for (key, (_, bytes)) in self.keys.iter_mut() {
+            if matches!(key.bytes(), [b'F', _, b'M', b'd']) && bytes.as_slice() == [0] {
+                bytes[0] = 3;
+            }
+        }
     }
 }

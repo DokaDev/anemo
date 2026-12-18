@@ -78,9 +78,12 @@ pub struct KeyInfo {
 /// The SMC result byte for a key that does not exist.
 pub(crate) const RESULT_NO_KEY: u8 = 0x84;
 
+/// `kIOReturnNotPrivileged`: a write from a process without root.
+pub(crate) const KERN_NOT_PRIVILEGED: i32 = 0xe000_02c1_u32 as i32;
+
 /// Why the SMC could not be read. `Display` gives developer detail; the TUI words the cases a
 /// user meets.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SmcError {
     /// There is no AppleSMC service.
     NoService,
@@ -94,11 +97,18 @@ pub enum SmcError {
     Size { key: Key, want: u32, got: usize },
     /// A key whose values are larger than a request carries (32 bytes).
     TooLarge { key: Key, size: u32 },
+    /// Writes were accepted, but the key still reads this value.
+    Stuck { key: Key, value: u8 },
 }
 
 impl SmcError {
     pub(crate) fn is_missing_key(&self) -> bool {
         matches!(self, SmcError::Result(RESULT_NO_KEY))
+    }
+
+    /// A write refused because the process is not root.
+    pub(crate) fn is_not_permitted(&self) -> bool {
+        matches!(self, SmcError::Kern(KERN_NOT_PRIVILEGED))
     }
 }
 
@@ -111,6 +121,7 @@ impl fmt::Display for SmcError {
             SmcError::Result(r) => write!(f, "SMC result {r:#04x}"),
             SmcError::Size { key, want, got } => write!(f, "{key}: {got} bytes, its info says {want}"),
             SmcError::TooLarge { key, size } => write!(f, "{key}: {size} bytes, more than 32"),
+            SmcError::Stuck { key, value } => write!(f, "{key} still reads {value}"),
         }
     }
 }
@@ -126,9 +137,34 @@ pub trait SmcIo {
     fn key_info(&self, key: Key) -> Result<KeyInfo, SmcError>;
     /// Reads a key whose info is already known, which saves a round trip per read.
     fn read_with(&self, key: Key, info: KeyInfo) -> Result<Vec<u8>, SmcError>;
+    /// Writes a key whose info is known: `bytes` must be `info.size` long. Needs root.
+    fn write_with(&self, key: Key, info: KeyInfo, bytes: &[u8]) -> Result<(), SmcError>;
 
     fn read(&self, key: Key) -> Result<(KeyInfo, Vec<u8>), SmcError> {
         let info = self.key_info(key)?;
         Ok((info, self.read_with(key, info)?))
+    }
+}
+
+/// A shared SMC reads and writes like the one it shares (tests hand one to a thread).
+impl<T: SmcIo + ?Sized> SmcIo for std::sync::Arc<T> {
+    fn key_count(&self) -> Result<u32, SmcError> {
+        (**self).key_count()
+    }
+
+    fn key_at(&self, index: u32) -> Result<Key, SmcError> {
+        (**self).key_at(index)
+    }
+
+    fn key_info(&self, key: Key) -> Result<KeyInfo, SmcError> {
+        (**self).key_info(key)
+    }
+
+    fn read_with(&self, key: Key, info: KeyInfo) -> Result<Vec<u8>, SmcError> {
+        (**self).read_with(key, info)
+    }
+
+    fn write_with(&self, key: Key, info: KeyInfo, bytes: &[u8]) -> Result<(), SmcError> {
+        (**self).write_with(key, info, bytes)
     }
 }

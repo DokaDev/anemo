@@ -1,6 +1,39 @@
-//! Which Mac this is, for the header: its model identifier and chip.
+//! Which Mac this is, for the header: its model identifier and chip; whether anemo runs as
+//! root (writes to the SMC need it); whether another fan app runs.
+#![allow(unsafe_code)]
 
 use std::process::Command;
+
+unsafe extern "C" {
+    fn geteuid() -> u32;
+}
+
+/// Whether this process runs as root, which writes to the SMC need.
+pub fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { geteuid() == 0 }
+}
+
+/// The processes of exactly this name other than this one (`pgrep -x`).
+pub fn others_named(name: &str) -> Vec<u32> {
+    let Ok(out) = Command::new("/usr/bin/pgrep").args(["-x", name]).output() else { return Vec::new() };
+    let me = std::process::id();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .filter(|pid| *pid != me)
+        .collect()
+}
+
+/// Whether a process of exactly this name runs (`pgrep -x`). `None` when pgrep cannot tell.
+pub fn running(name: &str) -> Option<bool> {
+    let out = Command::new("/usr/bin/pgrep").args(["-x", name]).output().ok()?;
+    match out.status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Machine {

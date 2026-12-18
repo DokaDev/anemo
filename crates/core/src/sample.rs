@@ -78,6 +78,16 @@ impl<S: SmcIo> Sampler<S> {
         Ok(Sampler { smc, fans, sensors, held })
     }
 
+    /// The SMC it reads, for whoever also writes to it on the same thread.
+    pub fn smc(&self) -> &S {
+        &self.smc
+    }
+
+    /// Reads the fans alone: for showing a request's effect at once, between samples.
+    pub fn read_fans(&self) -> Vec<FanReading> {
+        self.fans.iter().map(|fan| fan.read(&self.smc)).collect()
+    }
+
     /// Reads every fan and sensor once. `now` is when, for staleness.
     pub fn sample(&mut self, now: Instant) -> Snapshot {
         let fans = self.fans.iter().map(|fan| fan.read(&self.smc)).collect();
