@@ -8,13 +8,14 @@ use ratatui::widgets::{Clear, Paragraph};
 use super::panel;
 use crate::app::App;
 
-const KEYS: [(&str, &str); 6] = [
+const KEYS: [(&str, &str); 7] = [
     ("q  Esc", "quit"),
     ("?", "this help"),
+    ("Tab  1 2", "page: overview, sensors"),
     ("w", "chart window: 1m, 5m, 10m"),
-    ("j k  ↓ ↑", "scroll the sensors"),
-    ("^d ^u  PgDn PgUp", "scroll by ten lines"),
-    ("g G  Home End", "first, last sensors"),
+    ("j k  ↓ ↑", "sensors: scroll"),
+    ("^d ^u  PgDn PgUp", "sensors: scroll by ten lines"),
+    ("g G  Home End", "sensors: first, last"),
 ];
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {

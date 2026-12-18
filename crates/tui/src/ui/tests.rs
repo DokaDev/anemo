@@ -9,14 +9,14 @@ use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 
 use super::render;
-use crate::app::App;
+use crate::app::{App, Page};
 use crate::theme::{Depth, Theme};
 
 fn machine() -> Machine {
     Machine { model: Some("Mac15,7".into()), chip: Some("Apple M3 Pro".into()) }
 }
 
-/// An app fed `samples` one second apart from `smc`, the last at `t0 + last`.
+/// An app fed one snapshot from `smc` at each of `times` (after a common start).
 fn app_from(smc: FakeSmc, times: &[Duration]) -> App {
     let mut sampler = Sampler::discover(smc).unwrap();
     let mut app = App::new(machine(), Duration::from_secs(1), Theme::new(Depth::TrueColor));
@@ -29,6 +29,10 @@ fn app_from(smc: FakeSmc, times: &[Duration]) -> App {
 
 fn app() -> App {
     app_from(FakeSmc::m3_pro(), &(0..5).map(Duration::from_secs).collect::<Vec<_>>())
+}
+
+fn press(app: &mut App, code: KeyCode) {
+    app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
 }
 
 fn draw(app: &App, width: u16, height: u16) -> String {
@@ -54,13 +58,22 @@ fn assert_shows(screen: &str, wanted: &[&str]) {
     }
 }
 
+#[track_caller]
+fn assert_hides(screen: &str, unwanted: &[&str]) {
+    for u in unwanted {
+        assert!(!screen.contains(u), "{u:?} is on the screen:\n{screen}");
+    }
+}
+
 #[test]
-fn a_full_screen_shows_fans_charts_figures_and_sensors() {
+fn the_overview_shows_fans_charts_and_figures_but_not_the_sensors() {
     let screen = draw(&app(), 140, 45);
     assert_shows(
         &screen,
         &[
             " anemo ",
+            " 1 Overview ",
+            " 2 Sensors ",
             "Mac15,7 · Apple M3 Pro",
             "every 1s · last 5m · ? help",
             " Fans ",
@@ -70,6 +83,7 @@ fn a_full_screen_shows_fans_charts_figures_and_sensors() {
             "Fan 1",
             "1,495 rpm",
             " Fan speed · rpm ",
+            "● Fan 1",
             "6k",
             "-5m",
             "-2m30s",
@@ -81,12 +95,51 @@ fn a_full_screen_shows_fans_charts_figures_and_sensors() {
             " 3/3",
             " Temperature · °C, hottest per group ",
             "● CPU P",
-            "● Fan 1",
-            " Sensors · 12 ",
-            "Tp0c 87.8",
-            "TaXX —",
         ],
     );
+    assert_hides(&screen, &["Sensors · 12", "Tp0c"]);
+}
+
+#[test]
+fn the_sensors_page_shows_every_sensor_by_group() {
+    let mut app = app();
+    press(&mut app, KeyCode::Char('2'));
+    let screen = draw(&app, 140, 45);
+    assert_shows(
+        &screen,
+        &[
+            " Sensors · 12 ",
+            "CPU · P cores · 3 · max 87.8°",
+            "Tp0c 87.8",
+            "Other · 2 · max 47.6°",
+            "TaXX —",
+            "g/G ends",
+        ],
+    );
+    assert_hides(&screen, &[" Fans ", "Fan speed"]);
+}
+
+#[test]
+fn tab_moves_between_the_pages() {
+    let mut app = app();
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.page, Page::Sensors);
+    assert_shows(&draw(&app, 140, 45), &["Tp0c 87.8"]);
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(app.page, Page::Overview);
+    press(&mut app, KeyCode::BackTab);
+    assert_eq!(app.page, Page::Sensors);
+    press(&mut app, KeyCode::Char('1'));
+    assert_eq!(app.page, Page::Overview);
+}
+
+#[test]
+fn the_overview_gives_the_charts_the_room() {
+    // On a tall terminal the temperature chart grows with it.
+    let short = draw(&app(), 140, 30);
+    let tall = draw(&app(), 140, 60);
+    let chart_rows = |screen: &str| screen.lines().filter(|l| l.contains("│    │") || l.contains("°│")).count();
+    assert!(chart_rows(&tall) > chart_rows(&short) + 10, "short:\n{short}\ntall:\n{tall}");
 }
 
 #[test]
@@ -97,14 +150,17 @@ fn before_the_first_snapshot_it_says_so() {
 
 #[test]
 fn any_size_draws_without_panicking() {
-    let app = app();
-    for (w, h) in [(1, 1), (2, 2), (10, 3), (30, 8), (60, 15), (79, 24), (250, 80)] {
-        draw(&app, w, h);
-    }
-    let mut help = self::app();
-    help.help = true;
-    for (w, h) in [(1, 1), (20, 5), (80, 24)] {
-        draw(&help, w, h);
+    let sizes = [(1, 1), (2, 2), (10, 3), (30, 8), (60, 15), (79, 24), (250, 80)];
+    for page in [KeyCode::Char('1'), KeyCode::Char('2')] {
+        let mut app = app();
+        press(&mut app, page);
+        for (w, h) in sizes {
+            draw(&app, w, h);
+        }
+        app.help = true;
+        for (w, h) in sizes {
+            draw(&app, w, h);
+        }
     }
 }
 
@@ -112,39 +168,52 @@ fn any_size_draws_without_panicking() {
 fn help_lists_the_keys() {
     let mut app = app();
     app.help = true;
-    assert_shows(&draw(&app, 120, 40), &[" Keys ", "quit", "chart window: 1m, 5m, 10m", "held for 30 s"]);
+    assert_shows(
+        &draw(&app, 120, 40),
+        &[" Keys ", "quit", "page: overview, sensors", "chart window: 1m, 5m, 10m", "held for 30 s"],
+    );
 }
 
 #[test]
 fn the_window_key_changes_the_charts_and_header() {
     let mut app = app();
-    app.on_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+    press(&mut app, KeyCode::Char('w'));
     assert_shows(&draw(&app, 140, 45), &["last 10m", "-10m", "-5m"]);
 }
 
 #[test]
 fn the_sensor_list_scrolls_to_its_end() {
     let mut app = app();
-    let before = draw(&app, 140, 30);
-    assert!(!before.contains("TaLP"), "the last group starts off screen:\n{before}");
-    app.on_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE));
-    assert_shows(&draw(&app, 140, 30), &["TaLP 47.6"]);
+    press(&mut app, KeyCode::Char('2'));
+    // 10 rows: the header, two border rows and 7 rows of list for 12 lines.
+    let before = draw(&app, 140, 10);
+    assert_hides(&before, &["TaLP"]);
+    press(&mut app, KeyCode::Char('G'));
+    assert_shows(&draw(&app, 140, 10), &["TaLP 47.6"]);
+    press(&mut app, KeyCode::Char('g'));
+    assert_hides(&draw(&app, 140, 10), &["TaLP"]);
+}
+
+#[test]
+fn scroll_keys_do_nothing_on_the_overview() {
+    let mut app = app();
+    press(&mut app, KeyCode::Char('2'));
+    draw(&app, 140, 10);
+    press(&mut app, KeyCode::Char('1'));
+    press(&mut app, KeyCode::Char('G'));
+    press(&mut app, KeyCode::Char('2'));
+    assert_hides(&draw(&app, 140, 10), &["TaLP"]);
 }
 
 #[test]
 fn a_held_value_is_marked_and_left_out_of_the_figures() {
-    let smc = FakeSmc::m3_pro();
-    // Nothing moves, so after STALE_AFTER every P sensor is stale.
-    let app = {
-        let mut sampler = Sampler::discover(smc).unwrap();
-        let mut app = App::new(machine(), Duration::from_secs(1), Theme::new(Depth::TrueColor));
-        let t0 = Instant::now();
-        app.on_snapshot(sampler.sample(t0));
-        app.on_snapshot(sampler.sample(t0 + STALE_AFTER));
-        app
-    };
-    let screen = draw(&app, 140, 45);
-    assert_shows(&screen, &["Tp0c 87.8~", " 0/3"]);
+    // Nothing moves, so after STALE_AFTER every sensor is stale.
+    let mut app = app_from(FakeSmc::m3_pro(), &[Duration::ZERO, STALE_AFTER]);
+    assert_shows(&draw(&app, 140, 45), &[" 0/3"]);
+    press(&mut app, KeyCode::Char('2'));
+    let sensors = draw(&app, 140, 45);
+    assert_shows(&sensors, &["Tp0c 87.8~", "CPU · P cores · 3"]);
+    assert_hides(&sensors, &["CPU · P cores · 3 · max"]);
 }
 
 #[test]

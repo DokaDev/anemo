@@ -75,8 +75,34 @@ fn w_cycles_the_chart_window() {
 }
 
 #[test]
+fn tab_and_numbers_switch_pages() {
+    let mut a = app(Duration::from_secs(1));
+    assert_eq!(a.page, Page::Overview);
+    press(&mut a, KeyCode::Tab);
+    assert_eq!(a.page, Page::Sensors);
+    press(&mut a, KeyCode::Tab);
+    assert_eq!(a.page, Page::Overview, "Tab wraps around");
+    press(&mut a, KeyCode::BackTab);
+    assert_eq!(a.page, Page::Sensors, "Shift-Tab wraps the other way");
+    press(&mut a, KeyCode::Char('1'));
+    assert_eq!(a.page, Page::Overview);
+    press(&mut a, KeyCode::Char('2'));
+    assert_eq!(a.page, Page::Sensors);
+}
+
+#[test]
+fn scroll_keys_belong_to_the_sensors_page() {
+    let mut a = app(Duration::from_secs(1));
+    a.set_scroll_max(12);
+    press(&mut a, KeyCode::Char('j'));
+    press(&mut a, KeyCode::Char('G'));
+    assert_eq!(a.scroll, 0, "the overview has nothing to scroll");
+}
+
+#[test]
 fn scrolling_stays_within_what_the_list_drew() {
     let mut a = app(Duration::from_secs(1));
+    press(&mut a, KeyCode::Char('2'));
     press(&mut a, KeyCode::Char('j'));
     assert_eq!(a.scroll, 0, "nothing to scroll before a frame");
     a.set_scroll_max(12);

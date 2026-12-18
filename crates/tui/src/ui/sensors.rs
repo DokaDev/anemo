@@ -1,6 +1,7 @@
-//! The sensor list: every temperature sensor, by group, in a grid that fills the width,
-//! coloured by heat. A value marked `~` has held for `sample::STALE_AFTER` and is left out of
-//! the group's figures. It scrolls (j/k).
+//! The sensors page: every temperature sensor, by group, in a grid that fills the width,
+//! coloured by heat, under a heading with the group's count and hottest live value. A value
+//! marked `~` has held for `sample::STALE_AFTER` and is left out of the group's figures. It
+//! scrolls (j/k).
 
 use anemo_core::sample::{SensorReading, Snapshot};
 use anemo_core::sensor::Group;
@@ -12,6 +13,7 @@ use ratatui::widgets::Paragraph;
 
 use super::{group_label, panel};
 use crate::app::App;
+use crate::format;
 use crate::theme::Theme;
 
 /// `Tp0a 75.9  `: the key, a space and a value padded to six.
@@ -20,7 +22,7 @@ const CELL_W: u16 = 11;
 pub fn render(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
     let theme = &app.theme;
     let block = panel(theme, format!("Sensors · {}", snapshot.sensors.len()))
-        .title_bottom(Line::styled(" j/k scroll ", theme.dim()).right_aligned());
+        .title_bottom(Line::styled(" j/k scroll · g/G ends ", theme.dim()).right_aligned());
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -31,10 +33,15 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
         if sensors.is_empty() {
             continue;
         }
-        lines.push(Line::from(vec![
+        let mut heading = vec![
             Span::styled(group_label(group), theme.heading()),
             Span::styled(format!(" · {}", sensors.len()), theme.dim()),
-        ]));
+        ];
+        if let Some(max) = snapshot.summary(group).max {
+            heading.push(Span::styled(" · max ", theme.dim()));
+            heading.push(Span::styled(format::celsius(max), Style::new().fg(theme.heat(max))));
+        }
+        lines.push(Line::from(heading));
         for row in sensors.chunks(per_row) {
             lines.push(Line::from(row.iter().flat_map(|s| cell(s, theme)).collect::<Vec<_>>()));
         }

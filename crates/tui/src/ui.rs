@@ -1,16 +1,16 @@
-//! Drawing a frame from the app state.
+//! Drawing a frame from the app state. A header with the pages, then the page.
 //!
 //! ```text
-//!  anemo  Mac15,7 · Apple M3 Pro                     every 1s · last 5m · ? help
-//! ╭ Fans ─────────────────────╮╭ Fan speed · rpm ────────────────────────────────╮
+//!  anemo  1 Overview  2 Sensors  Mac15,7 · Apple M3 Pro       every 1s · last 5m · ? help
+//! ╭ Fans ─────────────────────╮╭ Fan speed · rpm  ● Fan 0 ● Fan 1 ───────────────╮
 //! │ Fan 0 ████▌──── 2,683 rpm ││ (one line per fan, over the window)              │
 //! ╰───────────────────────────╯╰─────────────────────────────────────────────────╯
-//! ╭ Temperatures ─────────────╮╭ Temperature · °C ───────────────────────────────╮
+//! ╭ Temperatures ─────────────╮╭ Temperature · °C  ● CPU P ● CPU E ● GPU … ──────╮
 //! │ ● CPU · P cores   87.8° … ││ (the hottest sensor of each group, over time)    │
 //! ╰───────────────────────────╯╰─────────────────────────────────────────────────╯
-//! ╭ Sensors · 216 ─────────────────────────────────────────────────────────────╮
-//! │ every sensor, by group, coloured by heat; scrolls                            │
 //! ```
+//!
+//! The sensors page is one panel: every sensor, by group, coloured by heat; it scrolls.
 
 mod chart;
 mod fans;
@@ -20,13 +20,14 @@ mod temps;
 #[cfg(test)]
 mod tests;
 
+use anemo_core::sample::Snapshot;
 use anemo_core::sensor::Group;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
 
-use crate::app::App;
+use crate::app::{App, Page};
 use crate::format;
 use crate::theme::Theme;
 
@@ -37,30 +38,35 @@ pub fn render(frame: &mut Frame, app: &App) {
     let area = frame.area();
     let [header, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
     render_header(frame, header, app);
-    match app.snapshot() {
-        None => frame.render_widget(Paragraph::new("reading the SMC…").style(app.theme.dim()), body),
-        Some(snapshot) => {
-            let fans_h = (snapshot.fans.len().max(1) as u16) * 2 + 2;
-            let groups = Group::ALL.iter().filter(|g| snapshot.summary(**g).total > 0).count().max(1) as u16;
-            let [top, mid, bottom] = Layout::vertical([
-                Constraint::Length(fans_h.max(9)),
-                Constraint::Length((groups + 2).max(11)),
-                Constraint::Min(3),
-            ])
-            .areas(body);
-            let left = LEFT.min(area.width / 2);
-            let [fans_area, speed_area] = Layout::horizontal([Constraint::Length(left), Constraint::Min(0)]).areas(top);
-            let [temps_area, temp_chart_area] =
-                Layout::horizontal([Constraint::Length(left), Constraint::Min(0)]).areas(mid);
-            fans::render(frame, fans_area, app, snapshot);
-            chart::fan_speeds(frame, speed_area, app, snapshot);
-            temps::render(frame, temps_area, app, snapshot);
-            chart::temperatures(frame, temp_chart_area, app, snapshot);
-            sensors::render(frame, bottom, app, snapshot);
-        }
+    match (app.snapshot(), app.page) {
+        (None, _) => frame.render_widget(Paragraph::new("reading the SMC…").style(app.theme.dim()), body),
+        (Some(snapshot), Page::Overview) => render_overview(frame, body, app, snapshot),
+        (Some(snapshot), Page::Sensors) => sensors::render(frame, body, app, snapshot),
     }
     if app.help {
         help::render(frame, area, app);
+    }
+}
+
+/// Fans and their chart above, temperatures and theirs below; the charts take the room left.
+fn render_overview(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
+    let fans_h = (snapshot.fans.len().max(1) as u16) * 2 + 2;
+    let top_h = (area.height * 2 / 5).max(fans_h.max(9)).min(area.height);
+    let [top, bottom] = Layout::vertical([Constraint::Length(top_h), Constraint::Min(0)]).areas(area);
+    let left = LEFT.min(area.width / 2);
+    let [fans_area, speed_area] = Layout::horizontal([Constraint::Length(left), Constraint::Min(0)]).areas(top);
+    let [temps_area, temp_chart_area] =
+        Layout::horizontal([Constraint::Length(left), Constraint::Min(0)]).areas(bottom);
+    fans::render(frame, fans_area, app, snapshot);
+    chart::fan_speeds(frame, speed_area, app, snapshot);
+    temps::render(frame, temps_area, app, snapshot);
+    chart::temperatures(frame, temp_chart_area, app, snapshot);
+}
+
+fn page_label(page: Page) -> &'static str {
+    match page {
+        Page::Overview => "Overview",
+        Page::Sensors => "Sensors",
     }
 }
 
@@ -71,8 +77,13 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         .flatten()
         .collect::<Vec<_>>()
         .join(" · ");
-    let left =
-        Line::from(vec![Span::styled(" anemo ", theme.badge()), Span::raw(" "), Span::styled(machine, theme.text())]);
+    let mut left = vec![Span::styled(" anemo ", theme.badge()), Span::raw(" ")];
+    for (n, page) in Page::ALL.iter().enumerate() {
+        let style = if *page == app.page { theme.heading() } else { theme.dim() };
+        left.push(Span::styled(format!(" {} {} ", n + 1, page_label(*page)), style));
+    }
+    left.push(Span::styled(format!("  {machine}"), theme.text()));
+    let left = Line::from(left);
     let right = Line::from(vec![
         Span::styled(
             format!("every {} · last {} · ", format::interval(app.interval), format::span(app.window())),

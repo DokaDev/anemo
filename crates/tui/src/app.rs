@@ -20,6 +20,25 @@ pub const HISTORY_SPAN: Duration = Duration::from_secs(600);
 /// The time windows the charts show, cycled with `w`.
 pub const WINDOWS: [Duration; 3] = [Duration::from_secs(60), Duration::from_secs(300), Duration::from_secs(600)];
 
+/// The pages, switched with Tab and Shift-Tab, or by number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    /// Fans and the charts.
+    Overview,
+    /// Every sensor.
+    Sensors,
+}
+
+impl Page {
+    pub const ALL: [Page; 2] = [Page::Overview, Page::Sensors];
+
+    /// The page `by` places after this one, wrapping around.
+    fn step(self, by: isize) -> Page {
+        let i = Page::ALL.iter().position(|p| *p == self).unwrap_or(0) as isize;
+        Page::ALL[(i + by).rem_euclid(Page::ALL.len() as isize) as usize]
+    }
+}
+
 pub struct App {
     pub machine: Machine,
     pub interval: Duration,
@@ -31,6 +50,7 @@ pub struct App {
     fans: Vec<Ring>,
     cap: usize,
     window: usize,
+    pub page: Page,
     /// The first line of the sensor list on screen.
     pub scroll: u16,
     /// The last line the sensor list can scroll to, as the last frame drew it.
@@ -51,6 +71,7 @@ impl App {
             fans: Vec::new(),
             cap,
             window: 1,
+            page: Page::Overview,
             scroll: 0,
             scroll_max: Cell::new(0),
             help: false,
@@ -112,11 +133,23 @@ impl App {
             }
             return;
         }
-        let max = self.scroll_max.get();
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('w') => self.window = (self.window + 1) % WINDOWS.len(),
+            KeyCode::Tab => self.page = self.page.step(1),
+            KeyCode::BackTab => self.page = self.page.step(-1),
+            KeyCode::Char('1') => self.page = Page::Overview,
+            KeyCode::Char('2') => self.page = Page::Sensors,
+            _ if self.page == Page::Sensors => self.scroll_sensors(key.code, ctrl),
+            _ => {}
+        }
+    }
+
+    /// The sensor page's keys: they move the list.
+    fn scroll_sensors(&mut self, code: KeyCode, ctrl: bool) {
+        let max = self.scroll_max.get();
+        match code {
             KeyCode::Char('j') | KeyCode::Down => self.scroll = self.scroll.saturating_add(1).min(max),
             KeyCode::Char('k') | KeyCode::Up => self.scroll = self.scroll.saturating_sub(1).min(max),
             KeyCode::Char('d') if ctrl => self.scroll = self.scroll.saturating_add(10).min(max),
