@@ -27,6 +27,10 @@ pub enum Parsed {
     Run(Opts),
     /// Hand every fan back and exit.
     Restore,
+    /// Internal, for anemo run with sudo: print the curves file, as the user who ran it.
+    CurvesRead(std::path::PathBuf),
+    /// Internal: write the curves file from stdin, as the user who ran it.
+    CurvesWrite(std::path::PathBuf),
     /// Print this and exit successfully (help, version).
     Exit(String),
     /// A usage error.
@@ -41,6 +45,15 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Parsed {
             "-h" | "--help" => return Parsed::Exit(USAGE.into()),
             "-V" | "--version" => return Parsed::Exit(format!("anemo {}", env!("CARGO_PKG_VERSION"))),
             "--restore" => return Parsed::Restore,
+            flag @ (crate::config::READ_FLAG | crate::config::WRITE_FLAG) => {
+                let Some(path) = args.next() else { return Parsed::Fail(format!("{flag} needs a path")) };
+                let path = std::path::PathBuf::from(path);
+                return if flag == crate::config::READ_FLAG {
+                    Parsed::CurvesRead(path)
+                } else {
+                    Parsed::CurvesWrite(path)
+                };
+            }
             "--interval" => match args.next().and_then(|v| v.parse::<f64>().ok()) {
                 // The range check also keeps NaN, infinities and negatives out of from_secs_f64.
                 Some(s) if (0.25..=10.0).contains(&s) => opts.interval = Duration::from_secs_f64(s),

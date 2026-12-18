@@ -1,7 +1,9 @@
 //! The curves file: each fan's curve, and whether anemo follows it as it starts (with root).
 //!
 //! `$XDG_CONFIG_HOME/anemo/curves.toml`, else `~/.config/anemo/curves.toml`. Run with sudo,
-//! anemo uses the invoking user's file and leaves it theirs.
+//! anemo uses the invoking user's file and never touches it as root: it runs itself as that
+//! user to read and write it (`--curves-read`, `--curves-write`), so a link planted in that
+//! user's folder leads nowhere that user could not already write.
 //!
 //! ```toml
 //! [fans.0]
@@ -15,7 +17,9 @@ mod tests;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use anemo_core::curve::{Curve, Point, Preset};
 use anemo_core::system;
@@ -88,12 +92,25 @@ fn home() -> Option<PathBuf> {
 /// Reads the file. A missing file is the defaults; a file that cannot be read, or a curve that
 /// breaks the rules, is an error in words, and the caller goes on with the defaults.
 pub fn load(path: &Path) -> Result<Curves, String> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Curves::default()),
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    let text = match invoking_user() {
+        Some(user) => user.read(path),
+        None => read_file(path).map_err(|e| e.to_string()),
     };
-    parse(&text).map_err(|why| format!("{}: {why}", path.display()))
+    match text {
+        Ok(Some(text)) => parse(&text).map_err(|why| format!("{}: {why}", path.display())),
+        Ok(None) => Ok(Curves::default()),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+    }
+}
+
+/// Writes the file whole (to a temporary file, then renamed over it). Under sudo the user who
+/// ran anemo writes it, not root: root never writes into a folder that user controls.
+pub fn save(path: &Path, curves: &Curves) -> io::Result<()> {
+    let text = render(curves);
+    match invoking_user() {
+        Some(user) => user.write(path, &text),
+        None => write_file(path, &text),
+    }
 }
 
 fn parse(text: &str) -> Result<Curves, String> {
@@ -128,29 +145,84 @@ fn render(curves: &Curves) -> String {
     )
 }
 
-/// Writes the file whole (to a temporary file, then renamed over it). Under sudo the file and
-/// its folder are given back to the invoking user.
-pub fn save(path: &Path, curves: &Curves) -> io::Result<()> {
-    let dir = path.parent().ok_or_else(|| io::Error::other("the curves file has no folder"))?;
-    let created = !dir.exists();
-    fs::create_dir_all(dir)?;
-    let partial = path.with_extension("toml.partial");
-    fs::write(&partial, render(curves))?;
-    give_back(&partial);
-    fs::rename(&partial, path)?;
-    if created {
-        give_back(dir);
+/// The file's text, `None` when there is no file. As the user running this process.
+pub fn read_file(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
-    Ok(())
 }
 
-/// Under sudo, makes a path the invoking user's again (as best it can).
-fn give_back(path: &Path) {
-    if !system::is_root() {
-        return;
+/// Writes the text to a temporary file beside `path`, then renames it over `path`. As the user
+/// running this process.
+pub fn write_file(path: &Path, text: &str) -> io::Result<()> {
+    let dir = path.parent().ok_or_else(|| io::Error::other("the curves file has no folder"))?;
+    fs::create_dir_all(dir)?;
+    let partial = path.with_extension("toml.partial");
+    // A leftover (or planted) temporary file is replaced, not written through.
+    match fs::remove_file(&partial) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
     }
-    let id = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u32>().ok());
-    if let (Some(uid), Some(gid)) = (id("SUDO_UID"), id("SUDO_GID")) {
-        let _ = std::os::unix::fs::chown(path, Some(uid), Some(gid));
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(&partial)?;
+        file.write_all(text.as_bytes())?;
+    }
+    fs::rename(&partial, path)
+}
+
+/// The user who ran anemo with sudo, when this process is root because of it.
+struct Invoker {
+    uid: u32,
+    gid: u32,
+}
+
+fn invoking_user() -> Option<Invoker> {
+    if !system::is_root() {
+        return None;
+    }
+    let id = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u32>().ok()).filter(|id| *id != 0);
+    Some(Invoker { uid: id("SUDO_UID")?, gid: id("SUDO_GID")? })
+}
+
+/// The exit status of `--curves-read` when there is no file.
+pub const NO_FILE: i32 = 3;
+
+impl Invoker {
+    /// anemo itself, run as this user, with its environment cleared.
+    fn command(&self, flag: &str, path: &Path) -> io::Result<Command> {
+        let mut command = Command::new(std::env::current_exe()?);
+        command.arg(flag).arg(path).env_clear().uid(self.uid).gid(self.gid);
+        Ok(command)
+    }
+
+    fn read(&self, path: &Path) -> Result<Option<String>, String> {
+        let out = self.command(READ_FLAG, path).and_then(|mut c| c.output()).map_err(|e| e.to_string())?;
+        match out.status.code() {
+            Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned())),
+            Some(NO_FILE) => Ok(None),
+            _ => Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
+        }
+    }
+
+    fn write(&self, path: &Path, text: &str) -> io::Result<()> {
+        use std::io::Write as _;
+        let mut child = self.command(WRITE_FLAG, path)?.stdin(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes())?;
+        }
+        let out = child.wait_with_output()?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_owned()))
+        }
     }
 }
+
+/// The hidden flags anemo, run with sudo, uses to read and write the curves file as the user.
+pub const READ_FLAG: &str = "--curves-read";
+pub const WRITE_FLAG: &str = "--curves-write";

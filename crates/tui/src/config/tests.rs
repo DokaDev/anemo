@@ -28,6 +28,13 @@ fn curves_survive_a_save_and_a_load() {
     assert!(text.starts_with("# anemo's fan curves"));
     assert!(text.contains("[fans.0]"));
     assert!(!path.with_extension("toml.partial").exists(), "the temporary file is renamed away");
+    // A leftover temporary file (or a link planted there) is replaced, not written through.
+    let target = path.parent().unwrap().join("elsewhere");
+    fs::write(&target, "untouched").unwrap();
+    std::os::unix::fs::symlink(&target, path.with_extension("toml.partial")).unwrap();
+    save(&path, &curves).unwrap();
+    assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+    assert_eq!(load(&path).unwrap(), curves);
     let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
 }
 

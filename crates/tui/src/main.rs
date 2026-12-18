@@ -25,7 +25,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::mpsc as std_mpsc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anemo_core::control::{self, Controller, Request};
 use anemo_core::sample::Sampler;
@@ -58,6 +58,8 @@ fn main() -> ExitCode {
     let opts = match cli::parse(std::env::args().skip(1)) {
         Parsed::Run(opts) => opts,
         Parsed::Restore => return restore(),
+        Parsed::CurvesRead(path) => return curves_read(&path),
+        Parsed::CurvesWrite(path) => return curves_write(&path),
         Parsed::Exit(text) => {
             let _ = writeln!(io::stdout(), "{text}");
             return ExitCode::SUCCESS;
@@ -182,6 +184,46 @@ fn describe(e: &SmcError) -> String {
     }
 }
 
+/// `--curves-read`: prints the curves file, for anemo run with sudo. Never as root: its whole
+/// point is to touch the user's file as that user.
+fn curves_read(path: &Path) -> ExitCode {
+    if system::is_root() {
+        say("--curves-read is for anemo itself, run as a user");
+        return ExitCode::from(2);
+    }
+    match config::read_file(path) {
+        Ok(Some(text)) => {
+            let _ = io::stdout().write_all(text.as_bytes());
+            ExitCode::SUCCESS
+        }
+        Ok(None) => ExitCode::from(config::NO_FILE as u8),
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `--curves-write`: writes the curves file from stdin, for anemo run with sudo. Never as root.
+fn curves_write(path: &Path) -> ExitCode {
+    if system::is_root() {
+        say("--curves-write is for anemo itself, run as a user");
+        return ExitCode::from(2);
+    }
+    let mut text = String::new();
+    if let Err(e) = io::Read::read_to_string(&mut io::stdin(), &mut text) {
+        let _ = writeln!(io::stderr(), "{e}");
+        return ExitCode::FAILURE;
+    }
+    match config::write_file(path, &text) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// `--restore`: hands every fan back to the system, for when anemo was killed holding one.
 fn restore() -> ExitCode {
     if !system::is_root() {
@@ -262,8 +304,14 @@ async fn event_loop(
     let mut quit = signal(SignalKind::quit())?;
     let mut stop = signal(SignalKind::from_raw(SIGTSTP))?;
     let mut resumed = signal(SignalKind::from_raw(SIGCONT))?;
-    loop {
-        terminal.draw(|frame| ui::render(frame, app))?;
+    // Curve edits are saved at most once a second (each save may start a process, under sudo),
+    // and once more as anemo ends.
+    let mut unsaved = false;
+    let mut saved_at = Instant::now();
+    let result = loop {
+        if let Err(e) = terminal.draw(|frame| ui::render(frame, app)) {
+            break Err(e);
+        }
         tokio::select! {
             message = messages.recv() => match message {
                 Some(message) => {
@@ -273,7 +321,7 @@ async fn event_loop(
                         app.on_message(message);
                     }
                 }
-                None => return Err(io::Error::other("the device thread stopped")),
+                None => break Err(io::Error::other("the device thread stopped")),
             },
             event = events.next() => match event {
                 Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
@@ -282,26 +330,42 @@ async fn event_loop(
                         // which the next message reports.
                         let _ = commands.send(Command::Control(request));
                     }
-                    if app.take_curves_changed()
-                        && let Some(path) = curves_file
-                        && let Err(e) = config::save(path, &app.curves)
-                    {
-                        app.notice = Some(format!("cannot save the curves to {}: {e}", path.display()));
-                    }
+                    unsaved |= app.take_curves_changed();
                 }
                 Some(Ok(_)) => {}
-                Some(Err(e)) => return Err(e),
-                None => return Ok(()),
+                Some(Err(e)) => break Err(e),
+                None => break Ok(()),
             },
-            _ = terminate.recv() => return Ok(()),
-            _ = hangup.recv() => return Ok(()),
-            _ = interrupt.recv() => return Ok(()),
-            _ = quit.recv() => return Ok(()),
+            _ = terminate.recv() => break Ok(()),
+            _ = hangup.recv() => break Ok(()),
+            _ = interrupt.recv() => break Ok(()),
+            _ = quit.recv() => break Ok(()),
             _ = stop.recv() => {}
-            _ = resumed.recv() => terminal.clear()?,
+            _ = resumed.recv() => {
+                if let Err(e) = terminal.clear() {
+                    break Err(e);
+                }
+            }
         }
         if app.quit {
-            return Ok(());
+            break Ok(());
         }
+        if unsaved && saved_at.elapsed() >= Duration::from_secs(1) {
+            save_curves(app, curves_file);
+            unsaved = false;
+            saved_at = Instant::now();
+        }
+    };
+    if unsaved {
+        save_curves(app, curves_file);
+    }
+    result
+}
+
+/// Saves the curves, leaving a notice when it cannot.
+fn save_curves(app: &mut App, curves_file: Option<&Path>) {
+    let Some(path) = curves_file else { return };
+    if let Err(e) = config::save(path, &app.curves) {
+        app.notice = Some(format!("cannot save the curves to {}: {e}", path.display()));
     }
 }

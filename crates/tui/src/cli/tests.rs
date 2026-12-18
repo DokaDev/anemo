@@ -46,3 +46,10 @@ fn help_and_version_exit() {
 fn restore_is_its_own_command() {
     assert_eq!(parse_str(&["--restore"]), Parsed::Restore);
 }
+
+#[test]
+fn the_curves_file_flags_take_a_path() {
+    assert_eq!(parse_str(&["--curves-read", "/tmp/c.toml"]), Parsed::CurvesRead("/tmp/c.toml".into()));
+    assert_eq!(parse_str(&["--curves-write", "/tmp/c.toml"]), Parsed::CurvesWrite("/tmp/c.toml".into()));
+    assert!(matches!(parse_str(&["--curves-write"]), Parsed::Fail(_)));
+}
