@@ -45,7 +45,11 @@ pub fn render(frame: &mut Frame, app: &App) {
         (None, _) => frame.render_widget(Paragraph::new("reading the SMC…").style(app.theme.dim()), body),
         (Some(snapshot), Page::Overview) => render_overview(frame, body, app, snapshot),
         (Some(snapshot), Page::Sensors) => sensors::render(frame, body, app, snapshot),
-        (Some(_), Page::Curve) => curve::render(frame, body, app),
+        (Some(_), Page::Curve) => {
+            let [page, status] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(body);
+            curve::render(frame, page, app);
+            render_status(frame, status, app);
+        }
     }
     if app.help {
         help::render(frame, area, app);
@@ -92,6 +96,10 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
         Line::styled(format!(" {notice}"), theme.manual())
     } else if let Some(fan) = app.held_elsewhere() {
         Line::styled(format!(" {}", elsewhere_words(fan)), theme.manual())
+    } else if let (Page::Curve, Some(problem)) = (app.page, &app.curves_problem) {
+        Line::styled(format!(" {problem}"), theme.manual())
+    } else if app.page == Page::Curve {
+        Line::styled(" h/l pick · H/L ±1° · j/k ±5% · n/d · p preset · Enter follow · a auto · [ ] fan", theme.dim())
     } else if let Some(why) = app.read_only() {
         Line::styled(format!(" {}", why.words()), theme.dim())
     } else {

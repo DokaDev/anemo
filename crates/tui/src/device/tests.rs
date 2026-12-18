@@ -133,7 +133,7 @@ fn while_a_fan_is_held_the_guard_looks_every_second_whatever_the_interval() {
     let handle = thread::spawn(move || device.run(Duration::from_secs(10), rx, out));
     commands.send(Command::Control(Request::Hold { fan: 0, rpm: 1400.0 })).unwrap();
     wait_for(&mut messages, 0, FanControl::Held { target: 1400.0 });
-    smc.set_flt("Tp0b", 97.0);
+    smc.set_flt("Tp0b", 101.0);
     // Well before the 10 s sample.
     wait_for(&mut messages, 0, FanControl::Held { target: 5349.0 });
     commands.send(Command::Quit).unwrap();

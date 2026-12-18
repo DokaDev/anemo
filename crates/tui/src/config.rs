@@ -1,6 +1,7 @@
 //! The curves file: each fan's curve, and whether anemo follows it as it starts (with root).
 //!
-//! `$XDG_CONFIG_HOME/anemo/curves.toml`, else `~/.config/anemo/curves.toml`. Run with sudo,
+//! `~/.config/anemo/curves.toml`, the same file with sudo or without (sudo drops
+//! `XDG_CONFIG_HOME`, so that is not used). Run with sudo,
 //! anemo uses the invoking user's file and never touches it as root: it runs itself as that
 //! user to read and write it (`--curves-read`, `--curves-write`), so a link planted in that
 //! user's folder leads nowhere that user could not already write.
@@ -69,11 +70,7 @@ struct FileFan {
 
 /// Where the file lives, when there is a home to put it in.
 pub fn path() -> Option<PathBuf> {
-    let dir = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => home()?.join(".config"),
-    };
-    Some(dir.join("anemo").join("curves.toml"))
+    Some(home()?.join(".config").join("anemo").join("curves.toml"))
 }
 
 /// The home of the user who ran anemo: under sudo, the invoking user's, not root's.
@@ -154,12 +151,18 @@ pub fn read_file(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
-/// Writes the text to a temporary file beside `path`, then renames it over `path`. As the user
-/// running this process.
+/// The temporary file a write goes through: beside the file, named for this process, so two
+/// anemo never share one.
+pub fn partial_path(path: &Path) -> PathBuf {
+    path.with_extension(format!("toml.{}.partial", std::process::id()))
+}
+
+/// Writes the text to a temporary file beside `path`, flushes it to disk, then renames it over
+/// `path`. As the user running this process.
 pub fn write_file(path: &Path, text: &str) -> io::Result<()> {
     let dir = path.parent().ok_or_else(|| io::Error::other("the curves file has no folder"))?;
     fs::create_dir_all(dir)?;
-    let partial = path.with_extension("toml.partial");
+    let partial = partial_path(path);
     // A leftover (or planted) temporary file is replaced, not written through.
     match fs::remove_file(&partial) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -170,6 +173,7 @@ pub fn write_file(path: &Path, text: &str) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt as _;
         let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(&partial)?;
         file.write_all(text.as_bytes())?;
+        file.sync_all()?;
     }
     fs::rename(&partial, path)
 }

@@ -1,7 +1,7 @@
 //! The curve page: the selected fan's curve as a chart (temperature across, place in the
 //! fan's range up), its points with the one the keys move picked out, where the hottest CPU or
-//! GPU sensor is now and what the curve asks for there; beside it the points as figures,
-//! whether the fan follows, and the keys.
+//! GPU sensor (averaged as curves read it) is now and what the curve asks for there; beside it
+//! what anemo does with the fan and the points as figures. The keys are on the status line.
 
 use anemo_core::control::FanControl;
 use anemo_core::curve::{HIGHEST, LOWEST};
@@ -13,9 +13,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Axis, Chart, Dataset, GraphType, Paragraph};
 
 use super::{panel, panel_titled};
-use crate::app::{App, preset_of};
+use crate::app::{App, control_error, preset_of};
 use crate::format;
-use crate::theme::{CYAN, PINK, PURPLE, YELLOW};
+use crate::theme::{PINK, PURPLE, YELLOW};
 
 /// The side panel's width.
 const SIDE: u16 = 38;
@@ -66,16 +66,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         Dataset::default().marker(Marker::Dot).graph_type(GraphType::Scatter).style(heat).data(&now_dot),
     ];
     let preset = preset_of(curve).map_or_else(|| "custom".to_owned(), |p| format!("{p:?}"));
-    let mut title = vec![
+    let title = vec![
         Span::styled(format!(" Fan {index} curve "), theme.title()),
         Span::styled(format!("· {preset} "), theme.dim()),
         Span::styled(" ● ", Style::new().fg(theme.rgb(YELLOW))),
         Span::styled("point ", theme.dim()),
+        Span::styled(" │ ", heat),
+        Span::styled("now ", theme.dim()),
     ];
-    if let Some((c, _, _)) = now {
-        title.push(Span::styled(" │ ", heat));
-        title.push(Span::styled(format!("now {} ", format::celsius(c)), theme.dim()));
-    }
     let chart = Chart::new(datasets)
         .block(panel_titled(Line::from(title)).border_style(theme.border()))
         .style(theme.text())
@@ -102,6 +100,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     if let (Some(min), Some(max)) = (fan.min, fan.max) {
         lines.push(Line::styled(format!(" {}–{} rpm", format::rpm(min), format::rpm(max)), theme.dim()));
     }
+    if app.curves_problem.is_some() {
+        lines.push(Line::styled(" curves file not used: see below", theme.manual()));
+    }
     let state = match (app.read_only(), app.fan_control(index)) {
         (Some(_), _) => Line::styled(" read-only: sudo anemo to follow it", theme.dim()),
         (None, Some(FanControl::Following { target })) => Line::from(vec![
@@ -109,7 +110,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             Span::styled(format!(" · at {} rpm", format::rpm(target)), theme.dim()),
         ]),
         (None, Some(FanControl::Taking { .. })) => Line::styled(" taking the fan…", theme.manual()),
-        _ => Line::styled(" not following · Enter follows it", theme.dim()),
+        (None, Some(FanControl::Held { target })) => Line::from(vec![
+            Span::styled(format!(" held at {} rpm", format::rpm(target)), theme.manual()),
+            Span::styled(" · Enter follows", theme.dim()),
+        ]),
+        (None, Some(FanControl::NotBack)) => Line::styled(" NOT BACK: sudo anemo --restore", theme.error()),
+        (None, Some(FanControl::Failed(e))) => Line::styled(format!(" not held: {}", control_error(e)), theme.error()),
+        (None, Some(FanControl::System)) => Line::styled(" not following · Enter follows it", theme.dim()),
+        (None, None) => Line::styled(" anemo cannot control this fan", theme.dim()),
     };
     lines.push(state);
     if fan_curve.follow {
@@ -121,6 +129,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             Span::styled(format::celsius(c), Style::new().fg(theme.heat(c)).add_modifier(Modifier::BOLD)),
             Span::styled(format!(" → {:.0}% · {} rpm", f * 100.0, format::rpm(r)), theme.dim()),
         ]));
+        lines.push(Line::styled("   (hottest CPU/GPU, 5 s average)", theme.dim()));
     }
     lines.push(Line::raw(""));
     lines.push(Line::styled("   #     °C   place      rpm", theme.dim()));
@@ -136,21 +145,6 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 format!("{:>2}  {:>5.0}  {:>5.0}%  {:>7}", i + 1, p.celsius, p.fraction * 100.0, rpm(p.fraction)),
                 style,
             ),
-        ]));
-    }
-    lines.push(Line::raw(""));
-    for (keys, what) in [
-        ("h l", "pick a point"),
-        ("H L", "∓1 °C"),
-        ("j k  J K", "∓5%  ∓1%"),
-        ("n d", "add, delete a point"),
-        ("p", "next preset"),
-        ("Enter  a", "follow it, back to auto"),
-        ("[ ]", "the other fan"),
-    ] {
-        lines.push(Line::from(vec![
-            Span::styled(format!(" {keys:>9} "), Style::new().fg(theme.rgb(CYAN))),
-            Span::styled(what, theme.dim()),
         ]));
     }
     let block = panel(theme, format!("Fan {index}"));

@@ -14,7 +14,7 @@ use crate::format;
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let theme = &app.theme;
     let windows = WINDOWS.map(format::span).join(", ");
-    let keys: [(&str, String); 14] = [
+    let keys: [(&str, String); 15] = [
         ("q  Esc", "quit".into()),
         ("?", "this help".into()),
         ("Tab  1 2 3", "page: overview, sensors, curve".into()),
@@ -25,7 +25,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         ("c  3", "the selected fan's curve".into()),
         ("h l H L j k", "curve: pick and move a point".into()),
         ("n d p", "curve: add, delete, preset".into()),
-        ("Enter", "curve: follow it (sudo)".into()),
+        ("Enter  a", "curve: follow it (sudo), back to auto".into()),
+        ("[ ]", "curve: the other fan".into()),
         ("j k  ↓ ↑", "sensors: scroll".into()),
         ("^d ^u  PgDn PgUp", "sensors: scroll by ten lines".into()),
         ("g G  Home End", "sensors: first, last".into()),

@@ -104,6 +104,10 @@ pub struct App {
     pub point: usize,
     /// The curves changed since they were last saved.
     curves_changed: bool,
+    /// Why the curves file was not used, kept on screen: edits are not saved this session.
+    pub curves_problem: Option<String>,
+    /// The hottest CPU or GPU sensor smoothed as curves read it, for the curve page.
+    smoothed: Option<f64>,
 }
 
 impl App {
@@ -130,6 +134,8 @@ impl App {
             curves: Curves::default(),
             point: 0,
             curves_changed: false,
+            curves_problem: None,
+            smoothed: None,
         }
     }
 
@@ -143,11 +149,11 @@ impl App {
         self.snapshot.as_ref()?.fans.get(self.selected)
     }
 
-    /// What the selected fan's curve asks for now: the hottest CPU or GPU sensor, the place
-    /// in the range at it, and the rpm for that place.
+    /// What the selected fan's curve asks for now: the hottest CPU or GPU sensor smoothed as the
+    /// controller smooths it, the place in the range there, and the rpm for that place.
     pub fn curve_now(&self) -> Option<(f64, f64, f64)> {
         let fan = self.selected_fan()?;
-        let hottest = hottest_cpu_or_gpu(self.snapshot.as_ref()?)?;
+        let hottest = self.smoothed?;
         let fraction = self.curves.fan(fan.index).curve.fraction_at(hottest);
         let (min, max) = (fan.min?, fan.max?);
         Some((hottest, fraction, (min + fraction * (max - min)).round()))
@@ -251,6 +257,8 @@ impl App {
     /// Takes a snapshot, after `missed` samples that never came (the Mac slept, the sampler fell
     /// behind): those stay in the histories as gaps, so the charts keep real time.
     pub fn on_snapshot(&mut self, snapshot: Snapshot, missed: usize) {
+        let elapsed = self.interval * u32::try_from(missed + 1).unwrap_or(u32::MAX);
+        self.smoothed = curve::smoothed(self.smoothed, hottest_cpu_or_gpu(&snapshot), elapsed);
         let gaps = missed.min(self.cap);
         for group in snapshot.groups().into_iter().filter(|g| charted(*g)) {
             let ring = self.groups.entry(group).or_insert_with(|| Ring::new(self.cap));
@@ -330,6 +338,9 @@ impl App {
         let count = self.snapshot.as_ref().map_or(0, |s| s.fans.len());
         let fan = self.selected_fan()?.index;
         let points = self.curves.fan(fan).curve.points().len();
+        // The point may belong to the fan picked before.
+        self.point = self.point.min(points - 1);
+        let before = self.curves.fan(fan).curve;
         let mut edited = true;
         match code {
             KeyCode::Char('[') => {
@@ -395,12 +406,13 @@ impl App {
             }
             _ => return None,
         }
-        if !edited {
+        if !edited || self.curves.fan(fan).curve == before {
             return None;
         }
         self.curves_changed = true;
-        // A fan that follows this curve follows the edit.
-        let following = matches!(self.fan_control(fan), Some(FanControl::Following { .. }));
+        // A fan that follows this curve, or is being taken to, follows the edit.
+        let following = matches!(self.fan_control(fan), Some(FanControl::Following { .. }))
+            || (self.curves.fan(fan).follow && matches!(self.fan_control(fan), Some(FanControl::Taking { .. })));
         following.then(|| Request::Follow { fan, curve: self.curves.fan(fan).curve })
     }
 
@@ -427,6 +439,18 @@ impl App {
                     }
                     Request::ReleaseAll => self.notice = self.held_elsewhere().map(elsewhere_words),
                     _ => {}
+                }
+                // A fan set by hand no longer follows its curve as anemo starts either.
+                let manual: Vec<u8> = match &request {
+                    Request::Hold { fan, .. } | Request::Step { fan, .. } | Request::Release { fan } => vec![*fan],
+                    Request::ReleaseAll => self.curves.fans.keys().copied().collect(),
+                    Request::Follow { .. } => Vec::new(),
+                };
+                for fan in manual {
+                    if self.curves.fan(fan).follow {
+                        self.curves.fan_mut(fan).follow = false;
+                        self.curves_changed = true;
+                    }
                 }
                 return Some(request);
             }

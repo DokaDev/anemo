@@ -327,7 +327,7 @@ fn curve_keys_pick_and_move_points_and_mark_the_curves_changed() {
     assert_eq!(key(&mut a, KeyCode::Char('L')), None, "not following: nothing to tell the device");
     key(&mut a, KeyCode::Char('k'));
     key(&mut a, KeyCode::Char('J'));
-    assert_eq!(a.curves.fan(0).curve.points()[1], Point::new(61.0, 0.29));
+    assert_eq!(a.curves.fan(0).curve.points()[1], Point::new(81.0, 0.24));
     assert!(a.take_curves_changed());
     assert!(!a.take_curves_changed(), "taken once");
     for _ in 0..10 {
@@ -402,9 +402,58 @@ fn brackets_pick_the_other_fan_on_the_curve_page() {
 #[test]
 fn what_the_curve_asks_for_now_is_worked_out() {
     let a = on_curve_page(true);
-    // The hottest is Tp0c at 87.8 °C; Balanced there is 0.6 + 0.4 * 12.8 / 15.
+    // The hottest is Tp0c at 87.8 °C; Balanced there is 0.2 + 0.35 * 7.8 / 12.
     let (c, f, rpm) = a.curve_now().unwrap();
     assert!((c - 87.8).abs() < 0.01);
-    assert!((f - (0.6 + 0.4 * 12.8 / 15.0)).abs() < 0.001);
+    assert!((f - (0.2 + 0.35 * 7.8 / 12.0)).abs() < 0.001);
     assert_eq!(rpm, (1350.0 + f * 3999.0).round());
+}
+
+#[test]
+fn the_point_follows_the_fan_picked_on_the_overview() {
+    let mut a = app_with_fans(true);
+    key(&mut a, KeyCode::Char('c'));
+    for _ in 0..3 {
+        key(&mut a, KeyCode::Char('l'));
+    }
+    key(&mut a, KeyCode::Char('n'));
+    assert_eq!(a.curves.fan(0).curve.points().len(), 5);
+    key(&mut a, KeyCode::Char('1'));
+    key(&mut a, KeyCode::Char('j'));
+    key(&mut a, KeyCode::Char('c'));
+    // Fan 1 has four points; the point index was 4.
+    key(&mut a, KeyCode::Char('k'));
+    assert_eq!(a.point, 3);
+    assert_eq!(a.curves.fan(1).curve.points()[3].fraction, 1.0, "the last point, already at the top");
+}
+
+#[test]
+fn an_edit_that_changes_nothing_is_not_saved_or_sent() {
+    let mut a = on_curve_page(true);
+    a.on_message(Message::Control(status(vec![(0, FanControl::Following { target: 2000.0 })])));
+    // The first point is already at 0%.
+    assert_eq!(key(&mut a, KeyCode::Char('j')), None);
+    assert!(!a.take_curves_changed());
+}
+
+#[test]
+fn an_edit_while_the_fan_is_being_taken_to_its_curve_goes_to_the_device() {
+    let mut a = on_curve_page(true);
+    key(&mut a, KeyCode::Enter);
+    a.on_message(Message::Control(status(vec![(0, FanControl::Taking { target: 2000.0 })])));
+    assert!(matches!(key(&mut a, KeyCode::Char('k')), Some(Request::Follow { fan: 0, .. })));
+}
+
+#[test]
+fn setting_a_fan_by_hand_ends_following_it_as_anemo_starts() {
+    let mut a = on_curve_page(true);
+    key(&mut a, KeyCode::Enter);
+    a.take_curves_changed();
+    key(&mut a, KeyCode::Char('1'));
+    assert_eq!(key(&mut a, KeyCode::Char('x')), Some(Request::Hold { fan: 0, rpm: 5349.0 }));
+    assert!(!a.curves.fan(0).follow);
+    assert!(a.take_curves_changed());
+    a.curves.fan_mut(1).follow = true;
+    key(&mut a, KeyCode::Char('A'));
+    assert!(!a.curves.fan(1).follow);
 }

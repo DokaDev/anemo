@@ -396,11 +396,13 @@ fn the_curve_page_shows_the_curve_its_points_and_now() {
             " 3 Curve ",
             " Fan 0 curve ",
             "· Balanced",
-            "now 87.8°",
+            " now 87.8° → 43% · 3,060 rpm",
+            "(hottest CPU/GPU, 5 s average)",
             " 1,350–5,349 rpm",
             " not following · Enter follows it",
-            "▸ 1     45      0%    1,350",
-            "   4     90    100%    5,349",
+            "▸ 1     65      0%    1,350",
+            "   4    102    100%    5,349",
+            "h/l pick · H/L ±1° · j/k ±5% · n/d · p preset · Enter follow · a auto · [ ] fan",
             "min",
             "max",
             "110°",
@@ -427,4 +429,41 @@ fn the_curve_page_draws_at_any_size() {
     for (w, h) in [(1, 1), (20, 5), (60, 15), (80, 24), (250, 80)] {
         draw(&app, w, h);
     }
+}
+
+#[test]
+fn a_curves_file_that_was_not_used_stays_said_on_the_curve_page() {
+    let mut app = with_control(app(), vec![(0, FanControl::System)], None);
+    app.curves_problem =
+        Some("curves.toml: the curve of fan 0 breaks the rules · default curves, edits not saved".into());
+    press(&mut app, KeyCode::Char('3'));
+    press(&mut app, KeyCode::Char('l'));
+    let screen = draw(&app, 160, 45);
+    assert_shows(&screen, &[" curves file not used: see below", "default curves, edits not saved"]);
+}
+
+#[test]
+fn eight_points_fit_the_curve_page_on_80_by_24() {
+    let mut app = with_control(app(), vec![(0, FanControl::System)], None);
+    press(&mut app, KeyCode::Char('3'));
+    let points = (0..8).map(|i| anemo_core::curve::Point::new(40.0 + f64::from(i) * 9.0, f64::from(i) / 7.0)).collect();
+    app.curves.fan_mut(0).curve = anemo_core::curve::Curve::new(points).unwrap();
+    assert_shows(&draw(&app, 80, 24), &["   8    103    100%    5,349"]);
+}
+
+#[test]
+fn the_curve_page_says_what_anemo_does_with_the_fan() {
+    for (state, words) in [
+        (FanControl::Held { target: 2000.0 }, " held at 2,000 rpm · Enter follows"),
+        (FanControl::NotBack, " NOT BACK: sudo anemo --restore"),
+        (FanControl::Failed(ControlError::Busy), " not held: another program holds it"),
+        (FanControl::Taking { target: 3000.0 }, " taking the fan…"),
+    ] {
+        let mut app = with_control(app(), vec![(0, state)], None);
+        press(&mut app, KeyCode::Char('3'));
+        assert_shows(&draw(&app, 140, 45), &[words]);
+    }
+    let mut none = with_control(app(), vec![(1, FanControl::System)], None);
+    press(&mut none, KeyCode::Char('3'));
+    assert_shows(&draw(&none, 140, 45), &[" anemo cannot control this fan"]);
 }

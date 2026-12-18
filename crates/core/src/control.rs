@@ -15,7 +15,8 @@
 //! The SMC enforces nothing, so the controller does:
 //! - targets are clamped to the fan's own minimum and maximum (never below, never 0);
 //! - a fan whose mode reads manual when anemo did not set it belongs to someone else: not taken;
-//! - when a CPU or GPU sensor reaches [`GUARD_CELSIUS`], or none can be read, every fan anemo
+//! - when the hottest CPU or GPU sensor, smoothed over a few seconds, reaches [`GUARD_CELSIUS`],
+//!   or a single reading reaches [`GUARD_SPIKE_CELSIUS`], or none can be read, every fan anemo
 //!   owns goes to its maximum and stays there until the user lowers it after it cools;
 //! - the unlock is written only when the fan's mode reads 3, the firmware holding it; any other
 //!   refusal is not answered with a write to `Ftst`;
@@ -24,9 +25,11 @@
 //! - a held fan the system took back (after sleep, say) is taken again after [`RETAKE_EVERY`],
 //!   a few times at most.
 //!
-//! A fan can also follow a [`Curve`]: each sample, the hottest CPU or GPU sensor sets its target
-//! on the curve. It speeds up at once and slows down by at most [`CURVE_EASE_RPM_PER_S`], so the
-//! fan does not hunt; changes under [`CURVE_MIN_CHANGE`] are not written. The guard comes first.
+//! A fan can also follow a [`Curve`]: each sample, the hottest CPU or GPU sensor, smoothed over a
+//! few seconds (`curve::smoothed`, since that maximum jumps by degrees from second to second),
+//! sets its target on the curve. It speeds up with it and slows down by at most
+//! [`CURVE_EASE_RPM_PER_S`], so the fan does not hunt; changes under [`CURVE_MIN_CHANGE`] are not
+//! written. The guard comes first.
 //!
 //! The controller lives on the thread that samples, so SMC calls never interleave.
 
@@ -36,7 +39,7 @@ mod tests;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use crate::curve::Curve;
+use crate::curve::{self, Curve};
 use crate::fan::FanMode;
 use crate::sample::Snapshot;
 use crate::sensor::Group;
@@ -54,9 +57,11 @@ pub const MAX_RETAKES: usize = 3;
 pub const RETAKE_WINDOW: Duration = Duration::from_secs(120);
 /// How often a fan that did not go back is tried again.
 pub const NOT_BACK_RETRY: Duration = Duration::from_secs(1);
-/// A CPU or GPU sensor at or above this sends every held fan to its maximum.
+/// The smoothed hottest CPU or GPU sensor at or above this sends every held fan to its maximum.
 pub const GUARD_CELSIUS: f64 = 95.0;
-/// How far below [`GUARD_CELSIUS`] the hottest sensor must fall before the guard lets go.
+/// A single reading at or above this does it at once.
+pub const GUARD_SPIKE_CELSIUS: f64 = 100.0;
+/// How far below [`GUARD_CELSIUS`] the smoothed hottest sensor must fall before the guard lets go.
 pub const GUARD_HYSTERESIS: f64 = 5.0;
 /// How often the guard must look while anemo holds a fan, whatever the sampling interval.
 pub const GUARD_EVERY: Duration = Duration::from_secs(1);
@@ -193,6 +198,9 @@ struct Slot {
     curve: Option<Curve>,
     /// When its curve target was last worked out, for easing down.
     curve_at: Instant,
+    /// The eased curve target, unrounded: easing builds up below the written target until a
+    /// change is worth writing, at any sampling interval.
+    eased: f64,
 }
 
 impl Slot {
@@ -205,10 +213,9 @@ impl Slot {
         self.clamp(self.min + fraction.clamp(0.0, 1.0) * (self.max - self.min))
     }
 
-    /// What its curve asks for at `celsius` (its minimum without a reading), when it follows one.
+    /// What its curve asks for at `celsius`, when it follows one and there is a reading.
     fn curve_rpm(&self, celsius: Option<f64>) -> Option<f64> {
-        let curve = self.curve.as_ref()?;
-        Some(celsius.map_or(self.min.ceil(), |c| self.rpm_at(curve.fraction_at(c))))
+        Some(self.rpm_at(self.curve.as_ref()?.fraction_at(celsius?)))
     }
 }
 
@@ -222,8 +229,11 @@ pub struct Controller {
     guard: Option<Guard>,
     /// Samples in a row without a CPU or GPU temperature.
     blind: u32,
-    /// The hottest CPU or GPU sensor in the last sample, for curves.
+    /// The hottest CPU or GPU sensor in the last sample, for the guard.
     hottest: Option<f64>,
+    /// That, smoothed over time, for curves and the guard.
+    smoothed: Option<f64>,
+    smoothed_at: Instant,
 }
 
 impl Controller {
@@ -256,12 +266,23 @@ impl Controller {
                     retakes: Vec::new(),
                     curve: None,
                     curve_at: now,
+                    eased: 0.0,
                 })
             })
             .collect();
         let ftst = smc.key_info(FTST).ok().filter(|i| i.ty == value::UI8 && i.size == 1);
         let hottest = hottest_guarded(snapshot);
-        Some(Controller { slots, ftst, unlocked: false, ftst_last_try: None, guard: None, blind: 0, hottest })
+        Some(Controller {
+            slots,
+            ftst,
+            unlocked: false,
+            ftst_last_try: None,
+            guard: None,
+            blind: 0,
+            hottest,
+            smoothed: hottest,
+            smoothed_at: now,
+        })
     }
 
     pub fn status(&self) -> ControlStatus {
@@ -303,13 +324,10 @@ impl Controller {
                 let slot = &mut self.slots[i];
                 slot.curve = Some(curve);
                 slot.curve_at = now;
-                if let Some(rpm) = slot.curve_rpm(self.hottest) {
-                    // A new curve takes effect at once, up or down.
-                    match slot.state {
-                        FanControl::Held { .. } | FanControl::Following { .. } => self.hold_at(smc, i, rpm),
-                        _ => self.hold(smc, fan, rpm, now),
-                    }
-                }
+                // A new curve takes effect at once, up or down, but not past the guard; without a
+                // temperature to read it, the fan goes to its maximum.
+                let rpm = slot.curve_rpm(self.smoothed).unwrap_or(slot.max.floor());
+                self.hold(smc, fan, rpm, now);
             }
             Request::Release { fan } => {
                 self.stop_following(fan);
@@ -338,7 +356,10 @@ impl Controller {
                 slot.actual = snap.fans.iter().find(|f| f.index == slot.index).and_then(|f| f.actual);
             }
             self.hottest = hottest_guarded(snap);
-            self.guard(smc, snap);
+            self.smoothed =
+                curve::smoothed(self.smoothed, self.hottest, now.saturating_duration_since(self.smoothed_at));
+            self.smoothed_at = now;
+            self.guard(smc);
             if self.guard.is_none() {
                 self.follow_curves(smc, now);
             } else {
@@ -490,6 +511,7 @@ impl Controller {
             Ok(()) => {
                 let slot = &mut self.slots[i];
                 slot.state = if slot.curve.is_some() {
+                    slot.eased = rpm;
                     FanControl::Following { target: rpm }
                 } else {
                     FanControl::Held { target: rpm }
@@ -513,11 +535,13 @@ impl Controller {
         for i in 0..self.slots.len() {
             let slot = &mut self.slots[i];
             let FanControl::Following { target } = slot.state else { continue };
-            let Some(wanted) = slot.curve_rpm(self.hottest) else { continue };
             let elapsed = now.saturating_duration_since(slot.curve_at).as_secs_f64();
             slot.curve_at = now;
-            let next = if wanted >= target { wanted } else { wanted.max(target - CURVE_EASE_RPM_PER_S * elapsed) };
-            let next = slot.clamp(next);
+            // Without a temperature the fan keeps its target (the guard deals with that).
+            let Some(wanted) = slot.curve_rpm(self.smoothed) else { continue };
+            slot.eased =
+                if wanted >= slot.eased { wanted } else { wanted.max(slot.eased - CURVE_EASE_RPM_PER_S * elapsed) };
+            let next = slot.clamp(slot.eased);
             let at_an_end = next <= slot.min.ceil() || next >= slot.max.floor();
             if next != target && ((next - target).abs() >= CURVE_MIN_CHANGE || at_an_end) {
                 self.hold_at(smc, i, next);
@@ -574,15 +598,18 @@ impl Controller {
         }
     }
 
-    /// The guard: every fan anemo owns goes to its maximum while a CPU or GPU sensor is at
-    /// [`GUARD_CELSIUS`] or none reads; it lets go once the hottest is [`GUARD_HYSTERESIS`]
-    /// below. The fans stay where they are then, for the user to lower.
-    fn guard<S: SmcIo>(&mut self, smc: &S, snap: &Snapshot) {
-        let hottest = hottest_guarded(snap);
-        self.blind = if hottest.is_some() { 0 } else { self.blind + 1 };
-        let trip = match hottest {
-            Some(c) if c >= GUARD_CELSIUS => Some(Guard::Hot(c)),
-            None if self.blind >= BLIND_SAMPLES => Some(Guard::Blind),
+    /// The guard: every fan anemo owns goes to its maximum while the smoothed hottest CPU or GPU
+    /// sensor is at [`GUARD_CELSIUS`], a single reading at [`GUARD_SPIKE_CELSIUS`], or none
+    /// reads; it lets go once the smoothed hottest is [`GUARD_HYSTERESIS`] below. The fans stay
+    /// where they are then: curves ease down, held fans wait for the user. Reads the sample
+    /// `step` took in.
+    fn guard<S: SmcIo>(&mut self, smc: &S) {
+        let (raw, smoothed) = (self.hottest, self.smoothed);
+        self.blind = if raw.is_some() { 0 } else { self.blind + 1 };
+        let trip = match (raw, smoothed) {
+            (Some(r), _) if r >= GUARD_SPIKE_CELSIUS => Some(Guard::Hot(r)),
+            (Some(_), Some(s)) if s >= GUARD_CELSIUS => Some(Guard::Hot(s)),
+            (None, _) if self.blind >= BLIND_SAMPLES => Some(Guard::Blind),
             _ => None,
         };
         if !self.owns_any() {
@@ -606,10 +633,10 @@ impl Controller {
             }
             return;
         }
-        match (self.guard, hottest) {
-            (Some(_), Some(c)) if c < GUARD_CELSIUS - GUARD_HYSTERESIS => self.guard = None,
+        match (self.guard, raw, smoothed) {
+            (Some(_), Some(_), Some(s)) if s < GUARD_CELSIUS - GUARD_HYSTERESIS => self.guard = None,
             // The sensors read again, still warm: say so rather than that none reads.
-            (Some(Guard::Blind), Some(c)) => self.guard = Some(Guard::Hot(c)),
+            (Some(Guard::Blind), Some(_), Some(s)) => self.guard = Some(Guard::Hot(s)),
             _ => {}
         }
     }

@@ -12,6 +12,18 @@ struct Rig {
     t0: Instant,
 }
 
+/// Every CPU and GPU sensor of the fake.
+const GUARDED_KEYS: [&str; 7] = ["Tp0a", "Tp0b", "Tp0c", "Te05", "Te0H", "Tg0U", "Tg0V"];
+
+/// A rig whose CPU and GPU sensors all read `celsius` from the start.
+fn rig_at(celsius: f32) -> Rig {
+    let smc = FakeSmc::m3_pro();
+    for k in GUARDED_KEYS {
+        smc.set_flt(k, celsius);
+    }
+    rig(smc)
+}
+
 fn rig(smc: FakeSmc) -> Rig {
     let smc = Arc::new(smc);
     let mut sampler = Sampler::discover(smc.clone()).unwrap();
@@ -278,30 +290,6 @@ fn release_all_hands_everything_back_and_does_nothing_twice() {
 }
 
 #[test]
-fn a_hot_cpu_sends_every_held_fan_to_its_max_until_it_cools() {
-    let mut r = rig(FakeSmc::m3_pro());
-    r.request(hold(0, 1400.0), 0);
-    r.request(hold(1, 1500.0), 0);
-    r.tick(1000);
-    assert_eq!(r.fan(0), held(1400.0), "87.8 is below the guard");
-    r.smc.set_flt("Tp0b", 96.5);
-    r.tick(2000);
-    assert_eq!((r.fan(0), r.fan(1)), (held(5349.0), held(5777.0)));
-    assert_eq!(r.control.status().guard, Some(Guard::Hot(96.5)));
-    r.request(hold(0, 2000.0), 2500);
-    assert_eq!(r.fan(0), held(5349.0), "no lower target while it is hot");
-    r.smc.set_flt("Tp0b", 91.0);
-    r.tick(3000);
-    assert_eq!(r.control.status().guard, Some(Guard::Hot(96.5)), "not yet 5° below");
-    r.smc.set_flt("Tp0b", 83.8);
-    r.tick(4000);
-    assert_eq!(r.control.status().guard, None);
-    assert_eq!(r.fan(0), held(5349.0), "the fans stay at max for the user to lower");
-    r.request(hold(0, 2000.0), 4500);
-    assert_eq!(r.fan(0), held(2000.0));
-}
-
-#[test]
 fn the_guard_ignores_a_hot_ssd_or_battery_and_idle_fans() {
     let mut r = rig(FakeSmc::m3_pro());
     r.smc.set_flt("Tp0b", 99.0);
@@ -414,54 +402,6 @@ fn keys_of_the_wrong_type_or_size_leave_the_fan_alone() {
 }
 
 #[test]
-fn the_guard_covers_a_fan_that_did_not_go_back() {
-    let mut r = rig(FakeSmc::m3_pro());
-    r.request(hold(0, 1400.0), 0);
-    r.smc.refuse("F0Md", 0x86);
-    r.request(Request::Release { fan: 0 }, 100);
-    assert_eq!(r.fan(0), FanControl::NotBack);
-    r.smc.set_flt("F0Tg", 1400.0);
-    r.smc.set_flt("Tp0b", 97.0);
-    r.tick(1000);
-    assert_eq!(r.control.status().guard, Some(Guard::Hot(97.0)));
-    assert_eq!(r.smc.flt_of("F0Tg"), Some(5349.0));
-}
-
-#[test]
-fn parked_sensors_still_guard_and_are_not_blind() {
-    let mut r = rig(FakeSmc::m3_pro());
-    r.request(hold(0, 1400.0), 0);
-    r.tick(1000);
-    // Nothing moves for longer than STALE_AFTER: every sensor is parked.
-    r.tick(40_000);
-    assert_eq!(r.control.status().guard, None);
-    assert_eq!(r.fan(0), held(1400.0));
-    r.smc.set_flt("Tp0c", 96.0);
-    r.tick(41_000);
-    assert_eq!(r.control.status().guard, Some(Guard::Hot(96.0)));
-}
-
-#[test]
-fn a_blind_guard_turns_hot_when_the_sensors_read_warm_again() {
-    let mut r = rig(FakeSmc::m3_pro());
-    r.request(hold(0, 1400.0), 0);
-    let sensors = ["Tp0a", "Tp0b", "Tp0c", "Te05", "Te0H", "Tg0U", "Tg0V"];
-    for k in sensors {
-        r.smc.set_flt(k, -3.1);
-    }
-    r.tick(1000);
-    r.tick(2000);
-    assert_eq!(r.control.status().guard, Some(Guard::Blind));
-    r.smc.set_flt("Tp0a", 92.0);
-    r.tick(3000);
-    assert_eq!(r.control.status().guard, Some(Guard::Hot(92.0)));
-    r.smc.set_flt("Tp0a", 80.0);
-    r.tick(4000);
-    assert_eq!(r.control.status().guard, None);
-    assert_eq!(r.fan(0), held(5349.0));
-}
-
-#[test]
 fn an_unlock_that_will_not_go_back_is_tried_once_a_second_and_said() {
     let smc = FakeSmc::m3_pro();
     smc.lock_manual(0);
@@ -492,55 +432,6 @@ fn follow(fan: u8, preset: crate::curve::Preset) -> Request {
 }
 
 #[test]
-fn a_fan_follows_its_curve_from_the_hottest_cpu_or_gpu_sensor() {
-    use crate::curve::Preset;
-    let mut r = rig(FakeSmc::m3_pro());
-    // The hottest is Tp0c at 87.8 °C: Balanced asks for 0.6 + 0.4 * 12.8 / 15 of the range.
-    r.request(follow(0, Preset::Balanced), 0);
-    let fraction: f64 = 0.6 + 0.4 * 12.8 / 15.0;
-    let rpm = (1350.0 + fraction * (5349.0 - 1350.0)).round();
-    assert_eq!(r.fan(0), following(rpm));
-    assert_eq!(r.smc.u8_of("F0Md"), Some(1));
-    assert_eq!(r.smc.flt_of("F0Tg"), Some(rpm as f32));
-}
-
-#[test]
-fn a_curve_speeds_up_at_once_and_eases_down() {
-    use crate::curve::Preset;
-    let mut r = rig(FakeSmc::m3_pro());
-    for k in ["Tp0a", "Tp0b", "Tp0c", "Te05", "Te0H", "Tg0U", "Tg0V"] {
-        r.smc.set_flt(k, 50.0);
-    }
-    r.tick(0);
-    r.request(follow(0, Preset::Balanced), 0);
-    // 50 °C on Balanced: 0.25 * 5 / 15 of the range.
-    let low = (1350.0f64 + 0.25 * 5.0 / 15.0 * 3999.0).round();
-    assert_eq!(r.fan(0), following(low));
-    r.smc.set_flt("Tp0a", 90.0);
-    r.tick(1000);
-    assert_eq!(r.fan(0), following(5349.0), "up at once");
-    r.smc.set_flt("Tp0a", 50.0);
-    r.tick(2000);
-    assert_eq!(r.fan(0), following(5299.0), "down by 50 rpm a second");
-    r.tick(12_000);
-    assert_eq!(r.fan(0), following(4799.0));
-    r.tick(200_000);
-    assert_eq!(r.fan(0), following(low), "and settles on the curve");
-}
-
-#[test]
-fn small_wobbles_are_not_written() {
-    use crate::curve::Preset;
-    let mut r = rig(FakeSmc::m3_pro());
-    r.request(follow(0, Preset::Balanced), 0);
-    let writes = r.smc.writes().len();
-    // 87.8 → 87.9 °C moves Balanced's target by about 11 rpm.
-    r.smc.set_flt("Tp0c", 87.9);
-    r.tick(1000);
-    assert_eq!(r.smc.writes().len(), writes);
-}
-
-#[test]
 fn a_hold_or_a_step_ends_following_and_release_hands_back() {
     use crate::curve::Preset;
     let mut r = rig(FakeSmc::m3_pro());
@@ -561,25 +452,6 @@ fn a_hold_or_a_step_ends_following_and_release_hands_back() {
 }
 
 #[test]
-fn the_guard_overrides_a_curve_then_lets_it_ease_back() {
-    use crate::curve::Preset;
-    let mut r = rig(FakeSmc::m3_pro());
-    r.request(follow(1, Preset::Quiet), 0);
-    let quiet = match r.fan(1) {
-        FanControl::Following { target } => target,
-        other => panic!("{other:?}"),
-    };
-    assert!(quiet < 5777.0);
-    r.smc.set_flt("Tp0b", 96.0);
-    r.tick(1000);
-    assert_eq!(r.fan(1), following(5777.0));
-    r.smc.set_flt("Tp0b", 83.8);
-    r.tick(2000);
-    assert_eq!(r.control.status().guard, None);
-    assert_eq!(r.fan(1), following(5727.0), "eases down from max once it cooled");
-}
-
-#[test]
 fn a_new_curve_takes_effect_at_once_even_down() {
     use crate::curve::Preset;
     let mut r = rig(FakeSmc::m3_pro());
@@ -588,4 +460,224 @@ fn a_new_curve_takes_effect_at_once_even_down() {
     r.request(follow(0, Preset::Quiet), 10);
     let quiet = r.fan(0).target().unwrap();
     assert!(quiet < cool - 500.0, "{quiet} vs {cool}");
+}
+
+/// Ticks once a second from `from_ms` until the guard lets go; the time it did.
+fn tick_until_guard_lets_go(r: &mut Rig, from_ms: u64) -> u64 {
+    let mut t = from_ms;
+    for _ in 0..60 {
+        t += 1000;
+        r.tick(t);
+        if r.control.status().guard.is_none() {
+            return t;
+        }
+    }
+    panic!("the guard never let go");
+}
+
+#[test]
+fn a_spike_sends_every_held_fan_to_its_max_until_it_cools() {
+    let mut r = rig(FakeSmc::m3_pro());
+    r.request(hold(0, 1400.0), 0);
+    r.request(hold(1, 1500.0), 0);
+    r.smc.set_flt("Tp0b", 99.0);
+    r.tick(1000);
+    assert_eq!(r.fan(0), held(1400.0), "99 °C once is a spike under the spike line, and the average is low");
+    r.smc.set_flt("Tp0b", 101.0);
+    r.tick(2000);
+    assert_eq!((r.fan(0), r.fan(1)), (held(5349.0), held(5777.0)));
+    assert_eq!(r.control.status().guard, Some(Guard::Hot(101.0)));
+    r.request(hold(0, 2000.0), 2500);
+    assert_eq!(r.fan(0), held(5349.0), "no lower target while the guard holds");
+    r.smc.set_flt("Tp0b", 83.8);
+    let t = tick_until_guard_lets_go(&mut r, 2500);
+    assert_eq!(r.fan(0), held(5349.0), "held fans stay at max for the user to lower");
+    r.request(hold(0, 2000.0), t + 500);
+    assert_eq!(r.fan(0), held(2000.0));
+}
+
+#[test]
+fn a_sustained_heat_trips_the_guard_through_the_average() {
+    let mut r = rig_at(90.0);
+    r.request(hold(0, 1400.0), 0);
+    for k in GUARDED_KEYS {
+        r.smc.set_flt(k, 97.0);
+    }
+    r.tick(1000);
+    assert_eq!(r.control.status().guard, None, "the average lags a second of 97 °C");
+    let mut tripped = None;
+    for second in 2..=20 {
+        r.tick(second * 1000);
+        if r.control.status().guard.is_some() {
+            tripped = Some(second);
+            break;
+        }
+    }
+    let second = tripped.expect("a sustained 97 °C trips the guard");
+    assert!((5..=15).contains(&second), "within seconds: {second}");
+    assert_eq!(r.fan(0), held(5349.0));
+}
+
+#[test]
+fn the_guard_covers_a_fan_that_did_not_go_back() {
+    let mut r = rig(FakeSmc::m3_pro());
+    r.request(hold(0, 1400.0), 0);
+    r.smc.refuse("F0Md", 0x86);
+    r.request(Request::Release { fan: 0 }, 100);
+    assert_eq!(r.fan(0), FanControl::NotBack);
+    r.smc.set_flt("F0Tg", 1400.0);
+    r.smc.set_flt("Tp0b", 101.0);
+    r.tick(1000);
+    assert_eq!(r.control.status().guard, Some(Guard::Hot(101.0)));
+    assert_eq!(r.smc.flt_of("F0Tg"), Some(5349.0));
+}
+
+#[test]
+fn parked_sensors_still_guard_and_are_not_blind() {
+    let mut r = rig(FakeSmc::m3_pro());
+    r.request(hold(0, 1400.0), 0);
+    r.tick(1000);
+    // Nothing moves for longer than STALE_AFTER: every sensor is parked.
+    r.tick(40_000);
+    assert_eq!(r.control.status().guard, None);
+    assert_eq!(r.fan(0), held(1400.0));
+    r.smc.set_flt("Tp0c", 101.0);
+    r.tick(41_000);
+    assert_eq!(r.control.status().guard, Some(Guard::Hot(101.0)));
+}
+
+#[test]
+fn a_blind_guard_turns_hot_when_the_sensors_read_warm_again_and_lets_go_when_cool() {
+    let mut r = rig_at(93.0);
+    r.request(hold(0, 1400.0), 0);
+    for k in GUARDED_KEYS {
+        r.smc.set_flt(k, -3.1);
+    }
+    r.tick(1000);
+    r.tick(2000);
+    assert_eq!(r.control.status().guard, Some(Guard::Blind));
+    assert_eq!(r.fan(0), held(5349.0));
+    r.smc.set_flt("Tp0a", 93.0);
+    r.tick(3000);
+    assert!(matches!(r.control.status().guard, Some(Guard::Hot(c)) if (c - 93.0).abs() < 0.5));
+    r.smc.set_flt("Tp0a", 60.0);
+    tick_until_guard_lets_go(&mut r, 3000);
+    assert_eq!(r.fan(0), held(5349.0));
+}
+
+/// A curve from a minimum at 45 °C to the maximum at 90 °C.
+fn ramp() -> crate::curve::Curve {
+    use crate::curve::{Curve, Point};
+    Curve::new(vec![Point::new(45.0, 0.0), Point::new(60.0, 0.25), Point::new(75.0, 0.6), Point::new(90.0, 1.0)])
+        .unwrap()
+}
+
+fn on_ramp(fan: u8) -> Request {
+    Request::Follow { fan, curve: ramp() }
+}
+
+/// The rpm `ramp` asks of fan 0 at `celsius`.
+fn ramp_rpm(celsius: f64) -> f64 {
+    (1350.0 + ramp().fraction_at(celsius) * (5349.0 - 1350.0)).round()
+}
+
+#[test]
+fn a_fan_follows_its_curve_from_the_hottest_cpu_or_gpu_sensor() {
+    let mut r = rig(FakeSmc::m3_pro());
+    // The hottest is Tp0c at 87.8 °C.
+    r.request(on_ramp(0), 0);
+    assert_eq!(r.fan(0), following(ramp_rpm(87.8)));
+    assert_eq!(r.smc.u8_of("F0Md"), Some(1));
+    assert_eq!(r.smc.flt_of("F0Tg"), Some(ramp_rpm(87.8) as f32));
+}
+
+#[test]
+fn a_curve_follows_the_average_up_and_eases_down() {
+    let mut r = rig_at(50.0);
+    r.request(on_ramp(0), 0);
+    let low = ramp_rpm(50.0);
+    assert_eq!(r.fan(0), following(low));
+    // A burst of one second moves the average, and the fan, only a little.
+    r.smc.set_flt("Tp0a", 90.0);
+    r.tick(1000);
+    let after_burst = r.fan(0).target().unwrap();
+    // The average moves 18% of the way (57 °C), not to 90 °C (which would ask for 5,349).
+    assert!(after_burst > low && after_burst < 2500.0, "{after_burst}");
+    // Sustained, the fan climbs to near its maximum.
+    for second in 2..=40 {
+        r.tick(second * 1000);
+    }
+    let high = r.fan(0).target().unwrap();
+    assert!(high > 5200.0, "{high}");
+    // Back to 50 °C: down by no more than 50 rpm a second.
+    r.smc.set_flt("Tp0a", 50.0);
+    let mut last = high;
+    for second in 41..=60 {
+        r.tick(second * 1000);
+        let now = r.fan(0).target().unwrap();
+        assert!(now <= last && last - now <= 51.0, "{last} → {now}");
+        last = now;
+    }
+    for second in 61..=400 {
+        r.tick(second * 1000);
+    }
+    let settled = r.fan(0).target().unwrap();
+    assert!(
+        (settled - low).abs() < CURVE_MIN_CHANGE,
+        "it settles on the curve, within what is worth writing: {settled}"
+    );
+}
+
+#[test]
+fn easing_down_still_happens_at_a_quarter_second_interval() {
+    let mut r = rig_at(90.0);
+    r.request(on_ramp(0), 0);
+    assert_eq!(r.fan(0), following(5349.0));
+    for k in GUARDED_KEYS {
+        r.smc.set_flt(k, 50.0);
+    }
+    // 50 rpm a second is 12.5 rpm a quarter second, under the 25 rpm worth writing.
+    for quarter in 1..=40 {
+        r.tick(quarter * 250);
+    }
+    let after_ten_seconds = r.fan(0).target().unwrap();
+    assert!((4840.0..=4860.0).contains(&after_ten_seconds), "{after_ten_seconds}");
+}
+
+#[test]
+fn small_wobbles_are_not_written() {
+    let mut r = rig(FakeSmc::m3_pro());
+    r.request(on_ramp(0), 0);
+    let writes = r.smc.writes().len();
+    r.smc.set_flt("Tp0c", 88.5);
+    r.tick(1000);
+    assert_eq!(r.smc.writes().len(), writes);
+}
+
+#[test]
+fn the_guard_overrides_a_curve_then_lets_it_ease_back() {
+    use crate::curve::Preset;
+    let mut r = rig(FakeSmc::m3_pro());
+    r.request(follow(1, Preset::Quiet), 0);
+    assert!(r.fan(1).target().unwrap() < 2000.0);
+    r.smc.set_flt("Tp0b", 101.0);
+    r.tick(1000);
+    assert_eq!(r.fan(1), following(5777.0));
+    r.smc.set_flt("Tp0b", 83.8);
+    tick_until_guard_lets_go(&mut r, 1000);
+    assert_eq!(r.fan(1), following(5727.0), "eases down from max once the guard let go");
+}
+
+#[test]
+fn a_curve_sent_while_the_guard_holds_keeps_the_fan_at_max() {
+    use crate::curve::Preset;
+    let mut r = rig(FakeSmc::m3_pro());
+    r.request(follow(1, Preset::Cool), 0);
+    r.smc.set_flt("Tp0b", 101.0);
+    r.tick(1000);
+    r.smc.set_flt("Tp0b", 92.0);
+    r.tick(2000);
+    assert!(r.control.status().guard.is_some());
+    r.request(follow(1, Preset::Quiet), 2100);
+    assert_eq!(r.fan(1), following(5777.0));
 }

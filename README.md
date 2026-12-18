@@ -8,9 +8,9 @@ grouped into CPU performance cores, efficiency cores, GPU, SSD, battery and the 
 time-series charts follow the fans and the hottest sensor of each group over the last 1, 5 or
 10 minutes. Reading needs no root.
 
-Run as root (`sudo anemo`), it also holds a fan at a speed you pick, and hands it back to the
-system when you say so or when anemo ends. Temperature curves, and a small root daemon that
-keeps them running without the TUI, come next.
+Run as root (`sudo anemo`), it also holds a fan at a speed you pick, or has it follow a
+temperature curve you draw, and hands it back to the system when you say so or when anemo
+ends. A small root daemon that keeps curves running without the TUI comes next.
 
 ## Requirements
 
@@ -29,12 +29,16 @@ sudo ./target/release/anemo               # and control the fans
 
 | Key | |
 |---|---|
-| `Tab`, `1`, `2` | overview, sensors |
+| `Tab`, `1`, `2`, `3` | overview, sensors, curve |
 | `w` | chart window: 1, 5 or 10 minutes |
 | `j` `k` | overview: pick a fan; sensors: scroll (`g` `G` ends) |
 | `+` `-`, `PgUp` `PgDn` | hold the fan 100 or 500 rpm faster or slower (root) |
 | `x` | hold it at its maximum (root) |
 | `a`, `A` | hand it, or every fan, back to the system (root) |
+| `c` | the selected fan's curve |
+| curve: `h` `l`, `H` `L`, `j` `k` (`J` `K`) | pick a point, move it 1 °C, 5% (1%) |
+| curve: `n` `d`, `p`, `[` `]` | add, delete a point; next preset; the other fan |
+| curve: `Enter`, `a` | follow the curve (root); back to the system |
 | `?` | help |
 | `q` | quit, handing every fan back |
 
@@ -45,9 +49,10 @@ The SMC enforces nothing, so anemo does:
 - A target stays within the fan's own minimum and maximum, as the firmware reports them.
 - A fan whose mode reads manual when anemo did not set it belongs to another app and is not
   taken. Quit other fan apps (Macs Fan Control, Stats' fan control) first.
-- When a CPU or GPU sensor reaches 95 °C, or none can be read, every fan anemo holds goes to
-  its maximum, and no lower target is taken until the hottest is below 90 °C. Cooling only goes
-  up; the fans stay at max after that for you to lower.
+- When the hottest CPU or GPU sensor, averaged over a few seconds, reaches 95 °C, or one
+  reading reaches 100 °C, or none can be read, every fan anemo holds goes to its maximum, and
+  no lower target is taken until the average is below 90 °C. Cooling only goes up; held fans
+  stay at max after that for you to lower, and followed curves ease back down.
 - While anemo holds a fan, the guard looks every second, whatever `--interval` is.
 - A held fan the system took back (after sleep) is taken again 5 seconds later, at most three
   times in two minutes; then the system keeps it.
@@ -55,6 +60,21 @@ The SMC enforces nothing, so anemo does:
   SIGQUIT, a closed terminal, a panic. anemo says when one did not come back, and a fan that
   will not go back stays on screen as `NOT BACK` while anemo keeps trying. Nothing can hand a
   fan back after `kill -9`: then run `sudo anemo --restore` (a restart does too).
+
+## Curves
+
+A curve is two to eight points, each a temperature and a place in the fan's range (0% its
+minimum, 100% its maximum), joined by straight lines; a hotter Mac never gets a slower fan.
+It reads the hottest CPU or GPU sensor averaged over about five seconds: on Apple Silicon that
+maximum jumps by degrees from second to second, and on an M3 Pro it sits around 80-95 °C
+under everyday load. A followed fan speeds up with it and slows down by at most 50 rpm a
+second; changes under 25 rpm are not written. The guard comes first. Presets: Quiet (minimum
+until 80 °C), Balanced (65-102 °C), Cool (50-95 °C).
+
+Curves live in `~/.config/anemo/curves.toml`, with whether each is followed as anemo starts
+(`follow = true`, set by `Enter` on the curve page and cleared by `a` or by setting the fan by
+hand). That file is the user's even under sudo: anemo runs itself as that user to read and
+write it, never as root. A file that cannot be read is left as it is and not saved over.
 
 "Back to the system" means anemo writes the fan's mode to automatic and steps aside: the SMC
 firmware and macOS (`thermalmonitord`) drive it as they do with no fan app installed.

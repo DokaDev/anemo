@@ -90,11 +90,15 @@ fn main() -> ExitCode {
     let other_app = system::running(OTHER_FAN_APP) == Some(true);
     let mut app = App::new(Machine::detect(), opts.interval, Theme::new(Depth::detect()));
     app.set_control(control.as_ref().map(Controller::status).map_err(|r| *r), other_app);
-    let curves_file = config::path();
+    let mut curves_file = config::path();
     if let Some(path) = &curves_file {
         match config::load(path) {
             Ok(curves) => app.curves = curves,
-            Err(why) => app.notice = Some(format!("{why}; using the default curves")),
+            Err(why) => {
+                // Not saved over this session: the user's file stays as it is, to be fixed.
+                app.curves_problem = Some(format!("{why} · default curves, edits not saved"));
+                curves_file = None;
+            }
         }
     }
     // With root, the fans whose curve is followed as anemo starts.

@@ -4,9 +4,16 @@
 //! its maximum), joined by straight lines and flat beyond the ends. A place in the range rather
 //! than rpm lets one curve fit fans of different ranges. From point to point the temperature
 //! rises by at least [`MIN_GAP`] and the place never falls: a hotter Mac never gets a slower fan.
+//!
+//! What a curve reads is the hottest CPU or GPU sensor, smoothed over a few seconds
+//! ([`smoothed`]): on Apple Silicon that maximum jumps by several degrees from second to second,
+//! and on an M3 Pro it sits around 80-95 °C under everyday load, where Apple keeps the fans at
+//! their minimum. The presets are set for that.
 
 #[cfg(test)]
 mod tests;
+
+use std::time::Duration;
 
 pub const MIN_POINTS: usize = 2;
 pub const MAX_POINTS: usize = 8;
@@ -15,6 +22,8 @@ pub const LOWEST: f64 = 20.0;
 pub const HIGHEST: f64 = 110.0;
 /// How far apart two points' temperatures must be, °C.
 pub const MIN_GAP: f64 = 1.0;
+/// The time constant of [`smoothed`].
+pub const SMOOTHING: Duration = Duration::from_secs(5);
 
 /// A temperature and the place in the fan's range it asks for.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -38,11 +47,11 @@ pub struct Curve {
 /// Ready-made curves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Preset {
-    /// The fan stays at its minimum until 55 °C and reaches its maximum at 95 °C.
+    /// At its minimum until 80 °C, a tenth up at 90 °C, its maximum at 105 °C.
     Quiet,
-    /// From 45 °C to its maximum at 90 °C.
+    /// From its minimum at 65 °C to its maximum at 102 °C.
     Balanced,
-    /// Already a tenth up at 40 °C, its maximum at 85 °C.
+    /// Already a little up at 50 °C, its maximum at 95 °C.
     Cool,
 }
 
@@ -52,13 +61,13 @@ impl Preset {
     pub fn curve(self) -> Curve {
         let points = match self {
             Preset::Quiet => {
-                vec![Point::new(55.0, 0.0), Point::new(75.0, 0.15), Point::new(88.0, 0.5), Point::new(95.0, 1.0)]
+                vec![Point::new(80.0, 0.0), Point::new(90.0, 0.1), Point::new(98.0, 0.4), Point::new(105.0, 1.0)]
             }
             Preset::Balanced => {
-                vec![Point::new(45.0, 0.0), Point::new(60.0, 0.25), Point::new(75.0, 0.6), Point::new(90.0, 1.0)]
+                vec![Point::new(65.0, 0.0), Point::new(80.0, 0.2), Point::new(92.0, 0.55), Point::new(102.0, 1.0)]
             }
             Preset::Cool => {
-                vec![Point::new(40.0, 0.1), Point::new(55.0, 0.4), Point::new(70.0, 0.75), Point::new(85.0, 1.0)]
+                vec![Point::new(50.0, 0.05), Point::new(65.0, 0.3), Point::new(80.0, 0.65), Point::new(95.0, 1.0)]
             }
         };
         Curve { points }
@@ -111,9 +120,13 @@ impl Curve {
         let (lo_c, hi_c) =
             (prev.map_or(LOWEST, |q| q.celsius + MIN_GAP), next.map_or(HIGHEST, |q| q.celsius - MIN_GAP));
         let (lo_f, hi_f) = (prev.map_or(0.0, |q| q.fraction), next.map_or(1.0, |q| q.fraction));
+        // Rounded first, then kept within the neighbours, so a curve read from a file with values
+        // off the grid still keeps the rules. Neighbours closer than the gap leave the
+        // temperature where it is.
+        let moved = p.celsius + celsius;
         self.points[i] = Point {
-            celsius: (p.celsius + celsius).clamp(lo_c, hi_c),
-            fraction: ((p.fraction + fraction).clamp(lo_f, hi_f) * 100.0).round() / 100.0,
+            celsius: if lo_c <= hi_c { moved.clamp(lo_c, hi_c) } else { p.celsius },
+            fraction: (((p.fraction + fraction) * 100.0).round() / 100.0).clamp(lo_f, hi_f),
         };
     }
 
@@ -125,12 +138,12 @@ impl Curve {
         }
         let (a, b) = if i + 1 < self.points.len() { (i, i + 1) } else { (i.checked_sub(1)?, i) };
         let (pa, pb) = (self.points[a], self.points[b]);
-        if pb.celsius - pa.celsius < 2.0 * MIN_GAP {
+        let celsius = ((pa.celsius + pb.celsius) / 2.0).round();
+        if celsius - pa.celsius < MIN_GAP || pb.celsius - celsius < MIN_GAP {
             return None;
         }
-        let celsius = ((pa.celsius + pb.celsius) / 2.0).round();
-        let point = Point { celsius, fraction: ((self.fraction_at(celsius)) * 100.0).round() / 100.0 };
-        self.points.insert(b, point);
+        let fraction = ((self.fraction_at(celsius) * 100.0).round() / 100.0).clamp(pa.fraction, pb.fraction);
+        self.points.insert(b, Point { celsius, fraction });
         Some(b)
     }
 
@@ -141,5 +154,19 @@ impl Curve {
         }
         self.points.remove(i);
         true
+    }
+}
+
+/// A temperature smoothed over time: `previous` moved toward `reading` by how much of
+/// [`SMOOTHING`] `elapsed` is (an exponential moving average that does not depend on the
+/// sampling interval). Without a reading it keeps the previous value; without a previous one it
+/// starts at the reading.
+pub fn smoothed(previous: Option<f64>, reading: Option<f64>, elapsed: Duration) -> Option<f64> {
+    match (previous, reading) {
+        (Some(p), Some(r)) => {
+            let weight = 1.0 - (-elapsed.as_secs_f64() / SMOOTHING.as_secs_f64()).exp();
+            Some(p + (r - p) * weight)
+        }
+        (p, r) => r.or(p),
     }
 }
