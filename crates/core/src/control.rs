@@ -57,6 +57,12 @@ pub const MAX_RETAKES: usize = 3;
 pub const RETAKE_WINDOW: Duration = Duration::from_secs(120);
 /// How often a fan that did not go back is tried again.
 pub const NOT_BACK_RETRY: Duration = Duration::from_secs(1);
+/// After anemo hands a fan (or `Ftst`) back, how long it makes sure it stays back, reading it
+/// every [`RETRY_EVERY`]: the SMC can apply a write a moment after a read already showed the
+/// value before it.
+pub const RECHECK_FOR: Duration = Duration::from_secs(5);
+/// As anemo ends, how long it watches what it handed back in the last [`RECHECK_FOR`].
+pub const EXIT_WATCH: Duration = Duration::from_millis(500);
 /// The smoothed hottest CPU or GPU sensor at or above this sends every held fan to its maximum.
 pub const GUARD_CELSIUS: f64 = 95.0;
 /// A single reading at or above this does it at once.
@@ -201,9 +207,31 @@ struct Slot {
     /// The eased curve target, unrounded: easing builds up below the written target until a
     /// change is worth writing, at any sampling interval.
     eased: f64,
+    /// When anemo last handed it back, for [`RECHECK_FOR`] after.
+    handed_back: Option<Instant>,
+    /// The last target anemo wrote. A fan that turns manual again at this target (or at its
+    /// minimum) is anemo's late write; at another, another program has taken it.
+    written: Option<f64>,
+    /// The recheck made it anemo's again (it would not go back): going back then starts no
+    /// new recheck, so anemo cannot end up fighting a program that keeps taking the fan.
+    reclaimed: bool,
 }
 
 impl Slot {
+    /// anemo handed it back less than [`RECHECK_FOR`] ago.
+    fn rechecking(&self, now: Instant) -> bool {
+        self.handed_back.is_some_and(|t| now.saturating_duration_since(t) < RECHECK_FOR)
+    }
+
+    /// It reads manual at the last target anemo wrote, or at its minimum (where the system puts
+    /// the target once a fan is handed back): anemo's own mode write showing late, not another
+    /// program, which sets a target of its own.
+    fn late_write<S: SmcIo>(&self, smc: &S) -> bool {
+        let at = |t: f64, rpm: f64| (t - rpm).abs() < 1.0;
+        read_u8(smc, self.mode) == Ok(1)
+            && read_f32(smc, self.target).is_ok_and(|t| at(t, self.min) || self.written.is_some_and(|w| at(t, w)))
+    }
+
     fn clamp(&self, rpm: f64) -> f64 {
         rpm.round().clamp(self.min.ceil(), self.max.floor())
     }
@@ -234,6 +262,12 @@ pub struct Controller {
     /// That, smoothed over time, for curves and the guard.
     smoothed: Option<f64>,
     smoothed_at: Instant,
+    /// The time of the request or step at hand.
+    now: Instant,
+    /// When anemo last wrote `Ftst` back, for [`RECHECK_FOR`] after.
+    ftst_back: Option<Instant>,
+    /// The recheck made `Ftst` anemo's again; writing it back then starts no new recheck.
+    ftst_reclaimed: bool,
 }
 
 impl Controller {
@@ -267,6 +301,9 @@ impl Controller {
                     curve: None,
                     curve_at: now,
                     eased: 0.0,
+                    handed_back: None,
+                    written: None,
+                    reclaimed: false,
                 })
             })
             .collect();
@@ -282,6 +319,9 @@ impl Controller {
             hottest,
             smoothed: hottest,
             smoothed_at: now,
+            now,
+            ftst_back: None,
+            ftst_reclaimed: false,
         })
     }
 
@@ -298,6 +338,15 @@ impl Controller {
     pub fn busy(&self) -> bool {
         self.slots.iter().any(|s| matches!(s.state, FanControl::Taking { .. } | FanControl::NotBack))
             || (self.unlocked && !self.owns_any())
+            || self.slots.iter().any(|s| s.rechecking(self.now))
+            || self.ftst_rechecking(self.now)
+    }
+
+    /// `Ftst` was written back lately, and no fan anemo holds now relies on it.
+    fn ftst_rechecking(&self, now: Instant) -> bool {
+        !self.unlocked
+            && !self.owns_any()
+            && self.ftst_back.is_some_and(|t| now.saturating_duration_since(t) < RECHECK_FOR)
     }
 
     /// Whether anemo owns any fan: the guard must look every [`GUARD_EVERY`].
@@ -306,6 +355,7 @@ impl Controller {
     }
 
     pub fn request<S: SmcIo>(&mut self, smc: &S, request: Request, now: Instant) {
+        self.now = now;
         match request {
             Request::Hold { fan, rpm } => {
                 self.stop_following(fan);
@@ -351,6 +401,7 @@ impl Controller {
     /// Moves control along: retries fans being taken or handed back, retakes held fans the
     /// system took back, and runs the guard. `snapshot` is a fresh reading, when there is one.
     pub fn step<S: SmcIo>(&mut self, smc: &S, snapshot: Option<&Snapshot>, now: Instant) {
+        self.now = now;
         if let Some(snap) = snapshot {
             for slot in &mut self.slots {
                 slot.actual = snap.fans.iter().find(|f| f.index == slot.index).and_then(|f| f.actual);
@@ -396,9 +447,25 @@ impl Controller {
                 }
                 FanControl::NotBack if since_try >= NOT_BACK_RETRY => {
                     self.slots[i].last_try = now;
-                    if hand_back_once(smc, self.slots[i].mode, &[0, 3]).is_ok() {
-                        self.slots[i].state = FanControl::System;
-                        self.slots[i].curve = None;
+                    if release_once(smc, self.slots[i].mode, &[0, 3]).is_ok() {
+                        let slot = &mut self.slots[i];
+                        slot.state = FanControl::System;
+                        slot.curve = None;
+                        if !slot.reclaimed {
+                            slot.handed_back = Some(now);
+                        }
+                    }
+                }
+                // Just handed back, and manual again at anemo's target: a write of anemo's landed
+                // late. Hand it back again, and if it will not go, it is anemo's again, as any
+                // fan that will not go back. At another target, or after a while, whoever holds
+                // it is someone else.
+                FanControl::System | FanControl::Failed(_) if slot.rechecking(now) => {
+                    let mode = slot.mode;
+                    if slot.late_write(smc) && release_field(smc, mode, &[0, 3]).is_err() {
+                        self.slots[i].last_try = now;
+                        self.slots[i].reclaimed = true;
+                        self.slots[i].state = self.not_back(smc, i);
                     }
                 }
                 FanControl::Held { target } | FanControl::Following { target } => {
@@ -411,6 +478,15 @@ impl Controller {
                 }
                 _ => {}
             }
+        }
+        if self.ftst_rechecking(now)
+            && let Some(info) = self.ftst
+            && read_u8(smc, (FTST, info)) == Ok(1)
+            && release_field(smc, (FTST, info), &[0]).is_err()
+        {
+            // anemo's again to write back, which settle keeps trying.
+            self.unlocked = true;
+            self.ftst_reclaimed = true;
         }
         self.settle(smc, Some(now));
     }
@@ -434,7 +510,31 @@ impl Controller {
         if !self.owns_any() {
             self.guard = None;
         }
-        ok & self.settle(smc, None)
+        ok &= self.settle(smc, None);
+        // What anemo handed back lately may still turn up as it was: watch it a little before
+        // anemo is gone and nothing can.
+        let now = self.now;
+        let fans: Vec<&Slot> = self.slots.iter().filter(|s| s.rechecking(now)).collect();
+        let ftst = self.ftst.filter(|_| self.ftst_rechecking(now)).map(|info| (FTST, info));
+        if !fans.is_empty() || ftst.is_some() {
+            let steps = (EXIT_WATCH.as_millis() / 50).max(1);
+            for _ in 0..steps {
+                for slot in &fans {
+                    if slot.late_write(smc) {
+                        let _ = release_once(smc, slot.mode, &[0, 3]);
+                    }
+                }
+                if let Some(field) = ftst
+                    && read_u8(smc, field) == Ok(1)
+                {
+                    let _ = release_once(smc, field, &[0]);
+                }
+                sleep(Duration::from_millis(50));
+            }
+            ok &= fans.iter().all(|s| !s.late_write(smc));
+            ok &= ftst.is_none_or(|f| read_u8(smc, f) == Ok(0));
+        }
+        ok
     }
 
     fn hold<S: SmcIo>(&mut self, smc: &S, fan: u8, rpm: f64, now: Instant) {
@@ -460,13 +560,18 @@ impl Controller {
     fn take<S: SmcIo>(&mut self, smc: &S, i: usize, rpm: f64, now: Instant, check_owner: bool) {
         let slot = &mut self.slots[i];
         slot.last_try = now;
-        if check_owner && read_u8(smc, slot.mode) == Ok(1) {
+        // Manual just after anemo handed it back is anemo's own write still showing, not
+        // another program's.
+        let just_back = slot.rechecking(now) && slot.late_write(smc);
+        if check_owner && !just_back && read_u8(smc, slot.mode) == Ok(1) {
             slot.state = FanControl::Failed(ControlError::Busy);
             return;
         }
         // anemo's from here: whatever happens next, it is handed back.
         slot.state = FanControl::Taking { target: rpm };
         slot.taking_since = now;
+        slot.handed_back = None;
+        slot.reclaimed = false;
         let mode = slot.mode;
         match write_u8(smc, mode, 1) {
             Ok(()) => self.hold_at(smc, i, rpm),
@@ -503,6 +608,7 @@ impl Controller {
             return Ok(());
         }
         self.unlocked = true;
+        self.ftst_reclaimed = false;
         write_u8(smc, (FTST, info), 1)
     }
 
@@ -510,6 +616,7 @@ impl Controller {
         match write_f32(smc, self.slots[i].target, rpm) {
             Ok(()) => {
                 let slot = &mut self.slots[i];
+                slot.written = Some(rpm);
                 slot.state = if slot.curve.is_some() {
                     slot.eased = rpm;
                     FanControl::Following { target: rpm }
@@ -553,8 +660,11 @@ impl Controller {
     /// when it already reads automatic (a refused write), nothing is written. When it will not
     /// go back, the fan stays owned as [`FanControl::NotBack`].
     fn give_up<S: SmcIo>(&mut self, smc: &S, i: usize, why: ControlError) {
-        self.slots[i].state = match hand_back(smc, self.slots[i].mode, &[0, 3]) {
-            Ok(_) => FanControl::Failed(why),
+        self.slots[i].state = match release_field(smc, self.slots[i].mode, &[0, 3]) {
+            Ok(_) => {
+                self.slots[i].handed_back = Some(self.now);
+                FanControl::Failed(why)
+            }
             Err(_) => self.not_back(smc, i),
         };
         self.slots[i].curve = None;
@@ -562,9 +672,11 @@ impl Controller {
 
     /// A fan whose mode would not go back stays manual at the last target anemo wrote: make that
     /// its maximum, as best it can, so it is left fast rather than slow.
-    fn not_back<S: SmcIo>(&self, smc: &S, i: usize) -> FanControl {
-        let slot = &self.slots[i];
-        let _ = write_f32(smc, slot.target, slot.max.floor());
+    fn not_back<S: SmcIo>(&mut self, smc: &S, i: usize) -> FanControl {
+        let slot = &mut self.slots[i];
+        if write_f32(smc, slot.target, slot.max.floor()).is_ok() {
+            slot.written = Some(slot.max.floor());
+        }
         FanControl::NotBack
     }
 
@@ -580,10 +692,11 @@ impl Controller {
             | FanControl::NotBack => {
                 let quick = slot.state == FanControl::NotBack && !wait;
                 let tried =
-                    if quick { hand_back_once(smc, slot.mode, &[0, 3]) } else { hand_back(smc, slot.mode, &[0, 3]) };
+                    if quick { release_once(smc, slot.mode, &[0, 3]) } else { release_field(smc, slot.mode, &[0, 3]) };
                 if tried.is_ok() {
                     self.slots[i].state = FanControl::System;
                     self.slots[i].curve = None;
+                    self.slots[i].handed_back = Some(self.now);
                     true
                 } else {
                     self.slots[i].state = self.not_back(smc, i);
@@ -649,16 +762,19 @@ impl Controller {
         }
         let Some(info) = self.ftst else { return true };
         let back = match now {
-            None => hand_back(smc, (FTST, info), &[0]),
+            None => release_field(smc, (FTST, info), &[0]),
             Some(now) => {
                 if self.ftst_last_try.is_some_and(|t| now.saturating_duration_since(t) < NOT_BACK_RETRY) {
                     return false;
                 }
                 self.ftst_last_try = Some(now);
-                hand_back_once(smc, (FTST, info), &[0])
+                release_once(smc, (FTST, info), &[0])
             }
         };
         self.unlocked = back.is_err();
+        if back.is_ok() && !self.ftst_reclaimed {
+            self.ftst_back = Some(now.unwrap_or(self.now));
+        }
         back.is_ok()
     }
 }
@@ -718,6 +834,22 @@ fn hand_back_once<S: SmcIo>(smc: &S, field: Field, fine: &[u8]) -> Result<u8, Sm
     })
 }
 
+/// Hands back a key anemo wrote: writes 0 first whatever it reads, since a read just after
+/// anemo's own write can still show the value before it, then reads it back.
+fn release_once<S: SmcIo>(smc: &S, field: Field, fine: &[u8]) -> Result<u8, SmcError> {
+    let written = write_u8(smc, field, 0);
+    match read_u8(smc, field) {
+        Ok(v) if fine.contains(&v) => Ok(v),
+        Ok(value) => Err(written.err().unwrap_or(SmcError::Stuck { key: field.0, value })),
+        Err(e) => Err(written.err().unwrap_or(e)),
+    }
+}
+
+/// [`release_once`], then [`hand_back`]'s tries for about 2 s when it did not take.
+fn release_field<S: SmcIo>(smc: &S, field: Field, fine: &[u8]) -> Result<u8, SmcError> {
+    release_once(smc, field, fine).or_else(|_| hand_back(smc, field, fine))
+}
+
 fn read_u8<S: SmcIo>(smc: &S, (key, info): Field) -> Result<u8, SmcError> {
     let bytes = smc.read_with(key, info)?;
     bytes.first().copied().ok_or(SmcError::Size { key, want: 1, got: 0 })
@@ -725,6 +857,12 @@ fn read_u8<S: SmcIo>(smc: &S, (key, info): Field) -> Result<u8, SmcError> {
 
 fn write_u8<S: SmcIo>(smc: &S, (key, info): Field, v: u8) -> Result<(), SmcError> {
     smc.write_with(key, info, &[v])
+}
+
+fn read_f32<S: SmcIo>(smc: &S, (key, info): Field) -> Result<f64, SmcError> {
+    let bytes = smc.read_with(key, info)?;
+    let raw: [u8; 4] = bytes.as_slice().try_into().map_err(|_| SmcError::Size { key, want: 4, got: bytes.len() })?;
+    Ok(f64::from(f32::from_le_bytes(raw)))
 }
 
 fn write_f32<S: SmcIo>(smc: &S, (key, info): Field, v: f64) -> Result<(), SmcError> {

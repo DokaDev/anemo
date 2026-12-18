@@ -1,7 +1,7 @@
 //! A scripted SMC for tests: keys with a type and bytes, which a test changes between reads,
 //! and writes that are recorded and can be refused the ways the real SMC refuses them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 
 use super::{KERN_NOT_PRIVILEGED, Key, KeyInfo, RESULT_NO_KEY, SmcError, SmcIo};
@@ -26,6 +26,11 @@ struct State {
     tries_since_unlock: u32,
     /// Writes to these keys fail with this result byte.
     refused: BTreeMap<Key, u8>,
+    /// Writes to these keys land only after this many more reads of the key: until then reads
+    /// still show the value before them, as the real SMC can just after a write.
+    lag: BTreeMap<Key, u32>,
+    /// Writes not landed yet, oldest first, with the reads each still waits for.
+    pending: BTreeMap<Key, VecDeque<(Vec<u8>, u32)>>,
 }
 
 fn key(s: &str) -> Key {
@@ -99,6 +104,23 @@ impl FakeSmc {
         self.state().refused.remove(&key(name));
     }
 
+    /// From now on a write to `name` is answered at once but lands only after `reads` more
+    /// reads of it; reads until then show the value before it. Writes land in the order made.
+    pub fn lag_writes(&self, name: &str, reads: u32) {
+        self.state().lag.insert(key(name), reads);
+    }
+
+    /// Lands every write still waiting, in order, as time would.
+    pub fn land_writes(&self) {
+        let mut state = self.state();
+        let pending = std::mem::take(&mut state.pending);
+        for (key, queue) in pending {
+            for (bytes, _) in queue {
+                state.land(key, &bytes);
+            }
+        }
+    }
+
     /// A Mac shaped like a 16-inch M3 Pro MacBook Pro: two fans with their real ranges, and a
     /// few sensors of each group with values read on one, plus a placeholder (`Tz11`, always 0),
     /// a sentinel (`TaXX`, -3.1) and a battery key of type `ioft`. `Ftst` reads 0.
@@ -151,7 +173,8 @@ impl SmcIo for FakeSmc {
     }
 
     fn read_with(&self, key: Key, info: KeyInfo) -> Result<Vec<u8>, SmcError> {
-        let state = self.state();
+        let mut state = self.state();
+        state.count_read(key);
         let (_, bytes) = state.keys.get(&key).ok_or(SmcError::Result(RESULT_NO_KEY))?;
         if bytes.len() != info.size as usize {
             return Err(SmcError::Size { key, want: info.size, got: bytes.len() });
@@ -184,19 +207,51 @@ impl SmcIo for FakeSmc {
                 return Err(SmcError::Result(RESULT_LOCKED));
             }
         }
+        if let Some(&reads) = state.lag.get(&key) {
+            state.writes.push((key, bytes.to_vec()));
+            state.pending.entry(key).or_default().push_back((bytes.to_vec(), reads));
+            return Ok(());
+        }
         state.store(key, ty, bytes);
         Ok(())
     }
 }
 
 impl State {
+    /// A read of `key`: writes waiting on it come one read nearer, and those due land, in order.
+    fn count_read(&mut self, key: Key) {
+        let Some(queue) = self.pending.get_mut(&key) else { return };
+        for (_, reads) in queue.iter_mut() {
+            *reads = reads.saturating_sub(1);
+        }
+        let mut due = Vec::new();
+        while queue.front().is_some_and(|(_, reads)| *reads == 0) {
+            due.extend(queue.pop_front().map(|(bytes, _)| bytes));
+        }
+        for bytes in due {
+            self.land(key, &bytes);
+        }
+    }
+
+    /// A lagged write lands: it takes effect as a write would, without counting as another.
+    fn land(&mut self, key: Key, bytes: &[u8]) {
+        if let Some((ty, _)) = self.keys.get(&key).cloned() {
+            self.apply(key, ty, bytes);
+        }
+    }
+
     fn store(&mut self, key: Key, ty: Key, bytes: &[u8]) {
+        self.writes.push((key, bytes.to_vec()));
+        self.apply(key, ty, bytes);
+    }
+
+    /// A write taking effect.
+    fn apply(&mut self, key: Key, ty: Key, bytes: &[u8]) {
         let ftst = key == Key::from_static("Ftst");
         if ftst && bytes == [1] {
             self.tries_since_unlock = 0;
         }
         self.keys.insert(key, (ty, bytes.to_vec()));
-        self.writes.push((key, bytes.to_vec()));
         if ftst && bytes == [0] && self.locked.is_some() {
             self.hold_automatic_fans();
         }

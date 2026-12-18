@@ -49,6 +49,10 @@ sudo ./target/release/anemo               # and control the fans
 The SMC enforces nothing, so anemo does:
 
 - A target stays within the fan's own minimum and maximum, as the firmware reports them.
+- A fan is handed back by writing automatic whatever its mode reads (a read just after anemo's
+  own write can still show the mode before it), and for 5 seconds after anemo makes sure it
+  stays back: a fan that turns manual again at anemo's target is handed back again, one that
+  another program takes at a target of its own is left to it.
 - A fan whose mode reads manual when anemo did not set it belongs to another app and is not
   taken. Quit other fan apps (Macs Fan Control, Stats' fan control) first.
 - When the hottest CPU or GPU sensor, averaged over a few seconds, reaches 95 °C, or one

@@ -147,6 +147,222 @@ fn steps_start_from_the_held_target_else_the_speed_in_hundreds() {
 }
 
 #[test]
+fn a_fan_handed_back_just_after_it_was_taken_stays_back() {
+    // Just after a write the real SMC can still read the value before it. A hand-back that
+    // trusted that read would write nothing, and the fan would stay manual with nobody holding
+    // it (seen on an M3 Pro: a curve followed, then handed back a few ms later).
+    let smc = FakeSmc::m3_pro();
+    smc.lag_writes("F0Md", 3);
+    let mut r = rig(smc);
+    r.request(hold(0, 2000.0), 0);
+    r.request(Request::Release { fan: 0 }, 5);
+    r.smc.land_writes();
+    assert_eq!(r.smc.u8_of("F0Md"), Some(0));
+    assert_eq!(r.fan(0), FanControl::System);
+}
+
+#[test]
+fn an_unlock_written_back_just_after_it_was_made_stays_back() {
+    let smc = FakeSmc::m3_pro();
+    smc.lock_manual(0);
+    smc.lag_writes("Ftst", 3);
+    let mut r = rig(smc);
+    r.request(hold(0, 2000.0), 0);
+    assert!(matches!(r.fan(0), FanControl::Taking { .. }), "{:?}", r.fan(0));
+    r.request(Request::Release { fan: 0 }, 5);
+    r.smc.land_writes();
+    assert_eq!(r.smc.u8_of("Ftst"), Some(0));
+    assert!(!r.control.status().unlock_not_back);
+}
+
+#[test]
+fn a_fan_taken_again_just_after_it_was_handed_back_is_not_mistaken_for_another_programs() {
+    let smc = FakeSmc::m3_pro();
+    smc.lag_writes("F0Md", 3);
+    let mut r = rig(smc);
+    r.request(hold(0, 2000.0), 0);
+    // The device reads the fans after each request: anemo's 1 lands ahead of its 0.
+    r.sampler.read_fans();
+    r.request(Request::Release { fan: 0 }, 5);
+    r.request(hold(0, 2500.0), 10);
+    assert_eq!(r.fan(0), held(2500.0), "its own 1, read as another program's");
+    r.smc.land_writes();
+    assert_eq!(r.smc.u8_of("F0Md"), Some(1));
+    r.request(Request::Release { fan: 0 }, 20);
+    r.smc.land_writes();
+    assert_eq!(r.smc.u8_of("F0Md"), Some(0));
+}
+
+#[test]
+fn a_fan_that_reads_manual_again_just_after_it_was_handed_back_is_handed_back_again() {
+    let mut r = rig(FakeSmc::m3_pro());
+    r.request(hold(0, 2000.0), 0);
+    r.request(Request::Release { fan: 0 }, 10);
+    // anemo's earlier write lands after all, out of order.
+    r.smc.set_u8("F0Md", 1);
+    // The device steps it every RETRY_EVERY meanwhile, without waiting for a sample (which
+    // may be up to 10 s away).
+    assert!(r.control.busy());
+    r.step(110);
+    assert_eq!(r.smc.u8_of("F0Md"), Some(0));
+    assert_eq!(r.fan(0), FanControl::System);
+    // And rests once the window is over.
+    r.step(10 + RECHECK_FOR.as_millis() as u64 + 100);
+    assert!(!r.control.busy());
+}
+
+#[test]
+fn a_fan_that_turns_manual_again_and_will_not_go_back_is_anemos_again() {
+    let mut r = rig(FakeSmc::m3_pro());
+    r.request(hold(0, 2000.0), 0);
+    r.request(Request::Release { fan: 0 }, 10);
+    r.smc.set_u8("F0Md", 1);
+    r.smc.refuse("F0Md", 0x86);
+    r.step(110);
+    // Owned, at its maximum, tried again and guarded, as any fan that will not go back.
+    assert_eq!(r.fan(0), FanControl::NotBack);
+    assert_eq!(r.smc.flt_of("F0Tg"), Some(5349.0));
+    assert!(r.control.owns_any());
+    r.smc.allow("F0Md");
+    r.step(110 + NOT_BACK_RETRY.as_millis() as u64);
+    assert_eq!(r.fan(0), FanControl::System);
+    assert_eq!(r.smc.u8_of("F0Md"), Some(0));
+    // Back again, it starts no new recheck: past the first one's end, a fan that turns manual
+    // is left alone, so anemo cannot end up fighting a program that keeps taking it.
+    r.smc.set_u8("F0Md", 1);
+    r.step(10 + RECHECK_FOR.as_millis() as u64 + 100);
+    assert_eq!(r.smc.u8_of("F0Md"), Some(1));
+    assert!(!r.control.busy());
+}
+
+#[test]
+fn a_fan_another_program_takes_just_after_the_hand_back_is_left_to_it() {
+    let mut r = rig(FakeSmc::m3_pro());
+    r.request(hold(0, 2000.0), 0);
+    r.request(Request::Release { fan: 0 }, 10);
+    let before = r.smc.writes().len();
+    // Another program: manual at a target of its own.
+    r.smc.set_u8("F0Md", 1);
+    r.smc.set_flt("F0Tg", 3333.0);
+    r.step(110);
+    r.step(210);
+    assert_eq!(r.smc.u8_of("F0Md"), Some(1));
+    assert_eq!(r.smc.writes().len(), before, "{:?}", r.smc.writes());
+    assert_eq!(r.fan(0), FanControl::System);
+    // Nor is it taken from it.
+    r.request(hold(0, 2500.0), 300);
+    assert_eq!(r.fan(0), FanControl::Failed(ControlError::Busy));
+}
+
+#[test]
+fn an_unlock_a_held_fan_relies_on_is_not_written_back_by_the_recheck() {
+    let smc = FakeSmc::m3_pro();
+    smc.lock_manual(0);
+    let mut r = rig(smc);
+    r.request(hold(0, 2000.0), 0);
+    r.request(Request::Release { fan: 0 }, 10);
+    // Another program unlocks, and anemo holds the fan again under that unlock.
+    r.smc.set_u8("Ftst", 1);
+    r.request(hold(0, 2000.0), 20);
+    assert_eq!(r.fan(0), held(2000.0));
+    r.step(120);
+    assert_eq!(r.smc.u8_of("Ftst"), Some(1));
+    assert_eq!(r.fan(0), held(2000.0));
+}
+
+#[test]
+fn a_fan_handed_back_just_before_anemo_ends_is_watched_as_it_goes() {
+    let mut r = rig(FakeSmc::m3_pro());
+    r.request(hold(0, 2000.0), 0);
+    r.request(Request::Release { fan: 0 }, 10);
+    r.smc.set_u8("F0Md", 1);
+    assert!(r.control.release_all(&*r.smc));
+    assert_eq!(r.smc.u8_of("F0Md"), Some(0));
+}
+
+#[test]
+fn an_unlock_written_back_as_anemo_ends_stays_back() {
+    let smc = FakeSmc::m3_pro();
+    smc.lock_manual(0);
+    smc.lag_writes("Ftst", 3);
+    let mut r = rig(smc);
+    r.request(hold(0, 2000.0), 0);
+    r.control.release_all(&*r.smc);
+    r.smc.land_writes();
+    assert_eq!(r.smc.u8_of("Ftst"), Some(0));
+}
+
+#[test]
+fn an_unlock_that_turns_up_again_just_after_it_was_written_back_is_written_back_again() {
+    let smc = FakeSmc::m3_pro();
+    smc.lock_manual(0);
+    let mut r = rig(smc);
+    r.request(hold(0, 2000.0), 0);
+    r.request(Request::Release { fan: 0 }, 10);
+    assert_eq!(r.smc.u8_of("Ftst"), Some(0));
+    r.smc.set_u8("Ftst", 1);
+    assert!(r.control.busy());
+    r.step(110);
+    assert_eq!(r.smc.u8_of("Ftst"), Some(0));
+    assert!(!r.control.status().unlock_not_back);
+}
+
+#[test]
+fn a_fan_given_up_just_after_it_was_taken_stays_back() {
+    let smc = FakeSmc::m3_pro();
+    smc.lag_writes("F0Md", 3);
+    smc.refuse("F0Tg", 0x86);
+    let mut r = rig(smc);
+    r.request(hold(0, 3000.0), 0);
+    assert_eq!(r.fan(0), FanControl::Failed(ControlError::Refused(SmcError::Result(0x86))));
+    r.smc.land_writes();
+    assert_eq!(r.smc.u8_of("F0Md"), Some(0));
+}
+
+#[test]
+fn a_fan_given_up_that_turns_manual_again_is_handed_back_again() {
+    let smc = FakeSmc::m3_pro();
+    smc.refuse("F0Tg", 0x86);
+    let mut r = rig(smc);
+    r.request(hold(0, 3000.0), 0);
+    assert!(matches!(r.fan(0), FanControl::Failed(_)));
+    r.smc.set_u8("F0Md", 1);
+    r.step(110);
+    assert_eq!(r.smc.u8_of("F0Md"), Some(0));
+}
+
+#[test]
+fn a_fan_another_program_holds_well_after_anemo_handed_it_back_is_its() {
+    let mut r = rig(FakeSmc::m3_pro());
+    r.request(hold(0, 2000.0), 0);
+    r.request(Request::Release { fan: 0 }, 10);
+    r.smc.set_u8("F0Md", 1);
+    r.request(hold(0, 2500.0), 10 + RECHECK_FOR.as_millis() as u64 + 1000);
+    assert_eq!(r.fan(0), FanControl::Failed(ControlError::Busy));
+    assert_eq!(r.smc.u8_of("F0Md"), Some(1));
+}
+
+#[test]
+fn a_fan_taken_well_after_it_was_handed_back_is_left_to_whoever_took_it() {
+    let mut r = rig(FakeSmc::m3_pro());
+    r.request(hold(0, 2000.0), 0);
+    r.request(Request::Release { fan: 0 }, 10);
+    r.smc.set_u8("F0Md", 1);
+    r.tick(10 + RECHECK_FOR.as_millis() as u64 + 1000);
+    assert_eq!(r.smc.u8_of("F0Md"), Some(1), "another program's now");
+}
+
+#[test]
+fn a_fan_never_held_is_not_handed_back_by_the_check() {
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("F0Md", 1);
+    let mut r = rig(smc);
+    r.tick(1000);
+    assert_eq!(r.smc.u8_of("F0Md"), Some(1));
+    assert!(r.smc.writes().is_empty());
+}
+
+#[test]
 fn a_new_target_for_a_held_fan_writes_only_the_target() {
     let mut r = rig(FakeSmc::m3_pro());
     r.request(hold(0, 2000.0), 0);
