@@ -1,3 +1,4 @@
 target/
 *.log
+*.exit
 .DS_Store
