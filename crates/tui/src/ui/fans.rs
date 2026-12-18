@@ -1,5 +1,7 @@
-//! The fans panel: a gauge from each fan's minimum to its maximum, its speed and mode.
+//! The fans panel: a gauge from each fan's minimum to its maximum, its speed and mode, what
+//! anemo does with it, and which fan the fan keys act on (`▸`).
 
+use anemo_core::control::FanControl;
 use anemo_core::fan::{FanMode, FanReading};
 use anemo_core::sample::Snapshot;
 use ratatui::Frame;
@@ -13,8 +15,8 @@ use crate::app::App;
 use crate::format;
 use crate::theme::Theme;
 
-/// `Fan 0 ` before the gauge, ` 5,777 rpm` after it.
-const NAME_W: usize = 6;
+/// `▸Fan 0 ` before the gauge, ` 5,777 rpm` after it.
+const NAME_W: usize = 7;
 const SPEED_W: usize = 11;
 /// A cell partly filled, by eighths.
 const PARTIAL: [&str; 8] = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
@@ -28,46 +30,84 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
         frame.render_widget(Paragraph::new("the SMC reports no fans").style(theme.dim()), inner);
         return;
     }
-    let lines: Vec<Line> =
-        snapshot.fans.iter().flat_map(|fan| fan_lines(fan, usize::from(inner.width), theme)).collect();
+    let lines: Vec<Line> = snapshot
+        .fans
+        .iter()
+        .enumerate()
+        .flat_map(|(i, fan)| {
+            fan_lines(fan, app.fan_control(fan.index), i == app.selected, usize::from(inner.width), theme)
+        })
+        .collect();
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn fan_lines(fan: &FanReading, width: usize, theme: &Theme) -> [Line<'static>; 2] {
+fn fan_lines(
+    fan: &FanReading,
+    control: Option<FanControl>,
+    selected: bool,
+    width: usize,
+    theme: &Theme,
+) -> [Line<'static>; 2] {
     let speed = fan.actual.map_or_else(|| "—".to_owned(), format::rpm);
     let spinning = fan.actual.is_some_and(|a| a > 0.0);
-    let mut first = vec![Span::styled(format!("{:<NAME_W$}", format!("Fan {}", fan.index)), theme.text())];
+    let (marker, name_style) = if selected { ("▸", theme.heading()) } else { (" ", theme.text()) };
+    let mut first = vec![
+        Span::styled(marker, theme.heading()),
+        Span::styled(format!("{:<w$}", format!("Fan {}", fan.index), w = NAME_W - 1), name_style),
+    ];
     first.extend(gauge(width.saturating_sub(NAME_W + SPEED_W), fan.fraction(), spinning, theme));
     first.push(Span::styled(format!(" {speed:>6}"), theme.text().add_modifier(Modifier::BOLD)));
     first.push(Span::styled(" rpm", theme.dim()));
 
-    let mode = mode(fan.mode, theme);
+    let held_by_anemo = control.is_some_and(FanControl::owned);
+    let mode = match control {
+        Some(FanControl::Taking { .. }) => Span::styled("taking", theme.manual()),
+        Some(FanControl::Held { .. }) if fan.mode == Some(FanMode::Manual) => Span::styled("held", theme.manual()),
+        // The system took it back (a sleep); anemo takes it again shortly.
+        Some(FanControl::Held { .. }) => Span::styled("retaking", theme.manual()),
+        Some(FanControl::NotBack) => Span::styled("NOT BACK", theme.error()),
+        _ => mode(fan.mode, theme),
+    };
     let range = match (fan.min, fan.max) {
         (Some(min), Some(max)) => Some(format!(" · {}–{}", format::rpm(min), format::rpm(max))),
         _ => None,
     };
+    // anemo's target when it holds or is taking the fan, else the system's when it matters.
     let away_from_target = matches!((fan.target, fan.actual), (Some(t), Some(a)) if (t - a).abs() > 100.0);
-    let target = fan
-        .target
-        .filter(|_| fan.mode == Some(FanMode::Manual) || away_from_target)
+    let target = control
+        .and_then(FanControl::target)
+        .or_else(|| fan.target.filter(|_| fan.mode == Some(FanMode::Manual) || away_from_target))
         .map(|t| format!(" · target {}", format::rpm(t)));
-    // Whole parts only, never a cut number; the target before the range, since it is the figure
-    // that matters when there is one.
-    let room = width.saturating_sub(NAME_W + mode.width());
-    let fits = |parts: &[&Option<String>]| {
-        parts.iter().map(|p| p.as_ref().map_or(0, |s| s.chars().count())).sum::<usize>() <= room
+    // Why it is not anemo's, in short; the status line says it in full.
+    let (failure, failure_style) = match control {
+        Some(FanControl::Failed(_)) => (Some(" · not held".to_owned()), theme.error()),
+        _ if fan.mode == Some(FanMode::Manual) && !held_by_anemo => {
+            (Some(" · held elsewhere".to_owned()), theme.manual())
+        }
+        _ => (None, theme.dim()),
     };
-    let shown: Vec<String> = if fits(&[&target, &range]) {
-        [range, target].into_iter().flatten().collect()
-    } else if target.is_some() && fits(&[&target]) {
-        target.into_iter().collect()
-    } else if range.is_some() && target.is_none() && fits(&[&range]) {
-        range.into_iter().collect()
-    } else {
-        Vec::new()
+    // Whole parts only, never a cut number, by priority: why it is not anemo's, then the
+    // target, then the range. They read in the other order.
+    let mut room = width.saturating_sub(NAME_W + mode.width());
+    let mut keep = |part: &Option<String>| {
+        let w = part.as_ref().map_or(0, |p| p.chars().count());
+        let fits = part.is_some() && w <= room;
+        if fits {
+            room -= w;
+        }
+        fits
     };
+    let (show_failure, show_target, show_range) = (keep(&failure), keep(&target), keep(&range));
     let mut second = vec![Span::raw(" ".repeat(NAME_W)), mode];
-    second.extend(shown.into_iter().map(|s| Span::styled(s, theme.dim())));
+    if show_range {
+        second.extend(range.map(|r| Span::styled(r, theme.dim())));
+    }
+    if show_target {
+        second.extend(target.map(|t| Span::styled(t, theme.dim())));
+    }
+    if show_failure {
+        second.extend(failure.map(|f| Span::styled(f, failure_style)));
+    }
     [Line::from(first), Line::from(second)]
 }
 

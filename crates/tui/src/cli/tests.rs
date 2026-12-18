@@ -41,3 +41,8 @@ fn help_and_version_exit() {
     assert_eq!(parse_str(&["--help", "--fast"]), Parsed::Exit(USAGE.into()));
     assert!(matches!(parse_str(&["-V"]), Parsed::Exit(v) if v.starts_with("anemo ")));
 }
+
+#[test]
+fn restore_is_its_own_command() {
+    assert_eq!(parse_str(&["--restore"]), Parsed::Restore);
+}

@@ -1,91 +1,151 @@
-//! anemo: fans and temperatures of your Apple Silicon Mac, in the terminal.
+//! anemo: fans and temperatures of your Apple Silicon Mac, in the terminal, and with root, the
+//! fans held at a speed.
 //!
-//! The SMC is read on a thread of its own (IOKit calls block), once per interval; each
-//! snapshot goes to the UI over a channel with the number of samples missed before it. The UI
-//! draws when snapshots, a key or a resize arrive.
+//! The SMC belongs to the device thread (`device`), which reads it every interval and carries
+//! out fan requests; the UI draws what it sends. Ending that thread hands back every fan
+//! anemo holds, so the process waits for it before it ends, after a panic too, and says when
+//! a fan did not come back. Nothing on the way out may panic again: a panic while panicking
+//! aborts, and an abort hands nothing back. So the terminal is restored without printing, and
+//! the rest is written to stderr ignoring a closed one.
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 compile_error!("anemo runs on Apple Silicon Macs only");
 
 mod app;
 mod cli;
+mod device;
 mod format;
 mod theme;
 mod ui;
 
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
+use std::mem::ManuallyDrop;
+use std::panic::{self, AssertUnwindSafe};
 use std::process::ExitCode;
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::mpsc as std_mpsc;
+use std::time::Instant;
 
-use anemo_core::sample::{Sampler, Snapshot};
-use anemo_core::smc::{AppleSmc, SmcError, SmcIo};
-use anemo_core::system::Machine;
+use anemo_core::control::{self, Controller};
+use anemo_core::sample::Sampler;
+use anemo_core::smc::{AppleSmc, SmcError};
+use anemo_core::system::{self, Machine};
+use crossterm::cursor::Show;
 use crossterm::event::{Event, EventStream, KeyEventKind};
+use crossterm::execute;
+use crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
 use futures_util::StreamExt;
-use ratatui::DefaultTerminal;
+use ratatui::backend::CrosstermBackend;
+use ratatui::{DefaultTerminal, Terminal};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::sync::mpsc;
 
-use crate::app::App;
+use crate::app::{App, ReadOnly};
 use crate::cli::Parsed;
+use crate::device::{Command, Device, Message};
 use crate::theme::{Depth, Theme};
 
 /// SIGCONT on macOS: the process was stopped and goes on, so the screen needs drawing again.
 const SIGCONT: i32 = 19;
-
-/// What the sampler sends: a snapshot, and how many samples it missed before this one.
-struct Tick {
-    snapshot: Snapshot,
-    missed: usize,
-}
+/// SIGTSTP on macOS: taken and ignored, so a stop cannot freeze a held fan and its guard.
+const SIGTSTP: i32 = 18;
+/// The fan app anemo would fight over the fans with.
+const OTHER_FAN_APP: &str = "Macs Fan Control";
 
 fn main() -> ExitCode {
+    install_panic_hook();
     let opts = match cli::parse(std::env::args().skip(1)) {
         Parsed::Run(opts) => opts,
+        Parsed::Restore => return restore(),
         Parsed::Exit(text) => {
-            println!("{text}");
+            let _ = writeln!(io::stdout(), "{text}");
             return ExitCode::SUCCESS;
         }
         Parsed::Fail(why) => {
-            eprintln!("anemo: {why}\n\n{}", cli::USAGE);
+            say(format!("{why}\n\n{}", cli::USAGE));
             return ExitCode::from(2);
         }
     };
     if !io::stdout().is_terminal() {
-        eprintln!("anemo: it draws a full-screen view, and its output is not a terminal");
+        say("it draws a full-screen view, and its output is not a terminal");
         return ExitCode::from(2);
     }
     let mut sampler = match AppleSmc::open().and_then(Sampler::discover) {
         Ok(sampler) => sampler,
         Err(e) => {
-            eprintln!("anemo: {}", describe(&e));
+            say(describe(&e));
             return ExitCode::FAILURE;
         }
     };
+    let now = Instant::now();
+    let first = sampler.sample(now);
+    let control = if system::is_root() {
+        Controller::new(sampler.smc(), &first, now).ok_or(ReadOnly::NoGuard)
+    } else {
+        Err(ReadOnly::NotRoot)
+    };
+    let other_app = system::running(OTHER_FAN_APP) == Some(true);
     let mut app = App::new(Machine::detect(), opts.interval, Theme::new(Depth::detect()));
-    app.on_snapshot(sampler.sample(Instant::now()), 0);
+    app.set_control(control.as_ref().map(Controller::status).map_err(|r| *r), other_app);
+    app.on_snapshot(first, 0);
 
-    let (tx, rx) = mpsc::channel(8);
+    let (out, messages) = mpsc::channel(8);
+    let (commands, inbox) = std_mpsc::channel();
+    let device = Device::new(sampler, control.ok());
     let interval = opts.interval;
-    let spawned = std::thread::Builder::new().name("sampler".into()).spawn(move || sample_loop(sampler, interval, tx));
-    if let Err(e) = spawned {
-        eprintln!("anemo: cannot start the sampler: {e}");
-        return ExitCode::FAILURE;
-    }
-    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-        Ok(rt) => rt,
+    let thread = match std::thread::Builder::new().name("device".into()).spawn(move || device.run(interval, inbox, out))
+    {
+        Ok(thread) => thread,
         Err(e) => {
-            eprintln!("anemo: {e}");
+            say(format!("cannot start the device thread: {e}"));
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(app, rx)) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("anemo: {e}");
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+    let outcome = match runtime {
+        Ok(runtime) => panic::catch_unwind(AssertUnwindSafe(|| runtime.block_on(run(app, messages, commands.clone())))),
+        Err(e) => Ok((Err(e), false)),
+    };
+    // Ending the device thread hands back every fan anemo holds: wait for it, whatever happened.
+    if outcome.as_ref().map_or(true, |(_, owned)| *owned) {
+        say("handing the fans back to the system…");
+    }
+    let _ = commands.send(Command::Quit);
+    drop(commands);
+    let all_back = matches!(thread.join(), Ok(true));
+    if !all_back {
+        say("not every fan went back to the system: run `sudo anemo --restore`, or restart the Mac");
+    }
+    match outcome {
+        Err(panic) => panic::resume_unwind(panic),
+        Ok((Err(e), _)) => {
+            say(e);
             ExitCode::FAILURE
         }
+        Ok((Ok(()), _)) if !all_back => ExitCode::FAILURE,
+        Ok((Ok(()), _)) => ExitCode::SUCCESS,
     }
+}
+
+/// A panic restores the terminal without printing, then the default hook reports it (that
+/// hook ignores a closed stderr). ratatui's own hook prints when restoring fails, which panics
+/// on a dead terminal: a panic in the hook aborts, and an abort hands no fan back.
+fn install_panic_hook() {
+    let report = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        report(info);
+    }));
+}
+
+/// Leaves the full-screen view and shows the cursor, printing nothing whatever fails.
+fn restore_terminal() {
+    let _ = ratatui::try_restore();
+    let _ = execute!(io::stdout(), Show);
+}
+
+/// Writes a line to stderr, ignoring a closed one.
+fn say(text: impl std::fmt::Display) {
+    let _ = writeln!(io::stderr(), "anemo: {text}");
 }
 
 /// The words for an SMC failure at start.
@@ -97,64 +157,105 @@ fn describe(e: &SmcError) -> String {
     }
 }
 
-/// Reads every interval on its own thread until the UI goes away. A tick it could not keep
-/// (the UI was busy, the process was stopped, the Mac slept) is skipped, never caught up with
-/// a burst, and counted as missed so the charts keep real time. `Instant` stops while the Mac
-/// sleeps, so the wall clock tells how many intervals really passed.
-fn sample_loop<S: SmcIo>(mut sampler: Sampler<S>, interval: Duration, tx: mpsc::Sender<Tick>) {
-    let mut next = Instant::now() + interval;
-    let mut last_wall = SystemTime::now();
-    let mut dropped = 0;
-    loop {
-        std::thread::sleep(next.saturating_duration_since(Instant::now()));
-        let now = Instant::now();
-        next = if next + interval <= now { now + interval } else { next + interval };
-        let wall = SystemTime::now();
-        // A clock set back counts as one interval.
-        let passed = wall.duration_since(last_wall).unwrap_or(interval);
-        last_wall = wall;
-        let intervals = (passed.as_secs_f64() / interval.as_secs_f64()).round() as usize;
-        let tick = Tick { snapshot: sampler.sample(now), missed: intervals.saturating_sub(1) + dropped };
-        match tx.try_send(tick) {
-            Ok(()) => dropped = 0,
-            // The UI is behind: this sample is lost, and so are the ones it carried.
-            Err(TrySendError::Full(tick)) => dropped = tick.missed + 1,
-            Err(TrySendError::Closed(_)) => return,
+/// `--restore`: hands every fan back to the system, for when anemo was killed holding one.
+fn restore() -> ExitCode {
+    if !system::is_root() {
+        say("handing the fans back writes to the SMC, which needs root: sudo anemo --restore");
+        return ExitCode::from(2);
+    }
+    let others = system::others_named("anemo");
+    if !others.is_empty() {
+        say(format!("another anemo runs (pid {others:?}) and would take its fans again: quit it first"));
+        return ExitCode::from(2);
+    }
+    let smc = match AppleSmc::open() {
+        Ok(smc) => smc,
+        Err(e) => {
+            say(describe(&e));
+            return ExitCode::FAILURE;
         }
+    };
+    let mut all_back = true;
+    for (key, result) in control::hand_back_everything(&smc) {
+        let line = match result {
+            Ok(v) => format!("{key} reads {v}: the system's"),
+            Err(e) => {
+                all_back = false;
+                format!("{key} did not come back: {e}")
+            }
+        };
+        let _ = writeln!(io::stdout(), "{line}");
+    }
+    if all_back {
+        ExitCode::SUCCESS
+    } else {
+        say("not everything came back; restarting the Mac resets the fans");
+        ExitCode::FAILURE
     }
 }
 
-async fn run(mut app: App, mut rx: mpsc::Receiver<Tick>) -> io::Result<()> {
-    // try_init also restores the terminal on a panic; on its own failure, raw mode may already
-    // be on.
-    let mut terminal = ratatui::try_init().inspect_err(|_| ratatui::restore())?;
-    let result = event_loop(&mut terminal, &mut app, &mut rx).await;
-    ratatui::restore();
-    result
+/// Runs the UI. Whether anemo owned a fan when it ended, so the caller can say it hands them back.
+async fn run(
+    mut app: App,
+    mut messages: mpsc::Receiver<Message>,
+    commands: std_mpsc::Sender<Command>,
+) -> (io::Result<()>, bool) {
+    let result = match open_terminal() {
+        // Never dropped: ratatui's Terminal prints from its drop when it cannot show the cursor,
+        // and printing to a dead terminal panics (see install_panic_hook).
+        Ok(terminal) => {
+            let mut terminal = ManuallyDrop::new(terminal);
+            event_loop(&mut terminal, &mut app, &mut messages, &commands).await
+        }
+        Err(e) => Err(e),
+    };
+    restore_terminal();
+    (result, app.owns_any())
 }
 
-async fn event_loop(terminal: &mut DefaultTerminal, app: &mut App, rx: &mut mpsc::Receiver<Tick>) -> io::Result<()> {
+/// The full-screen terminal, set up without ratatui's panic hook (see `install_panic_hook`).
+fn open_terminal() -> io::Result<DefaultTerminal> {
+    enable_raw_mode()?;
+    execute!(io::stdout(), EnterAlternateScreen)?;
+    Terminal::new(CrosstermBackend::new(io::stdout()))
+}
+
+async fn event_loop(
+    terminal: &mut DefaultTerminal,
+    app: &mut App,
+    messages: &mut mpsc::Receiver<Message>,
+    commands: &std_mpsc::Sender<Command>,
+) -> io::Result<()> {
     let mut events = EventStream::new();
-    // Asked to stop from outside: leave through the same door as `q`, which restores the terminal.
+    // Asked to end from outside: leave through the same door as `q`. Registering SIGINT and
+    // SIGQUIT also keeps Ctrl-C and Ctrl-\ from killing the process while it hands the fans back.
     let mut terminate = signal(SignalKind::terminate())?;
     let mut hangup = signal(SignalKind::hangup())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut quit = signal(SignalKind::quit())?;
+    let mut stop = signal(SignalKind::from_raw(SIGTSTP))?;
     let mut resumed = signal(SignalKind::from_raw(SIGCONT))?;
     loop {
         terminal.draw(|frame| ui::render(frame, app))?;
         tokio::select! {
-            tick = rx.recv() => match tick {
-                Some(tick) => {
-                    app.on_snapshot(tick.snapshot, tick.missed);
+            message = messages.recv() => match message {
+                Some(message) => {
+                    app.on_message(message);
                     // Take what else has arrived, then draw once.
-                    while let Ok(tick) = rx.try_recv() {
-                        app.on_snapshot(tick.snapshot, tick.missed);
+                    while let Ok(message) = messages.try_recv() {
+                        app.on_message(message);
                     }
                 }
-                None => return Err(io::Error::other("the sampler stopped")),
+                None => return Err(io::Error::other("the device thread stopped")),
             },
             event = events.next() => match event {
-                Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => app.on_key(key),
+                Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
+                    if let Some(request) = app.on_key(key) {
+                        // The device thread outlives this loop; a failed send means it died,
+                        // which the next message reports.
+                        let _ = commands.send(Command::Control(request));
+                    }
+                }
                 Some(Ok(_)) => {}
                 Some(Err(e)) => return Err(e),
                 None => return Ok(()),
@@ -162,6 +263,8 @@ async fn event_loop(terminal: &mut DefaultTerminal, app: &mut App, rx: &mut mpsc
             _ = terminate.recv() => return Ok(()),
             _ = hangup.recv() => return Ok(()),
             _ = interrupt.recv() => return Ok(()),
+            _ = quit.recv() => return Ok(()),
+            _ = stop.recv() => {}
             _ = resumed.recv() => terminal.clear()?,
         }
         if app.quit {

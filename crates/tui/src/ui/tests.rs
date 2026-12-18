@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use anemo_core::control::{ControlError, ControlStatus, FanControl, Guard};
 use anemo_core::sample::{STALE_AFTER, Sampler};
 use anemo_core::smc::fake::FakeSmc;
 use anemo_core::system::Machine;
@@ -9,8 +10,9 @@ use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 
 use super::render;
-use crate::app::{App, Page};
+use crate::app::{App, Page, ReadOnly};
 use crate::theme::{Depth, Theme};
+use crate::ui::help::RESTORE_NOTE;
 
 fn machine() -> Machine {
     Machine { model: Some("Mac15,7".into()), chip: Some("Apple M3 Pro".into()) }
@@ -172,7 +174,16 @@ fn help_lists_the_keys() {
     app.help = true;
     assert_shows(
         &draw(&app, 120, 40),
-        &[" Keys ", "quit", "page: overview, sensors", "chart window: 1m, 5m, 10m", "held for 30s"],
+        &[
+            " Keys ",
+            "quit",
+            "page: overview, sensors",
+            "chart window: 1m, 5m, 10m",
+            "+ -  PgUp PgDn  overview: ±100, ±500 rpm (sudo)",
+            "x  a  A  overview: max, auto, all auto",
+            "held for 30s",
+            RESTORE_NOTE.trim(),
+        ],
     );
 }
 
@@ -219,13 +230,20 @@ fn a_held_value_is_marked_and_left_out_of_the_figures() {
 }
 
 #[test]
-fn a_fan_in_manual_mode_shows_it_and_its_target() {
+fn a_fan_in_manual_mode_that_anemo_did_not_set_is_held_elsewhere() {
     let smc = FakeSmc::m3_pro();
     smc.set_u8("F0Md", 1);
     smc.set_flt("F0Tg", 2683.0);
     smc.set_flt("F0Ac", 2685.0);
     let app = app_from(smc, &[Duration::ZERO]);
-    assert_shows(&draw(&app, 140, 45), &["2,685 rpm", "manual · 1,350–5,349 · target 2,683"]);
+    assert_shows(
+        &draw(&app, 140, 45),
+        &[
+            "2,685 rpm",
+            "manual · 1,350–5,349 · held elsewhere",
+            "fan 0 manual, not anemo's · killed anemo? sudo anemo --restore",
+        ],
+    );
 }
 
 #[test]
@@ -247,4 +265,119 @@ fn a_narrow_screen_drops_whole_parts_and_never_cuts_a_number() {
             "a cut legend value: {line}"
         );
     }
+}
+
+fn with_control(mut app: App, fans: Vec<(u8, FanControl)>, guard: Option<Guard>) -> App {
+    app.set_control(Ok(ControlStatus { fans, guard, unlock_not_back: false }), false);
+    app
+}
+
+#[test]
+fn without_root_the_status_line_says_how_to_control() {
+    let screen = draw(&app(), 140, 45);
+    assert_shows(&screen, &[ReadOnly::NotRoot.words(), "▸Fan 0"]);
+}
+
+#[test]
+fn with_root_the_status_line_lists_the_fan_keys_and_j_moves_the_marker() {
+    let mut app = with_control(app(), vec![(0, FanControl::System), (1, FanControl::System)], None);
+    assert_shows(&draw(&app, 140, 45), &["j/k fan · +/- 100 rpm · PgUp/PgDn 500 · x max · a auto · A all auto"]);
+    press(&mut app, KeyCode::Char('j'));
+    let screen = draw(&app, 140, 45);
+    assert_shows(&screen, &["▸Fan 1", " Fan 0"]);
+    assert_hides(&screen, &["▸Fan 0"]);
+}
+
+#[test]
+fn a_fan_being_taken_shows_it_with_its_target() {
+    let app = with_control(app(), vec![(0, FanControl::Taking { target: 3000.0 })], None);
+    assert_shows(&draw(&app, 140, 45), &["taking · 1,350–5,349 · target 3,000"]);
+}
+
+#[test]
+fn a_fan_anemo_could_not_hold_says_why_before_anything_else() {
+    let app = with_control(app(), vec![(0, FanControl::Failed(ControlError::Busy))], None);
+    assert_shows(&draw(&app, 140, 45), &["auto · 1,350–5,349 · not held"]);
+}
+
+#[test]
+fn a_tripped_guard_takes_the_status_line() {
+    let app = with_control(app(), vec![(0, FanControl::Held { target: 5349.0 })], Some(Guard::Hot(96.5)));
+    assert_shows(&draw(&app, 160, 45), &["96.5° reached: held fans at max until below 90.0° · a/A give them back"]);
+    let blind = with_control(self::app(), vec![(0, FanControl::Held { target: 5349.0 })], Some(Guard::Blind));
+    assert_shows(&draw(&blind, 160, 45), &["no CPU/GPU temperature: held fans at max until below 90.0°"]);
+}
+
+#[test]
+fn another_fan_app_is_named() {
+    let mut app = app();
+    app.set_control(Ok(ControlStatus { fans: vec![], guard: None, unlock_not_back: false }), true);
+    assert_shows(&draw(&app, 160, 45), &["Macs Fan Control runs and may fight anemo"]);
+}
+
+#[test]
+fn a_fan_key_without_root_leaves_a_notice() {
+    let mut app = app();
+    press(&mut app, KeyCode::Char('+'));
+    assert_shows(&draw(&app, 140, 45), &[ReadOnly::NotRoot.words()]);
+}
+
+#[test]
+fn a_fan_anemo_holds_reads_held_and_retaking_after_the_system_took_it() {
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("F0Md", 1);
+    smc.set_flt("F0Tg", 2000.0);
+    let app = with_control(app_from(smc, &[Duration::ZERO]), vec![(0, FanControl::Held { target: 2000.0 })], None);
+    assert_shows(&draw(&app, 140, 45), &["held · 1,350–5,349 · target 2,000"]);
+    let app = with_control(self::app(), vec![(0, FanControl::Held { target: 2000.0 })], None);
+    assert_shows(&draw(&app, 140, 45), &["retaking · 1,350–5,349 · target 2,000"]);
+}
+
+#[test]
+fn a_fan_that_did_not_go_back_is_shouted() {
+    let app = with_control(app(), vec![(0, FanControl::NotBack)], None);
+    let screen = draw(&app, 160, 45);
+    assert_shows(&screen, &["NOT BACK", "fan 0 did not go back · sudo anemo --restore if it stays"]);
+}
+
+#[test]
+fn a_fan_another_program_holds_is_shown_as_such() {
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("F0Md", 1);
+    let app = app_from(smc, &[Duration::ZERO]);
+    let screen = draw(&app, 160, 45);
+    assert_shows(
+        &screen,
+        &["manual · 1,350–5,349 · held elsewhere", "fan 0 manual, not anemo's · killed anemo? sudo anemo --restore"],
+    );
+}
+
+#[test]
+fn without_a_guard_the_read_only_reason_says_so() {
+    let mut app = app();
+    app.set_control(Err(ReadOnly::NoGuard), false);
+    assert_shows(&draw(&app, 140, 45), &[ReadOnly::NoGuard.words()]);
+}
+
+#[test]
+fn on_80_columns_the_status_line_keeps_its_action() {
+    let not_back = with_control(app(), vec![(0, FanControl::NotBack)], None);
+    assert_shows(&draw(&not_back, 80, 24), &["sudo anemo --restore if it stays"]);
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("F0Md", 1);
+    assert_shows(&draw(&app_from(smc, &[Duration::ZERO]), 80, 24), &["killed anemo? sudo anemo --restore"]);
+    let blind = with_control(app(), vec![(0, FanControl::Held { target: 5349.0 })], Some(Guard::Blind));
+    assert_shows(&draw(&blind, 80, 24), &["a/A give them back"]);
+}
+
+#[test]
+fn what_did_not_go_back_comes_before_a_notice() {
+    let mut app = with_control(app(), vec![(0, FanControl::NotBack)], None);
+    app.notice = Some("an old word".into());
+    let screen = draw(&app, 140, 45);
+    assert_shows(&screen, &["fan 0 did not go back"]);
+    assert_hides(&screen, &["an old word"]);
+    let mut unlock = with_control(self::app(), vec![(0, FanControl::System)], None);
+    unlock.set_control(Ok(ControlStatus { fans: vec![], guard: None, unlock_not_back: true }), false);
+    assert_shows(&draw(&unlock, 140, 45), &["Ftst did not go back · sudo anemo --restore if it stays"]);
 }

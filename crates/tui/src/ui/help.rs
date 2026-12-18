@@ -14,11 +14,14 @@ use crate::format;
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let theme = &app.theme;
     let windows = WINDOWS.map(format::span).join(", ");
-    let keys: [(&str, String); 7] = [
+    let keys: [(&str, String); 10] = [
         ("q  Esc", "quit".into()),
         ("?", "this help".into()),
         ("Tab  1 2", "page: overview, sensors".into()),
         ("w", format!("chart window: {windows}")),
+        ("j k  ↓ ↑", "overview: pick a fan".into()),
+        ("+ -  PgUp PgDn", "overview: ±100, ±500 rpm (sudo)".into()),
+        ("x  a  A", "overview: max, auto, all auto".into()),
         ("j k  ↓ ↑", "sensors: scroll".into()),
         ("^d ^u  PgDn PgUp", "sensors: scroll by ten lines".into()),
         ("g G  Home End", "sensors: first, last".into()),
@@ -31,12 +34,16 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         .collect();
     lines.push(Line::raw(""));
     lines.push(Line::styled(stale_note(), theme.dim()));
-    let width = 56.min(area.width);
+    lines.push(Line::styled(RESTORE_NOTE, theme.dim()));
+    let width = 60.min(area.width);
     let height = (lines.len() as u16 + 2).min(area.height);
     let popup = Rect { x: area.x + (area.width - width) / 2, y: area.y + (area.height - height) / 2, width, height };
     frame.render_widget(Clear, popup);
     frame.render_widget(Paragraph::new(lines).block(panel(theme, "Keys")), popup);
 }
+
+/// What to do when anemo could not hand a fan back.
+pub(crate) const RESTORE_NOTE: &str = " killed while holding a fan? sudo anemo --restore";
 
 /// What a `~` after a value means.
 pub(crate) fn stale_note() -> String {

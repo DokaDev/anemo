@@ -1,4 +1,6 @@
-//! The app's state: the last snapshot, the histories behind the charts, and what the keys do.
+//! The app's state: the last snapshot, the histories behind the charts, the state of fan
+//! control, and what the keys do. Keys that act on a fan come back from [`App::on_key`] as a
+//! request for the device thread.
 
 #[cfg(test)]
 mod tests;
@@ -7,13 +9,35 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use anemo_core::control::{ControlError, ControlStatus, FanControl, Request};
+use anemo_core::fan::FanMode;
 use anemo_core::history::Ring;
 use anemo_core::sample::Snapshot;
 use anemo_core::sensor::Group;
 use anemo_core::system::Machine;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::device::Message;
+use crate::format;
 use crate::theme::Theme;
+
+/// Why anemo only reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadOnly {
+    /// It runs without root.
+    NotRoot,
+    /// No CPU or GPU temperature reads, so nothing could guard a held fan.
+    NoGuard,
+}
+
+impl ReadOnly {
+    pub fn words(self) -> &'static str {
+        match self {
+            ReadOnly::NotRoot => "read-only: start anemo with sudo to control the fans",
+            ReadOnly::NoGuard => "read-only: no CPU or GPU temperature reads to guard a held fan with",
+        }
+    }
+}
 
 /// How far back the histories go.
 pub const HISTORY_SPAN: Duration = Duration::from_secs(600);
@@ -62,6 +86,14 @@ pub struct App {
     scroll_max: Cell<u16>,
     pub help: bool,
     pub quit: bool,
+    /// The state of fan control, or why anemo only reads.
+    control: Result<ControlStatus, ReadOnly>,
+    /// Another fan app runs, and may fight anemo over the fans.
+    pub other_app: bool,
+    /// The fan the fan keys act on, by its place among the snapshot's fans.
+    pub selected: usize,
+    /// A word for the last key, shown in the status line until the next key.
+    pub notice: Option<String>,
 }
 
 impl App {
@@ -81,7 +113,102 @@ impl App {
             scroll_max: Cell::new(0),
             help: false,
             quit: false,
+            control: Err(ReadOnly::NotRoot),
+            other_app: false,
+            selected: 0,
+            notice: None,
         }
+    }
+
+    /// The first state of control, or why anemo only reads, and whether another fan app runs.
+    pub fn set_control(&mut self, control: Result<ControlStatus, ReadOnly>, other_app: bool) {
+        self.control = control;
+        self.other_app = other_app;
+    }
+
+    pub fn control(&self) -> Option<&ControlStatus> {
+        self.control.as_ref().ok()
+    }
+
+    /// Why anemo only reads, when it does.
+    pub fn read_only(&self) -> Option<ReadOnly> {
+        self.control.as_ref().err().copied()
+    }
+
+    /// What anemo does with the fan of this index, when it may control fans.
+    pub fn fan_control(&self, index: u8) -> Option<FanControl> {
+        self.control().and_then(|c| c.fan(index))
+    }
+
+    /// Whether anemo owns a fan: it must hand it back.
+    pub fn owns_any(&self) -> bool {
+        self.control().is_some_and(|c| c.fans.iter().any(|(_, f)| f.owned()))
+    }
+
+    /// Whether this fan's mode reads manual although anemo does not own it: another program
+    /// holds it, or an anemo that was killed.
+    pub fn is_held_elsewhere(&self, index: u8) -> bool {
+        let Some(snapshot) = &self.snapshot else { return false };
+        snapshot.fans.iter().any(|f| {
+            f.index == index
+                && f.mode == Some(FanMode::Manual)
+                && !self.fan_control(index).is_some_and(FanControl::owned)
+        })
+    }
+
+    /// The first fan held elsewhere (see [`is_held_elsewhere`](Self::is_held_elsewhere)).
+    pub fn held_elsewhere(&self) -> Option<u8> {
+        let snapshot = self.snapshot.as_ref()?;
+        snapshot.fans.iter().map(|f| f.index).find(|i| self.is_held_elsewhere(*i))
+    }
+
+    pub fn on_message(&mut self, message: Message) {
+        match message {
+            Message::Sample { snapshot, missed, control } => {
+                self.on_snapshot(snapshot, missed);
+                if let Some(control) = control {
+                    self.on_control(control);
+                }
+            }
+            Message::Control(control) => self.on_control(control),
+            Message::Fans(fans) => {
+                if let Some(snapshot) = &mut self.snapshot {
+                    snapshot.fans = fans;
+                }
+            }
+        }
+    }
+
+    /// Takes a new state of control, with a word for what changed that the fan line cannot
+    /// say in full: why a fan was not held, and that a fan held at its minimum no longer
+    /// speeds up with heat.
+    fn on_control(&mut self, new: ControlStatus) {
+        if let Ok(old) = &self.control {
+            for &(index, state) in &new.fans {
+                let was = old.fan(index);
+                if was == Some(state) {
+                    continue;
+                }
+                match state {
+                    FanControl::Failed(e) => self.notice = Some(format!("fan {index} not held: {}", control_error(e))),
+                    FanControl::Held { target } if !was.is_some_and(FanControl::owned) => {
+                        let min = self
+                            .snapshot
+                            .as_ref()
+                            .and_then(|s| s.fans.iter().find(|f| f.index == index))
+                            .and_then(|f| f.min);
+                        if min.is_some_and(|m| target <= m.ceil()) {
+                            self.notice = Some(format!(
+                                "fan {index} held at its minimum, {} rpm: it no longer speeds up with heat · a gives it back",
+                                format::rpm(target)
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.control = Ok(new);
     }
 
     pub fn snapshot(&self) -> Option<&Snapshot> {
@@ -130,11 +257,13 @@ impl App {
         self.scroll_max.set(max);
     }
 
-    pub fn on_key(&mut self, key: KeyEvent) {
+    /// Acts on a key; a key that acts on a fan comes back as a request for the device thread.
+    pub fn on_key(&mut self, key: KeyEvent) -> Option<Request> {
+        self.notice = None;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
             self.quit = true;
-            return;
+            return None;
         }
         if self.help {
             match key.code {
@@ -142,7 +271,7 @@ impl App {
                 KeyCode::Esc | KeyCode::Char('?') => self.help = false,
                 _ => {}
             }
-            return;
+            return None;
         }
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
@@ -153,8 +282,53 @@ impl App {
             KeyCode::Char('1') => self.page = Page::Overview,
             KeyCode::Char('2') => self.page = Page::Sensors,
             _ if self.page == Page::Sensors => self.scroll_sensors(key.code, ctrl),
-            _ => {}
+            _ => return self.fan_key(key.code),
         }
+        None
+    }
+
+    /// The overview's keys: they pick a fan and ask for a speed for it.
+    fn fan_key(&mut self, code: KeyCode) -> Option<Request> {
+        let count = self.snapshot.as_ref().map_or(0, |s| s.fans.len());
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => self.selected = (self.selected + 1).min(count.saturating_sub(1)),
+            KeyCode::Char('k') | KeyCode::Up => self.selected = self.selected.saturating_sub(1),
+            _ => {
+                let request = self.fan_request(code)?;
+                if let Some(why) = self.read_only() {
+                    self.notice = Some(why.words().into());
+                    return None;
+                }
+                match request {
+                    Request::Release { fan } if self.is_held_elsewhere(fan) => {
+                        self.notice = Some(elsewhere_words(fan));
+                        return None;
+                    }
+                    Request::ReleaseAll => self.notice = self.held_elsewhere().map(elsewhere_words),
+                    _ => {}
+                }
+                return Some(request);
+            }
+        }
+        None
+    }
+
+    fn fan_request(&self, code: KeyCode) -> Option<Request> {
+        if code == KeyCode::Char('A') {
+            return Some(Request::ReleaseAll);
+        }
+        let fan = self.snapshot.as_ref()?.fans.get(self.selected)?;
+        let by = match code {
+            KeyCode::Char('+') | KeyCode::Char('=') => 100.0,
+            KeyCode::Char('-') | KeyCode::Char('_') => -100.0,
+            KeyCode::PageUp => 500.0,
+            KeyCode::PageDown => -500.0,
+            KeyCode::Char('x') => return Some(Request::Hold { fan: fan.index, rpm: fan.max? }),
+            KeyCode::Char('a') => return Some(Request::Release { fan: fan.index }),
+            _ => return None,
+        };
+        // The device thread steps from the target it holds, so quick presses all count.
+        Some(Request::Step { fan: fan.index, by })
     }
 
     /// The sensor page's keys: they move the list, from where it shows (the list may have grown
@@ -174,4 +348,20 @@ impl App {
             _ => return,
         };
     }
+}
+
+/// Why anemo could not hold a fan, in words.
+pub fn control_error(e: ControlError) -> String {
+    match e {
+        ControlError::NotPermitted => "it needs root".into(),
+        ControlError::Busy => "another program holds it".into(),
+        ControlError::Timeout => "the firmware kept it".into(),
+        ControlError::TakenBack => "the system kept taking it back".into(),
+        ControlError::Refused(e) => format!("the SMC refused ({e})"),
+    }
+}
+
+/// What to say about a fan that reads manual though anemo does not hold it.
+pub fn elsewhere_words(fan: u8) -> String {
+    format!("fan {fan} manual, not anemo's · killed anemo? sudo anemo --restore")
 }

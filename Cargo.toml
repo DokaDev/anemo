@@ -24,8 +24,8 @@ ratatui = "0.30.2"
 tokio = { version = "1", features = ["rt", "macros", "sync", "signal"] }
 
 [workspace.lints.rust]
-# Unsafe code is denied everywhere; the SMC's IOKit calls (core::smc::apple) allow it for
-# themselves.
+# Unsafe code is denied everywhere; the SMC's IOKit calls (core::smc::apple) and geteuid
+# (core::system) allow it for themselves.
 unsafe_code = "deny"
 
 [workspace.lints.clippy]

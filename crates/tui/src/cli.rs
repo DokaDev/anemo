@@ -8,8 +8,12 @@ use std::time::Duration;
 pub const USAGE: &str = "anemo: fans and temperatures of your Mac, in the terminal
 
 usage: anemo [--interval SECONDS]
+       sudo anemo           to control the fans too
+       sudo anemo --restore
 
   --interval S   seconds between reads (default 1, from 0.25 to 10)
+  --restore      hand every fan back to the system and exit, after anemo was killed
+                 while it held one
   -h, --help     this text
   -V, --version  the version";
 
@@ -21,6 +25,8 @@ pub struct Opts {
 #[derive(Debug, PartialEq)]
 pub enum Parsed {
     Run(Opts),
+    /// Hand every fan back and exit.
+    Restore,
     /// Print this and exit successfully (help, version).
     Exit(String),
     /// A usage error.
@@ -34,6 +40,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Parsed {
         match arg.as_str() {
             "-h" | "--help" => return Parsed::Exit(USAGE.into()),
             "-V" | "--version" => return Parsed::Exit(format!("anemo {}", env!("CARGO_PKG_VERSION"))),
+            "--restore" => return Parsed::Restore,
             "--interval" => match args.next().and_then(|v| v.parse::<f64>().ok()) {
                 // The range check also keeps NaN, infinities and negatives out of from_secs_f64.
                 Some(s) if (0.25..=10.0).contains(&s) => opts.interval = Duration::from_secs_f64(s),

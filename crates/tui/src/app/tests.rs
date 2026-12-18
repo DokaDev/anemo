@@ -1,10 +1,12 @@
 use std::time::{Duration, Instant};
 
+use anemo_core::control::{ControlError, ControlStatus, FanControl, Request};
 use anemo_core::sample::Sampler;
 use anemo_core::smc::fake::FakeSmc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::*;
+use crate::device::Message;
 use crate::theme::Depth;
 
 fn app(interval: Duration) -> App {
@@ -154,4 +156,151 @@ fn other_has_no_chart_history() {
     app.on_snapshot(sampler.sample(Instant::now()), 0);
     assert!(app.group_history(Group::Other).is_none());
     assert!(app.group_history(Group::Battery).is_some());
+}
+
+/// An app with one reading of the fake M3 Pro, with control when `root`.
+fn app_with_fans(root: bool) -> App {
+    let mut sampler = Sampler::discover(FakeSmc::m3_pro()).unwrap();
+    let mut app = app(Duration::from_secs(1));
+    app.on_snapshot(sampler.sample(Instant::now()), 0);
+    if root {
+        let status = ControlStatus {
+            fans: vec![(0, FanControl::System), (1, FanControl::System)],
+            guard: None,
+            unlock_not_back: false,
+        };
+        app.set_control(Ok(status), false);
+    }
+    app
+}
+
+fn key(app: &mut App, code: KeyCode) -> Option<Request> {
+    app.on_key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+#[test]
+fn fan_keys_ask_the_device_thread_to_step_or_hold() {
+    let mut a = app_with_fans(true);
+    assert_eq!(key(&mut a, KeyCode::Char('+')), Some(Request::Step { fan: 0, by: 100.0 }));
+    assert_eq!(key(&mut a, KeyCode::Char('=')), Some(Request::Step { fan: 0, by: 100.0 }));
+    assert_eq!(key(&mut a, KeyCode::Char('-')), Some(Request::Step { fan: 0, by: -100.0 }));
+    assert_eq!(key(&mut a, KeyCode::PageUp), Some(Request::Step { fan: 0, by: 500.0 }));
+    assert_eq!(key(&mut a, KeyCode::PageDown), Some(Request::Step { fan: 0, by: -500.0 }));
+    assert_eq!(key(&mut a, KeyCode::Char('x')), Some(Request::Hold { fan: 0, rpm: 5349.0 }));
+    assert_eq!(key(&mut a, KeyCode::Char('a')), Some(Request::Release { fan: 0 }));
+    assert_eq!(key(&mut a, KeyCode::Char('A')), Some(Request::ReleaseAll));
+    assert_eq!(key(&mut a, KeyCode::Char('z')), None);
+}
+
+#[test]
+fn j_and_k_pick_the_fan() {
+    let mut a = app_with_fans(true);
+    key(&mut a, KeyCode::Char('j'));
+    assert_eq!(a.selected, 1);
+    assert_eq!(key(&mut a, KeyCode::Char('+')), Some(Request::Step { fan: 1, by: 100.0 }));
+    key(&mut a, KeyCode::Down);
+    assert_eq!(a.selected, 1, "no fan after the last");
+    key(&mut a, KeyCode::Char('k'));
+    key(&mut a, KeyCode::Up);
+    assert_eq!(a.selected, 0);
+}
+
+#[test]
+fn without_root_fan_keys_only_say_so() {
+    let mut a = app_with_fans(false);
+    assert_eq!(key(&mut a, KeyCode::Char('+')), None);
+    assert_eq!(a.notice.as_deref(), Some(ReadOnly::NotRoot.words()));
+    key(&mut a, KeyCode::Char('w'));
+    assert_eq!(a.notice, None, "the next key clears it");
+    assert_eq!(key(&mut a, KeyCode::Char('j')), None);
+    assert_eq!(a.notice, None, "picking a fan needs no root");
+}
+
+#[test]
+fn fan_keys_do_nothing_on_the_sensors_page() {
+    let mut a = app_with_fans(true);
+    key(&mut a, KeyCode::Char('2'));
+    assert_eq!(key(&mut a, KeyCode::Char('+')), None);
+    assert_eq!(key(&mut a, KeyCode::Char('A')), None);
+}
+
+#[test]
+fn a_sample_without_control_keeps_the_last_state() {
+    let mut a = app_with_fans(true);
+    let mut sampler = Sampler::discover(FakeSmc::m3_pro()).unwrap();
+    a.on_message(Message::Sample { snapshot: sampler.sample(Instant::now()), missed: 0, control: None });
+    assert!(a.control().is_some());
+}
+
+fn status(fans: Vec<(u8, FanControl)>) -> ControlStatus {
+    ControlStatus { fans, guard: None, unlock_not_back: false }
+}
+
+#[test]
+fn a_fan_that_fails_to_be_held_leaves_a_notice_once() {
+    let mut a = app_with_fans(true);
+    a.on_message(Message::Control(status(vec![(0, FanControl::Failed(ControlError::Busy))])));
+    assert_eq!(a.notice.as_deref(), Some("fan 0 not held: another program holds it"));
+    a.notice = None;
+    a.on_message(Message::Control(status(vec![(0, FanControl::Failed(ControlError::Busy))])));
+    assert_eq!(a.notice, None, "no news, no notice");
+}
+
+#[test]
+fn holding_a_fan_at_its_minimum_says_what_that_means() {
+    let mut a = app_with_fans(true);
+    a.on_message(Message::Control(status(vec![(0, FanControl::Held { target: 1350.0 })])));
+    assert!(a.notice.as_deref().is_some_and(|n| n.starts_with("fan 0 held at its minimum, 1,350 rpm")));
+    a.notice = None;
+    a.on_message(Message::Control(status(vec![(0, FanControl::Held { target: 2000.0 })])));
+    assert_eq!(a.notice, None);
+}
+
+#[test]
+fn a_fan_another_program_holds_is_named_and_a_does_not_pretend() {
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("F0Md", 1);
+    let mut sampler = Sampler::discover(smc).unwrap();
+    let mut a = app(Duration::from_secs(1));
+    a.on_snapshot(sampler.sample(Instant::now()), 0);
+    a.set_control(Ok(status(vec![(0, FanControl::System), (1, FanControl::System)])), false);
+    assert_eq!(a.held_elsewhere(), Some(0));
+    assert_eq!(key(&mut a, KeyCode::Char('a')), None);
+    assert!(a.notice.as_deref().is_some_and(|n| n.contains("sudo anemo --restore")));
+    assert_eq!(key(&mut a, KeyCode::Char('A')), Some(Request::ReleaseAll), "anemo's own fans still go back");
+    // Once anemo holds it, it is anemo's.
+    a.on_message(Message::Control(status(vec![(0, FanControl::Held { target: 2000.0 })])));
+    assert_eq!(a.held_elsewhere(), None);
+}
+
+#[test]
+fn the_fans_read_after_a_request_replace_the_snapshots() {
+    let mut a = app_with_fans(true);
+    let mut fans = a.snapshot().unwrap().fans.clone();
+    fans[0].target = Some(2000.0);
+    a.on_message(Message::Fans(fans));
+    assert_eq!(a.snapshot().unwrap().fans[0].target, Some(2000.0));
+    assert_eq!(a.fan_history(0).unwrap().len(), 1, "not a sample: the history does not grow");
+}
+
+#[test]
+fn owning_a_fan_is_known() {
+    let mut a = app_with_fans(true);
+    assert!(!a.owns_any());
+    a.on_message(Message::Control(status(vec![(1, FanControl::NotBack)])));
+    assert!(a.owns_any());
+}
+
+#[test]
+fn a_on_any_fan_held_elsewhere_says_so() {
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("F0Md", 1);
+    smc.set_u8("F1Md", 1);
+    let mut sampler = Sampler::discover(smc).unwrap();
+    let mut a = app(Duration::from_secs(1));
+    a.on_snapshot(sampler.sample(Instant::now()), 0);
+    a.set_control(Ok(status(vec![(0, FanControl::System), (1, FanControl::System)])), false);
+    key(&mut a, KeyCode::Char('j'));
+    assert_eq!(key(&mut a, KeyCode::Char('a')), None);
+    assert!(a.notice.as_deref().is_some_and(|n| n.starts_with("fan 1 manual")));
 }

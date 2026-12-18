@@ -89,6 +89,11 @@ impl Theme {
         Style::new().fg(self.rgb(BACKGROUND)).bg(self.rgb(PURPLE)).add_modifier(Modifier::BOLD)
     }
 
+    /// Something that went wrong, or a guard that tripped.
+    pub fn error(&self) -> Style {
+        Style::new().fg(self.rgb(RED)).add_modifier(Modifier::BOLD)
+    }
+
     /// A fan in manual mode: worth noticing.
     pub fn manual(&self) -> Style {
         Style::new().fg(self.rgb(ORANGE)).add_modifier(Modifier::BOLD)

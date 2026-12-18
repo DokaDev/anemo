@@ -14,7 +14,7 @@
 
 mod chart;
 mod fans;
-mod help;
+pub(crate) mod help;
 mod sensors;
 mod temps;
 #[cfg(test)]
@@ -27,7 +27,9 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
 
-use crate::app::{App, Page};
+use anemo_core::control::{FanControl, GUARD_CELSIUS, GUARD_HYSTERESIS, Guard};
+
+use crate::app::{App, Page, elsewhere_words};
 use crate::format;
 use crate::theme::Theme;
 
@@ -48,8 +50,10 @@ pub fn render(frame: &mut Frame, app: &App) {
     }
 }
 
-/// Fans and their chart above, temperatures and theirs below; the charts take the room left.
+/// Fans and their chart above, temperatures and theirs below, the charts taking the room
+/// left; a status line at the bottom.
 fn render_overview(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
+    let [area, status] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
     let fans_h = (snapshot.fans.len().max(1) as u16) * 2 + 2;
     let top_h = (area.height * 2 / 5).max(fans_h.max(9)).min(area.height);
     let [top, bottom] = Layout::vertical([Constraint::Length(top_h), Constraint::Min(0)]).areas(area);
@@ -61,6 +65,42 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot
     chart::fan_speeds(frame, speed_area, app, snapshot);
     temps::render(frame, temps_area, app, snapshot);
     chart::temperatures(frame, temp_chart_area, app, snapshot);
+    render_status(frame, status, app);
+}
+
+/// The overview's bottom line, the most pressing first: a fan or the unlock that did not go
+/// back, the guard, the last notice, a fan another program holds, why anemo only reads, else what
+/// the fan keys do. The action comes early, so it shows on 80 columns.
+fn render_status(frame: &mut Frame, area: Rect, app: &App) {
+    let theme = &app.theme;
+    let control = app.control();
+    let not_back = control.and_then(|c| c.fans.iter().find(|(_, f)| *f == FanControl::NotBack)).map(|(i, _)| *i);
+    let line = if let Some(fan) = not_back {
+        Line::styled(format!(" fan {fan} did not go back · sudo anemo --restore if it stays"), theme.error())
+    } else if control.is_some_and(|c| c.unlock_not_back) {
+        Line::styled(" Ftst did not go back · sudo anemo --restore if it stays", theme.error())
+    } else if let Some(guard) = control.and_then(|c| c.guard) {
+        let why = match guard {
+            Guard::Hot(c) => format!("{} reached", format::celsius(c)),
+            Guard::Blind => "no CPU/GPU temperature".into(),
+        };
+        let below = format::celsius(GUARD_CELSIUS - GUARD_HYSTERESIS);
+        Line::styled(format!(" {why}: held fans at max until below {below} · a/A give them back"), theme.error())
+    } else if let Some(notice) = &app.notice {
+        Line::styled(format!(" {notice}"), theme.manual())
+    } else if let Some(fan) = app.held_elsewhere() {
+        Line::styled(format!(" {}", elsewhere_words(fan)), theme.manual())
+    } else if let Some(why) = app.read_only() {
+        Line::styled(format!(" {}", why.words()), theme.dim())
+    } else {
+        let mut spans = Vec::new();
+        if app.other_app {
+            spans.push(Span::styled(" Macs Fan Control runs and may fight anemo ·", theme.manual()));
+        }
+        spans.push(Span::styled(" j/k fan · +/- 100 rpm · PgUp/PgDn 500 · x max · a auto · A all auto", theme.dim()));
+        Line::from(spans)
+    };
+    frame.render_widget(Paragraph::new(line), area);
 }
 
 fn page_label(page: Page) -> &'static str {
