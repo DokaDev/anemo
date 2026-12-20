@@ -23,6 +23,7 @@ use crate::config::Curves;
 use crate::device::Message;
 use crate::format;
 use crate::icons::Icons;
+use crate::mode::{self, Choice, Mode, Shown};
 use crate::slider::{Slider, Slides, shared_range};
 use crate::spin::Spin;
 use crate::theme::Theme;
@@ -124,8 +125,12 @@ pub struct App {
     pub together: bool,
     /// The fans' bars as the last frame drew them, for the mouse.
     sliders: RefCell<Vec<Slider>>,
+    /// The mode words (Mac, Fixed, Curve) as the last frame drew them, for the mouse.
+    choices: RefCell<Vec<Choice>>,
     /// The bar being dragged, and the speed last asked for from it.
     drag: Option<Drag>,
+    /// The mode word pressed, picked if the button lifts on it.
+    pressed: Option<Choice>,
     /// anemo takes the mouse: a bar can be dragged. Off, the terminal selects text as usual.
     pub mouse: bool,
     /// Nerd Font icons, or none (the default; `main` turns them on).
@@ -169,7 +174,9 @@ impl App {
             spin_area: Cell::new(None),
             together: false,
             sliders: RefCell::new(Vec::new()),
+            choices: RefCell::new(Vec::new()),
             drag: None,
+            pressed: None,
             mouse: true,
             icons: Icons::NONE,
         }
@@ -362,6 +369,69 @@ impl App {
         self.sliders.borrow().clone()
     }
 
+    /// Called by the fans panel as it draws: where its mode words are.
+    pub fn set_choices(&self, choices: Vec<Choice>) {
+        *self.choices.borrow_mut() = choices;
+    }
+
+    /// The mode words as the last frame drew them.
+    #[cfg(test)]
+    pub fn choices(&self) -> Vec<Choice> {
+        self.choices.borrow().clone()
+    }
+
+    /// How a fan runs: Mac, Fixed or Curve (or on its way), another app's, or not back.
+    pub fn shown(&self, fan: &FanReading) -> Shown {
+        mode::shown(self.fan_control(fan.index), fan.mode, self.curves.fan(fan.index).follow)
+    }
+
+    /// How the fans run together, when they all run one way.
+    pub fn shown_together(&self) -> Option<Shown> {
+        let fans = &self.snapshot.as_ref()?.fans;
+        mode::together(&fans.iter().map(|f| self.shown(f)).collect::<Vec<_>>())
+    }
+
+    /// Picks how a fan (or the fans together) runs: Mac hands it back, Fixed holds it where it
+    /// is (anemo's target, else its speed in hundreds), Curve has it follow its curve, and
+    /// follow it as anemo starts too. Refused, with a word, while anemo only reads.
+    pub fn choose(&mut self, slides: Slides, mode: Mode) -> Option<Request> {
+        let fans: Vec<u8> = self.snapshot.iter().flat_map(|s| s.fans.iter().map(|f| f.index)).collect();
+        let request = match (slides, mode) {
+            (Slides::Fan { index, .. }, Mode::Mac) => Request::Release { fan: index },
+            (Slides::Fan { index, .. }, Mode::Fixed) => Request::Step { fan: index, by: 0.0 },
+            (Slides::Fan { index, .. }, Mode::Curve) => {
+                Request::Follow { fan: index, curve: self.curves.fan(index).curve }
+            }
+            (Slides::All, Mode::Mac) => Request::ReleaseAll,
+            (Slides::All, Mode::Fixed) => Request::FixAll,
+            (Slides::All, Mode::Curve) => {
+                Request::FollowAll { curves: fans.iter().map(|&f| (f, self.curves.fan(f).curve)).collect() }
+            }
+        };
+        // Already on its curve: following it afresh would skip easing down.
+        let now = match slides {
+            Slides::Fan { position, .. } => {
+                self.snapshot.as_ref().and_then(|s| s.fans.get(position)).map(|f| self.shown(f))
+            }
+            Slides::All => self.shown_together(),
+        };
+        if mode == Mode::Curve && matches!(now, Some(Shown::In(Mode::Curve, _))) {
+            return None;
+        }
+        let request = self.manual(request)?;
+        if mode == Mode::Curve {
+            let followed = match slides {
+                Slides::Fan { index, .. } => vec![index],
+                Slides::All => fans,
+            };
+            for fan in followed {
+                self.curves.fan_mut(fan).follow = true;
+            }
+            self.curves_changed = true;
+        }
+        Some(request)
+    }
+
     /// The range the fans share, when they can be moved together.
     pub fn shared_range(&self) -> Option<(f64, f64)> {
         shared_range(&self.snapshot.as_ref()?.fans)
@@ -388,12 +458,6 @@ impl App {
         format!("{}{}", self.icons.read_only(), why.words())
     }
 
-    /// Whether anemo is taking any fan.
-    pub fn taking_any(&self) -> bool {
-        let Some(snapshot) = &self.snapshot else { return false };
-        snapshot.fans.iter().any(|f| matches!(self.fan_control(f.index), Some(FanControl::Taking { .. })))
-    }
-
     /// Where a bar's handle goes: the speed being dragged to, else the one anemo holds.
     pub fn thumb(&self, slides: Slides) -> Option<f64> {
         if let Some(Drag { slider, last: Some(rpm) }) = self.drag
@@ -416,6 +480,7 @@ impl App {
     pub fn on_mouse(&mut self, event: MouseEvent) -> Option<Request> {
         if !self.mouse {
             self.drag = None;
+            self.pressed = None;
             return None;
         }
         let arrow = match event.kind {
@@ -431,20 +496,23 @@ impl App {
         }
         if self.help || self.page != Page::Overview {
             self.drag = None;
+            self.pressed = None;
             return None;
         }
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.notice = None;
                 self.drag = None;
-                let slider = self.sliders.borrow().iter().find(|s| s.on_lines(event.column, event.row)).copied()?;
-                match slider.slides {
-                    Slides::Fan { position, .. } => {
-                        self.selected = position;
-                        self.together = false;
-                    }
-                    Slides::All => self.together = true,
+                // A mode word is a button: pressed and let go on it, it picks that mode (a press
+                // alone, as a click that only brings the window forward, picks nothing).
+                let choice = self.choices.borrow().iter().find(|c| c.under(event.column, event.row)).copied();
+                if let Some(choice) = choice {
+                    self.pick(choice.slides);
+                    self.pressed = Some(choice);
+                    return None;
                 }
+                let slider = self.sliders.borrow().iter().find(|s| s.on_lines(event.column, event.row)).copied()?;
+                self.pick(slider.slides);
                 if !slider.on_bar(event.column, event.row) {
                     return None;
                 }
@@ -458,9 +526,22 @@ impl App {
             MouseEventKind::Drag(MouseButton::Left) => self.slide(event.column),
             MouseEventKind::Up(_) => {
                 self.drag = None;
-                None
+                let pressed = self.pressed.take()?;
+                pressed.under(event.column, event.row).then_some(())?;
+                self.choose(pressed.slides, pressed.mode)
             }
             _ => None,
+        }
+    }
+
+    /// Makes a fan (or the fans together) the one the keys act on.
+    fn pick(&mut self, slides: Slides) {
+        match slides {
+            Slides::Fan { position, .. } => {
+                self.selected = position;
+                self.together = false;
+            }
+            Slides::All => self.together = true,
         }
     }
 
@@ -489,6 +570,7 @@ impl App {
         self.notice = None;
         // A key ends a drag: the handle no longer stands for what the fans are asked.
         self.drag = None;
+        self.pressed = None;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
             self.quit = true;
@@ -629,6 +711,17 @@ impl App {
             KeyCode::Char('k') | KeyCode::Up if self.together => self.together = false,
             KeyCode::Char('k') | KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Char('j') | KeyCode::Down => {}
+            // Space goes round Mac, Fixed and Curve.
+            KeyCode::Char(' ') => {
+                let (slides, now) = if self.together {
+                    (Slides::All, self.shown_together())
+                } else {
+                    let fan = self.selected_fan()?;
+                    (Slides::Fan { position: self.selected, index: fan.index }, Some(self.shown(fan)))
+                };
+                let next = now.and_then(Shown::mode).map_or(Mode::Mac, Mode::next);
+                return self.choose(slides, next);
+            }
             _ => return self.fan_request(code).and_then(|request| self.manual(request)),
         }
         None
@@ -646,7 +739,7 @@ impl App {
                 self.notice = Some(elsewhere_words(fan));
                 return None;
             }
-            Request::ReleaseAll | Request::HoldAll { .. } | Request::StepAll { .. } => {
+            Request::ReleaseAll | Request::HoldAll { .. } | Request::StepAll { .. } | Request::FixAll => {
                 self.notice = self.held_elsewhere().map(elsewhere_words);
             }
             _ => {}
@@ -658,8 +751,8 @@ impl App {
         };
         let manual: Vec<u8> = match &request {
             Request::Hold { fan, .. } | Request::Step { fan, .. } | Request::Release { fan } => vec![*fan],
-            Request::ReleaseAll | Request::HoldAll { .. } | Request::StepAll { .. } => every_fan(),
-            Request::Follow { .. } => Vec::new(),
+            Request::ReleaseAll | Request::HoldAll { .. } | Request::StepAll { .. } | Request::FixAll => every_fan(),
+            Request::Follow { .. } | Request::FollowAll { .. } => Vec::new(),
         };
         for fan in manual {
             if self.curves.fan(fan).follow {

@@ -62,19 +62,9 @@ impl Icons {
         self.pick("\u{F030C} ")
     }
 
-    /// nf-md-fan_auto: the system runs the fan.
-    pub fn auto(self) -> &'static str {
-        self.pick("\u{F171D} ")
-    }
-
     /// nf-md-lock: anemo holds the fan.
     pub fn held(self) -> &'static str {
         self.pick("\u{F033E} ")
-    }
-
-    /// nf-md-timer_sand: anemo is taking the fan.
-    pub fn taking(self) -> &'static str {
-        self.pick("\u{F051F} ")
     }
 
     /// nf-md-alert: a fan or the unlock did not go back.

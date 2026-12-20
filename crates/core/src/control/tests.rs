@@ -445,6 +445,27 @@ fn a_fan_never_held_is_not_handed_back_by_the_check() {
 }
 
 #[test]
+fn the_fans_fixed_together_each_stay_where_they_are() {
+    let mut r = rig(FakeSmc::m3_pro());
+    r.request(hold(0, 5000.0), 0);
+    // Fan 1 turns at 1,495.2: 1,500 in hundreds.
+    r.request(Request::FixAll, 10);
+    assert_eq!(r.control.status().fans, [(0, held(5000.0)), (1, held(1500.0))]);
+}
+
+#[test]
+fn the_fans_follow_their_curves_together() {
+    let mut r = rig_at(70.0);
+    let curves = vec![(0, crate::curve::Preset::Cool.curve()), (1, crate::curve::Preset::Quiet.curve())];
+    r.request(Request::FollowAll { curves }, 0);
+    // Each by its own curve: Cool at 70 °C asks for more than Quiet, which waits for 80 °C.
+    let (FanControl::Following { target: cool }, FanControl::Following { target: quiet }) = (r.fan(0), r.fan(1)) else {
+        panic!("{:?}", r.control.status().fans)
+    };
+    assert!(cool > 1350.0 && quiet == 1458.0, "{cool} {quiet}");
+}
+
+#[test]
 fn a_new_target_for_a_held_fan_writes_only_the_target() {
     let mut r = rig(FakeSmc::m3_pro());
     r.request(hold(0, 2000.0), 0);

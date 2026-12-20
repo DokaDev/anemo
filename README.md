@@ -31,20 +31,33 @@ sudo ./target/release/anemo               # and control the fans
 ./target/release/anemo --no-icons         # for a font without Nerd Font icons
 ```
 
+Each fan runs one of three ways, shown under its bar with the one it runs in lit:
+
+- **Mac**: the Mac runs it, as without anemo (automatic, or held by the system: on battery the
+  fans may stop).
+- **Fixed**: anemo holds it at a speed you set: drag its bar, or `+` `-`.
+- **Curve**: anemo has it follow the curve you draw on the curve page, and does so again as it
+  starts.
+
+Click a word with the mouse (pressed and let go on it), or press space to go round them
+(root). A fan another app holds says
+so instead. The line below the fans, All, does the same for every fan at once.
+
 | Key | |
 |---|---|
 | `Tab`, `1`, `2`, `3` | overview, sensors, curve |
 | `w` | chart window: 1, 5 or 10 minutes |
 | `j` `k` | overview: pick a fan, or All below them; sensors: scroll (`g` `G` ends) |
-| `+` `-`, `PgUp` `PgDn` | hold the fan 100 or 500 rpm faster or slower (root) |
-| `x` | hold it at its maximum (root) |
-| `a`, `A` | hand it, or every fan, back to the system (root) |
+| `space` | overview: Mac, Fixed or Curve, in turn (root) |
+| `+` `-`, `PgUp` `PgDn` | Fixed, 100 or 500 rpm faster or slower (root) |
+| `x` | Fixed at its maximum (root) |
+| `a`, `A` | Mac for it, or for every fan (root) |
 | `m` | mouse on or off (on at start; off, the terminal selects text) |
 | mouse | overview: drag a fan's bar to hold it where the pointer is (root; a press alone does nothing); All's bar moves them together. The wheel scrolls as the arrow keys do, except on the curve page |
 | `c` | the selected fan's curve |
 | curve: `h` `l`, `H` `L`, `j` `k` (`J` `K`) | pick a point, move it 1 °C, 5% (1%) |
 | curve: `n` `d`, `p`, `[` `]` | add, delete a point; next preset; the other fan |
-| curve: `Enter`, `a` | follow the curve (root); back to the system |
+| curve: `Enter`, `a` | Curve (root); Mac |
 | `?` | help |
 | `q` | quit, handing every fan back |
 

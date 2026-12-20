@@ -14,7 +14,7 @@
 //! ```
 
 use anemo_core::control::FanControl;
-use anemo_core::fan::{FanMode, FanReading};
+use anemo_core::fan::FanReading;
 use anemo_core::sample::Snapshot;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -26,6 +26,7 @@ use super::{fan_art, panel};
 use crate::app::App;
 use crate::format;
 use crate::icons::Icons;
+use crate::mode::{Choice, Mode, Shown};
 use crate::slider::{Slider, Slides};
 use crate::theme::Theme;
 
@@ -48,18 +49,23 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
     let bar_w = width.saturating_sub(NAME_W + SPEED_W);
     let mut lines: Vec<Line> = Vec::new();
     let mut sliders = Vec::new();
+    let mut words: Vec<(Slides, Vec<Word>)> = Vec::new();
     for (i, fan) in snapshot.fans.iter().enumerate() {
         let slides = Slides::Fan { position: i, index: fan.index };
         let range = fan.min.zip(fan.max).filter(|(min, max)| max > min);
         let thumb = range.and_then(|(min, max)| Some(((app.thumb(slides)? - min) / (max - min)).clamp(0.0, 1.0)));
         let selected = i == app.selected && !app.together;
-        lines.extend(fan_lines(fan, app.fan_control(fan.index), selected, thumb, width, app));
+        let (fan_lines, fan_words) = fan_lines(fan, app.fan_control(fan.index), selected, thumb, width, app);
+        lines.extend(fan_lines);
+        words.push((slides, fan_words));
         if let Some((low, high)) = range {
             sliders.push((slides, low, high));
         }
     }
     if let Some((low, high)) = app.shared_range() {
-        lines.extend(together_lines(app, &snapshot.fans, (low, high), width, theme));
+        let (all_lines, all_words) = together_lines(app, &snapshot.fans, (low, high), width, theme);
+        lines.extend(all_lines);
+        words.push((Slides::All, all_words));
         sliders.push((Slides::All, low, high));
     }
     let lines_h = u16::try_from(lines.len()).unwrap_or(u16::MAX);
@@ -87,6 +93,22 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
             })
             .collect(),
     );
+    // And each mode word, a button for the mouse, where it lies whole on screen.
+    app.set_choices(
+        words
+            .into_iter()
+            .flat_map(|(slides, words)| words.into_iter().map(move |w| (slides, w)))
+            .filter_map(|(slides, (mode, x, w))| {
+                let y = lines_area.y + u16::try_from(row_of(slides) * 2 + 1).ok()?;
+                let (x, w) = (u16::try_from(x).ok()?, u16::try_from(w).ok()?);
+                (y < lines_area.bottom() && x + w <= inner.width).then(|| Choice {
+                    slides,
+                    mode,
+                    area: Rect::new(inner.x + x, y, w, 1),
+                })
+            })
+            .collect(),
+    );
     if let Some(turning) = fan_art::render(frame, art_area, app, &snapshot.fans) {
         app.set_spin_area(Some(turning));
     }
@@ -99,7 +121,7 @@ fn fan_lines(
     thumb: Option<f64>,
     width: usize,
     app: &App,
-) -> [Line<'static>; 2] {
+) -> ([Line<'static>; 2], Vec<Word>) {
     let (theme, icons) = (&app.theme, app.icons);
     let speed = fan.actual.map_or_else(|| "—".to_owned(), format::rpm);
     let spinning = fan.actual.is_some_and(|a| a > 0.0);
@@ -112,64 +134,24 @@ fn fan_lines(
     first.push(Span::styled(format!(" {speed:>6}"), theme.text().add_modifier(Modifier::BOLD)));
     first.push(Span::styled(" rpm", theme.dim()));
 
-    let held_by_anemo = control.is_some_and(FanControl::owned);
-    let word = |icon: &str, words: &str| format!("{icon}{words}");
-    let mode = match control {
-        Some(FanControl::Taking { .. }) => Span::styled(word(icons.taking(), "taking"), theme.manual()),
-        Some(FanControl::Held { .. }) if fan.mode == Some(FanMode::Manual) => {
-            Span::styled(word(icons.held(), "held"), theme.manual())
-        }
-        Some(FanControl::Following { .. }) if fan.mode == Some(FanMode::Manual) => {
-            Span::styled(word(icons.curve(), "curve"), theme.manual())
-        }
-        // The system took it back (a sleep); anemo takes it again shortly.
-        Some(FanControl::Following { .. } | FanControl::Held { .. }) => {
-            Span::styled(word(icons.taking(), "retaking"), theme.manual())
-        }
-        Some(FanControl::NotBack) => Span::styled(word(icons.alert(), "NOT BACK"), theme.error()),
-        _ => mode(fan.mode, icons, theme),
-    };
-    let range = match (fan.min, fan.max) {
-        (Some(min), Some(max)) => Some(format!(" · {}–{}", format::rpm(min), format::rpm(max))),
+    // How it runs: the three modes to pick from, the one it runs in lit; or why there is no
+    // picking (another app holds it, or it did not go back).
+    let shown = app.shown(fan);
+    let mut second = vec![Span::raw(" ".repeat(NAME_W))];
+    let words = mode_words(&mut second, Some(shown), icons, theme);
+    // Why anemo did not get it, in short; the status line says it in full. (Another app's fan
+    // says so instead of the modes.)
+    let failure = match control {
+        Some(FanControl::Failed(_)) if shown != Shown::OtherApp => Some((" · not held".to_owned(), theme.error())),
         _ => None,
     };
-    // anemo's target when it holds or is taking the fan, else the system's when it matters.
-    let away_from_target = matches!((fan.target, fan.actual), (Some(t), Some(a)) if (t - a).abs() > 100.0);
-    let target = control
-        .and_then(FanControl::target)
-        .or_else(|| fan.target.filter(|_| fan.mode == Some(FanMode::Manual) || away_from_target))
-        .map(|t| format!(" · target {}", format::rpm(t)));
-    // Why it is not anemo's, in short; the status line says it in full.
-    let (failure, failure_style) = match control {
-        Some(FanControl::Failed(_)) => (Some(" · not held".to_owned()), theme.error()),
-        _ if fan.mode == Some(FanMode::Manual) && !held_by_anemo => {
-            (Some(" · held elsewhere".to_owned()), theme.manual())
-        }
-        _ => (None, theme.dim()),
+    let target = match shown {
+        Shown::In(_, Some(t)) => Some(format!(" → {}", format::rpm(t))),
+        _ => None,
     };
-    // Whole parts only, never a cut number, by priority: why it is not anemo's, then the
-    // target, then the range. They read in the other order.
-    let mut room = width.saturating_sub(NAME_W + mode.width());
-    let mut keep = |part: &Option<String>| {
-        let w = part.as_ref().map_or(0, |p| p.chars().count());
-        let fits = part.is_some() && w <= room;
-        if fits {
-            room -= w;
-        }
-        fits
-    };
-    let (show_failure, show_target, show_range) = (keep(&failure), keep(&target), keep(&range));
-    let mut second = vec![Span::raw(" ".repeat(NAME_W)), mode];
-    if show_range {
-        second.extend(range.map(|r| Span::styled(r, theme.dim())));
-    }
-    if show_target {
-        second.extend(target.map(|t| Span::styled(t, theme.dim())));
-    }
-    if show_failure {
-        second.extend(failure.map(|f| Span::styled(f, failure_style)));
-    }
-    [Line::from(first), Line::from(second)]
+    let range = fan.min.zip(fan.max).map(|(min, max)| format!(" · {}–{}", format::rpm(min), format::rpm(max)));
+    after_words(&mut second, width, matches!(shown, Shown::Going(_)), failure, target, range, theme);
+    ([Line::from(first), Line::from(second)], words)
 }
 
 /// The fans together: a gauge over the range they share, filled to their average speed, the
@@ -180,7 +162,7 @@ fn together_lines(
     (low, high): (f64, f64),
     width: usize,
     theme: &Theme,
-) -> [Line<'static>; 2] {
+) -> ([Line<'static>; 2], Vec<Word>) {
     let speeds: Vec<f64> = fans.iter().filter_map(|f| f.actual).collect();
     let average = (!speeds.is_empty()).then(|| speeds.iter().sum::<f64>() / speeds.len() as f64);
     let place = |rpm: f64| ((rpm - low) / (high - low)).clamp(0.0, 1.0);
@@ -194,34 +176,88 @@ fn together_lines(
     first.push(Span::styled(format!(" {speed:>6}"), theme.text().add_modifier(Modifier::BOLD)));
     first.push(Span::styled(" rpm", theme.dim()));
 
-    let held = app.held_together();
-    let icons = app.icons;
-    let mode = match held {
-        _ if app.taking_any() => Span::styled(format!("{}taking", icons.taking()), theme.manual()),
-        Some(_) => Span::styled(format!("{}held", icons.held()), theme.manual()),
-        None => Span::styled("together", theme.dim()),
+    let shown = app.shown_together();
+    let mut second = vec![Span::raw(" ".repeat(NAME_W))];
+    // `None`: the fans run in different ways, and no mode is lit.
+    let words = mode_words(&mut second, shown, app.icons, theme);
+    let target = match shown {
+        Some(Shown::In(_, Some(t))) => Some(format!(" → {}", format::rpm(t))),
+        _ => None,
     };
-    let range = format!(" · {}–{}", format::rpm(low), format::rpm(high));
-    let target = held.map(|t| format!(" · target {}", format::rpm(t)));
-    // As on a fan's line: the target before the range when only one fits; they read range first.
-    let mut room = width.saturating_sub(NAME_W + mode.width());
-    let target = target.filter(|t| t.chars().count() <= room);
-    room -= target.as_ref().map_or(0, |t| t.chars().count());
-    let range = Some(range).filter(|r| r.chars().count() <= room);
-    let mut second = vec![Span::raw(" ".repeat(NAME_W)), mode];
-    second.extend(range.map(|r| Span::styled(r, theme.dim())));
-    second.extend(target.map(|t| Span::styled(t, theme.dim())));
-    [Line::from(first), Line::from(second)]
+    let mixed = shown.is_none().then(|| (" · mixed".to_owned(), theme.dim()));
+    let range = Some(format!(" · {}–{}", format::rpm(low), format::rpm(high)));
+    after_words(&mut second, width, matches!(shown, Some(Shown::Going(_))), mixed, target, range, theme);
+    ([Line::from(first), Line::from(second)], words)
 }
 
-fn mode(mode: Option<FanMode>, icons: Icons, theme: &Theme) -> Span<'static> {
-    match mode {
-        Some(FanMode::Auto) => Span::styled(format!("{}auto", icons.auto()), theme.dim()),
-        Some(FanMode::System) => Span::styled(format!("{}system", icons.auto()), theme.dim()),
-        Some(FanMode::Manual) => Span::styled("manual", theme.manual()),
-        Some(FanMode::Other(v)) => Span::styled(format!("mode {v}"), theme.manual()),
-        None => Span::styled("mode ?", theme.dim()),
+/// Where a mode word sits on its line: the mode, the column it starts at, its width.
+pub(crate) type Word = (Mode, usize, usize);
+
+/// Pushes the three mode words, `Mac  Fixed  Curve`, the one the fan runs in lit (with its icon)
+/// and the one it is on its way to in the manual colour, none when `shown` is `None`; for a fan
+/// another app holds, or one that did not go back, that instead. Says where each word went.
+fn mode_words(line: &mut Vec<Span<'static>>, shown: Option<Shown>, icons: Icons, theme: &Theme) -> Vec<Word> {
+    match shown {
+        Some(Shown::OtherApp) => {
+            line.push(Span::styled("another app holds it", theme.manual()));
+            return Vec::new();
+        }
+        Some(Shown::NotBack) => {
+            line.push(Span::styled(format!("{}NOT BACK", icons.alert()), theme.error()));
+            return Vec::new();
+        }
+        _ => {}
     }
+    let lit = shown.and_then(Shown::mode);
+    let going = matches!(shown, Some(Shown::Going(_)));
+    let mut x: usize = line.iter().map(Span::width).sum();
+    let mut words = Vec::new();
+    for mode in Mode::ALL {
+        let icon = match mode {
+            Mode::Mac => icons.machine(),
+            Mode::Fixed => icons.held(),
+            Mode::Curve => icons.curve(),
+        };
+        let (text, style) = match lit {
+            Some(m) if m == mode && going => (format!(" {icon}{} ", mode.label()), theme.manual()),
+            Some(m) if m == mode => (format!(" {icon}{} ", mode.label()), theme.badge()),
+            _ => (format!(" {} ", mode.label()), theme.dim()),
+        };
+        let w = Line::raw(text.as_str()).width();
+        words.push((mode, x, w));
+        x += w;
+        line.push(Span::styled(text, style));
+    }
+    words
+}
+
+/// After the mode words, whole parts by priority: why it is not anemo's or that it is on its way,
+/// then the target, then the range. They read in the other order.
+fn after_words(
+    line: &mut Vec<Span<'static>>,
+    width: usize,
+    going: bool,
+    failure: Option<(String, Style)>,
+    target: Option<String>,
+    range: Option<String>,
+    theme: &Theme,
+) {
+    let going = going.then(|| (" taking…".to_owned(), theme.manual()));
+    let note = failure.or(going);
+    let mut room = width.saturating_sub(line.iter().map(Span::width).sum());
+    let mut keep = |w: usize| {
+        let fits = w <= room;
+        if fits {
+            room -= w;
+        }
+        fits
+    };
+    let note = note.filter(|(n, _)| keep(n.chars().count()));
+    let target = target.filter(|t| keep(t.chars().count()));
+    let range = range.filter(|r| keep(r.chars().count()));
+    line.extend(range.map(|r| Span::styled(r, theme.dim())));
+    line.extend(target.map(|t| Span::styled(t, theme.dim())));
+    line.extend(note.map(|(n, style)| Span::styled(n, style)));
 }
 
 /// A gauge `width` cells wide, filled to `fraction` by eighths of a cell. Each filled cell takes

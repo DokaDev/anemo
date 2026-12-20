@@ -17,6 +17,7 @@ mod config;
 mod device;
 mod format;
 mod icons;
+mod mode;
 mod slider;
 mod spin;
 mod theme;

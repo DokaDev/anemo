@@ -168,6 +168,10 @@ pub enum Request {
     Step { fan: u8, by: f64 },
     /// Have fan `fan` follow `curve` (from now on, when it already follows one).
     Follow { fan: u8, curve: Curve },
+    /// Hold each fan where it is: at anemo's target, else its speed in whole hundreds.
+    FixAll,
+    /// Have each fan listed follow its curve: the fans together.
+    FollowAll { curves: Vec<(u8, Curve)> },
     /// Hand fan `fan` back to the system.
     Release { fan: u8 },
     /// Hand every fan back to the system.
@@ -392,15 +396,24 @@ impl Controller {
                     self.hold(smc, fan, from + by, now);
                 }
             }
-            Request::Follow { fan, curve } => {
-                let Some(i) = self.slots.iter().position(|s| s.index == fan) else { return };
-                let slot = &mut self.slots[i];
-                slot.curve = Some(curve);
-                slot.curve_at = now;
-                // A new curve takes effect at once, up or down, but not past the guard; without a
-                // temperature to read it, the fan goes to its maximum.
-                let rpm = slot.curve_rpm(self.smoothed).unwrap_or(slot.max.floor());
-                self.hold(smc, fan, rpm, now);
+            Request::Follow { fan, curve } => self.follow(smc, fan, curve, now),
+            Request::FixAll => {
+                let fans: Vec<(u8, Option<f64>)> = self
+                    .slots
+                    .iter()
+                    .map(|s| (s.index, s.state.target().or_else(|| s.actual.map(|a| (a / 100.0).round() * 100.0))))
+                    .collect();
+                for (fan, from) in fans {
+                    if let Some(from) = from {
+                        self.stop_following(fan);
+                        self.hold(smc, fan, from, now);
+                    }
+                }
+            }
+            Request::FollowAll { curves } => {
+                for (fan, curve) in curves {
+                    self.follow(smc, fan, curve, now);
+                }
             }
             Request::Release { fan } => {
                 self.stop_following(fan);
@@ -652,6 +665,17 @@ impl Controller {
     }
 
     /// The fan goes back to a fixed target (or to the system) rather than its curve.
+    /// Has `fan` follow `curve`. A new curve takes effect at once, up or down, but not past the
+    /// guard; without a temperature to read it, the fan goes to its maximum.
+    fn follow<S: SmcIo>(&mut self, smc: &S, fan: u8, curve: Curve, now: Instant) {
+        let Some(i) = self.slots.iter().position(|s| s.index == fan) else { return };
+        let slot = &mut self.slots[i];
+        slot.curve = Some(curve);
+        slot.curve_at = now;
+        let rpm = slot.curve_rpm(self.smoothed).unwrap_or(slot.max.floor());
+        self.hold(smc, fan, rpm, now);
+    }
+
     /// Holds every fan at `rpm`, within the range they share.
     fn hold_all<S: SmcIo>(&mut self, smc: &S, rpm: f64, now: Instant) {
         let low = self.slots.iter().map(|s| s.min).fold(f64::MIN, f64::max);

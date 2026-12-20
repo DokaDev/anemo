@@ -42,6 +42,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     // The fans panel says where it draws fans that turn, and where its bars are.
     app.set_spin_area(None);
     app.set_sliders(Vec::new());
+    app.set_choices(Vec::new());
     let area = frame.area();
     let [header, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
     render_header(frame, header, app);
@@ -134,7 +135,7 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
             spans.push(Span::styled(" Macs Fan Control runs and may fight anemo ·", theme.manual()));
         }
         spans.push(Span::styled(
-            " j/k fan · +/- 100 rpm · PgUp/PgDn 500 · x max · c curve · a auto · A all auto",
+            " space Mac/Fixed/Curve · j/k fan · +/- 100 · x max · a Mac · A all Mac · c curve",
             theme.dim(),
         ));
         Line::from(spans)

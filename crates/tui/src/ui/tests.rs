@@ -15,6 +15,7 @@ use ratatui::style::Color;
 use super::render;
 use crate::app::{App, MOUSE_OFF, MOUSE_ON, Page, ReadOnly};
 use crate::icons::Icons;
+use crate::mode::Mode;
 use crate::slider::Slides;
 use crate::spin::FRAME;
 use crate::theme::{Depth, Theme};
@@ -88,7 +89,7 @@ fn the_overview_shows_fans_charts_and_figures_but_not_the_sensors() {
             " Fans ",
             "Fan 0",
             "1,349 rpm",
-            "auto · 1,350–5,349",
+            " Mac  Fixed  Curve  · 1,350–5,349",
             "Fan 1",
             "1,495 rpm",
             " Fan rpm ",
@@ -186,8 +187,9 @@ fn help_lists_the_keys() {
             "quit",
             "page: overview, sensors",
             "chart window: 1m, 5m, 10m",
-            "+ -  PgUp PgDn  overview: ±100, ±500 rpm (sudo)",
-            "x  a  A  overview: max, auto, all auto",
+            "space  overview: Mac, Fixed or Curve, in turn",
+            "+ -  PgUp PgDn  overview: Fixed, ±100, ±500 rpm (sudo)",
+            "x  a  A  overview: max, Mac, every fan Mac",
             "j k  ↓ ↑  overview: pick a fan, or All below them",
             "m  mouse on/off (off: select text)",
             "held for 30s",
@@ -249,7 +251,7 @@ fn a_fan_in_manual_mode_that_anemo_did_not_set_is_held_elsewhere() {
         &draw(&app, 140, 45),
         &[
             "2,685 rpm",
-            "manual · 1,350–5,349 · held elsewhere",
+            "another app holds it · 1,350–5,349",
             "fan 0 manual, not anemo's · killed anemo? sudo anemo --restore",
         ],
     );
@@ -292,7 +294,7 @@ fn with_root_the_status_line_lists_the_fan_keys_and_j_moves_the_marker() {
     let mut app = with_control(app(), vec![(0, FanControl::System), (1, FanControl::System)], None);
     assert_shows(
         &draw(&app, 140, 45),
-        &["j/k fan · +/- 100 rpm · PgUp/PgDn 500 · x max · c curve · a auto · A all auto"],
+        &["space Mac/Fixed/Curve · j/k fan · +/- 100 · x max · a Mac · A all Mac · c curve"],
     );
     press(&mut app, KeyCode::Char('j'));
     let screen = draw(&app, 140, 45);
@@ -303,13 +305,13 @@ fn with_root_the_status_line_lists_the_fan_keys_and_j_moves_the_marker() {
 #[test]
 fn a_fan_being_taken_shows_it_with_its_target() {
     let app = with_control(app(), vec![(0, FanControl::Taking { target: 3000.0 })], None);
-    assert_shows(&draw(&app, 140, 45), &["taking · 1,350–5,349 · target 3,000"]);
+    assert_shows(&draw(&app, 140, 45), &[" Mac  Fixed  Curve  taking…"]);
 }
 
 #[test]
 fn a_fan_anemo_could_not_hold_says_why_before_anything_else() {
     let app = with_control(app(), vec![(0, FanControl::Failed(ControlError::Busy))], None);
-    assert_shows(&draw(&app, 140, 45), &["auto · 1,350–5,349 · not held"]);
+    assert_shows(&draw(&app, 140, 45), &[" Mac  Fixed  Curve  · not held"]);
 }
 
 #[test]
@@ -340,9 +342,9 @@ fn a_fan_anemo_holds_reads_held_and_retaking_after_the_system_took_it() {
     smc.set_u8("F0Md", 1);
     smc.set_flt("F0Tg", 2000.0);
     let app = with_control(app_from(smc, &[Duration::ZERO]), vec![(0, FanControl::Held { target: 2000.0 })], None);
-    assert_shows(&draw(&app, 140, 45), &["held · 1,350–5,349 · target 2,000"]);
+    assert_shows(&draw(&app, 140, 45), &[" Mac  Fixed  Curve  → 2,000"]);
     let app = with_control(self::app(), vec![(0, FanControl::Held { target: 2000.0 })], None);
-    assert_shows(&draw(&app, 140, 45), &["retaking · 1,350–5,349 · target 2,000"]);
+    assert_shows(&draw(&app, 140, 45), &[" Mac  Fixed  Curve  taking…"]);
 }
 
 #[test]
@@ -360,7 +362,7 @@ fn a_fan_another_program_holds_is_shown_as_such() {
     let screen = draw(&app, 160, 45);
     assert_shows(
         &screen,
-        &["manual · 1,350–5,349 · held elsewhere", "fan 0 manual, not anemo's · killed anemo? sudo anemo --restore"],
+        &["another app holds it · 1,350–5,349", "fan 0 manual, not anemo's · killed anemo? sudo anemo --restore"],
     );
 }
 
@@ -428,7 +430,7 @@ fn a_followed_curve_says_so_on_the_curve_page_and_the_fan_line() {
     app.curves.fan_mut(0).follow = true;
     let smc_mode_manual = draw(&app, 140, 45);
     // The fake reads mode 0, so the fan line says it is being taken back.
-    assert_shows(&smc_mode_manual, &["retaking · 1,350–5,349 · target 4,000"]);
+    assert_shows(&smc_mode_manual, &[" Mac  Fixed  Curve  taking…"]);
     press(&mut app, KeyCode::Char('3'));
     let screen = draw(&app, 140, 45);
     assert_shows(&screen, &[" following · at 4,000 rpm", " followed as anemo starts"]);
@@ -786,7 +788,7 @@ const FAN1: Slides = Slides::Fan { position: 1, index: 1 };
 #[test]
 fn the_overview_has_a_line_for_the_fans_together() {
     let screen = draw(&app(), 140, 45);
-    assert_shows(&screen, &[" All ", "together · 1,458–5,349"]);
+    assert_shows(&screen, &[" All ", " Mac  Fixed  Curve  · 1,458–5,349"]);
 }
 
 #[test]
@@ -1026,20 +1028,8 @@ fn the_together_line_keeps_its_target_on_a_narrow_screen() {
     let fans = vec![(0, FanControl::Held { target: 2000.0 }), (1, FanControl::Held { target: 2000.0 })];
     app.set_control(Ok(ControlStatus { fans, guard: None, unlock_not_back: false }), false);
     let screen = draw(&app, 80, 24);
-    assert_shows(&screen, &["held · target 2,000"]);
-}
-
-#[test]
-fn the_together_line_says_taking_while_a_fan_is_taken_and_held_only_when_all_are() {
-    let mut app = app();
-    let fans = vec![(0, FanControl::Taking { target: 2000.0 }), (1, FanControl::Held { target: 2000.0 })];
-    app.set_control(Ok(ControlStatus { fans, guard: None, unlock_not_back: false }), false);
-    let screen = draw(&app, 140, 45);
-    assert_shows(&screen, &["taking · 1,458–5,349"]);
-    // Held by anemo, but the fans still read automatic: not held yet.
-    let fans = vec![(0, FanControl::Held { target: 2000.0 }), (1, FanControl::Held { target: 2000.0 })];
-    app.set_control(Ok(ControlStatus { fans, guard: None, unlock_not_back: false }), false);
-    assert_shows(&draw(&app, 140, 45), &["together · 1,458–5,349"]);
+    let all = screen.lines().nth(usize::from(words_row(&app, Slides::All))).unwrap().to_owned();
+    assert!(all.contains("→ 2,000"), "{all}");
 }
 
 #[test]
@@ -1080,7 +1070,7 @@ fn with_icons_the_pages_panels_groups_and_states_carry_them() {
             "\u{F0C50} Curve",
             "\u{F0035} Mac15,7",
             "\u{F0210} Fans",
-            "\u{F171D} auto",
+            "\u{F0035} Mac",
             "\u{F050F} Temperatures",
             "\u{F0EE0} CPU · P cores",
             "\u{F07B1} Fan rpm",
@@ -1116,7 +1106,7 @@ fn with_icons_each_fan_state_carries_its_own() {
         vec![(0, FanControl::Held { target: 2000.0 }), (1, FanControl::Following { target: 2100.0 })],
         None,
     );
-    assert_shows(&draw(&held, 140, 45), &["\u{F033E} held", "\u{F0C50} curve"]);
+    assert_shows(&draw(&held, 140, 45), &["\u{F033E} Fixed", "\u{F0C50} Curve"]);
 
     let mut taking = app();
     taking.icons = Icons::NERD;
@@ -1126,7 +1116,7 @@ fn with_icons_each_fan_state_carries_its_own() {
         vec![(0, FanControl::Taking { target: 2000.0 }), (1, FanControl::Held { target: 2000.0 })],
         None,
     );
-    assert_shows(&draw(&taking, 140, 45), &["\u{F051F} taking", "\u{F051F} retaking"]);
+    assert_shows(&draw(&taking, 140, 45), &["\u{F033E} Fixed", "taking…"]);
 
     let mut not_back = app();
     not_back.icons = Icons::NERD;
@@ -1165,4 +1155,220 @@ fn with_icons_80_columns_cut_nothing_in_half() {
     // The curve page's legend keeps its last entry.
     press(&mut app, KeyCode::Char('3'));
     assert_shows(&draw(&app, 80, 24), &["│ now"]);
+}
+
+/// The row of the screen that shows `slides`' mode words.
+fn words_row(app: &App, slides: Slides) -> u16 {
+    app.choices().iter().find(|c| c.slides == slides).unwrap().area.y
+}
+
+/// What a mode word reads on screen and how it is drawn.
+fn word_on(buffer: &Buffer, app: &App, slides: Slides, mode: Mode) -> (String, ratatui::style::Style) {
+    let c = app.choices().into_iter().find(|c| c.slides == slides && c.mode == mode).unwrap();
+    let text: String =
+        (c.area.x..c.area.right()).map(|x| buffer.cell((x, c.area.y)).unwrap().symbol().to_owned()).collect();
+    (text, buffer.cell((c.area.x + 1, c.area.y)).unwrap().style())
+}
+
+#[test]
+fn each_fan_shows_mac_fixed_and_curve_with_the_one_it_runs_in_lit() {
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("F1Md", 1);
+    let app = with_control(
+        app_from(smc, &[Duration::ZERO]),
+        vec![(0, FanControl::System), (1, FanControl::Held { target: 2000.0 })],
+        None,
+    );
+    let buffer = draw_buffer(&app, 140, 45);
+    let badge = Theme::new(Depth::TrueColor).badge();
+    let (mac, mac_style) = word_on(&buffer, &app, FAN0, Mode::Mac);
+    assert_eq!(mac, " Mac ");
+    assert_eq!(mac_style.bg, badge.bg, "Mac is fan 0's");
+    let (fixed, fixed_style) = word_on(&buffer, &app, FAN0, Mode::Fixed);
+    assert_eq!(fixed, " Fixed ");
+    assert_ne!(fixed_style.bg, badge.bg);
+    assert_eq!(word_on(&buffer, &app, FAN1, Mode::Fixed).1.bg, badge.bg, "Fixed is fan 1's");
+    // Fixed shows where.
+    let row = text(&buffer).lines().nth(usize::from(words_row(&app, FAN1))).unwrap().to_owned();
+    assert!(row.contains("→ 2,000"), "{row}");
+}
+
+#[test]
+fn a_mode_word_is_a_button() {
+    let mut app = root_app();
+    draw(&app, 140, 45);
+    let at = |app: &App, slides, mode| {
+        let c = app.choices().into_iter().find(|c| c.slides == slides && c.mode == mode).unwrap();
+        down(c.area.x + 1, c.area.y)
+    };
+    // Pressed and let go on the word.
+    let press_word = |app: &mut App, slides, mode| {
+        let event = at(app, slides, mode);
+        assert_eq!(app.on_mouse(event), None, "a press alone picks nothing");
+        app.on_mouse(up(event.column, event.row))
+    };
+    assert_eq!(press_word(&mut app, FAN1, Mode::Fixed), Some(Request::Step { fan: 1, by: 0.0 }));
+    assert_eq!(app.selected, 1, "the press picks the fan too");
+    let curve = press_word(&mut app, FAN0, Mode::Curve);
+    assert!(matches!(curve, Some(Request::Follow { fan: 0, .. })), "{curve:?}");
+    assert!(app.curves.fan(0).follow, "Curve is followed as anemo starts too");
+    assert!(app.take_curves_changed());
+    assert_eq!(press_word(&mut app, FAN0, Mode::Mac), Some(Request::Release { fan: 0 }));
+    assert!(!app.curves.fan(0).follow);
+    // The fans together.
+    assert_eq!(press_word(&mut app, Slides::All, Mode::Mac), Some(Request::ReleaseAll));
+    assert!(app.together);
+    assert_eq!(press_word(&mut app, Slides::All, Mode::Fixed), Some(Request::FixAll));
+    let all = press_word(&mut app, Slides::All, Mode::Curve);
+    assert!(matches!(&all, Some(Request::FollowAll { curves }) if curves.len() == 2), "{all:?}");
+    assert!(app.curves.fan(0).follow && app.curves.fan(1).follow);
+}
+
+#[test]
+fn space_goes_round_mac_fixed_and_curve() {
+    let smc = std::sync::Arc::new(FakeSmc::m3_pro());
+    let mut sampler = Sampler::discover(smc.clone()).unwrap();
+    let mut app = App::new(machine(), Duration::from_secs(1), Theme::new(Depth::TrueColor));
+    app.on_snapshot(sampler.sample(Instant::now()), 0);
+    let status = |app: &mut App, fan0: FanControl| {
+        app.set_control(
+            Ok(ControlStatus { fans: vec![(0, fan0), (1, FanControl::System)], guard: None, unlock_not_back: false }),
+            false,
+        );
+    };
+    let space = |app: &mut App| app.on_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    status(&mut app, FanControl::System);
+    assert_eq!(space(&mut app), Some(Request::Step { fan: 0, by: 0.0 }), "Mac, then Fixed");
+    smc.set_u8("F0Md", 1);
+    app.on_snapshot(sampler.sample(Instant::now()), 0);
+    status(&mut app, FanControl::Held { target: 2000.0 });
+    assert!(matches!(space(&mut app), Some(Request::Follow { fan: 0, .. })), "Fixed, then Curve");
+    status(&mut app, FanControl::Following { target: 2000.0 });
+    assert_eq!(space(&mut app), Some(Request::Release { fan: 0 }), "Curve, then Mac");
+    // On the line below the fans: both.
+    app.together = true;
+    status(&mut app, FanControl::System);
+    smc.set_u8("F0Md", 0);
+    app.on_snapshot(sampler.sample(Instant::now()), 0);
+    assert_eq!(space(&mut app), Some(Request::FixAll));
+}
+
+#[test]
+fn picking_a_mode_while_anemo_only_reads_says_so() {
+    let mut app = app();
+    draw(&app, 140, 45);
+    let c = app.choices().into_iter().find(|c| c.slides == FAN0 && c.mode == Mode::Fixed).unwrap();
+    assert_eq!(app.on_mouse(down(c.area.x, c.area.y)), None);
+    assert_eq!(app.on_mouse(up(c.area.x, c.area.y)), None);
+    assert_eq!(app.notice.as_deref(), Some(ReadOnly::NotRoot.words()));
+    assert_eq!(app.on_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)), None);
+}
+
+#[test]
+fn a_fan_another_app_holds_has_no_mode_to_pick() {
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("F0Md", 1);
+    let app =
+        with_control(app_from(smc, &[Duration::ZERO]), vec![(0, FanControl::System), (1, FanControl::System)], None);
+    let screen = draw(&app, 140, 45);
+    assert_shows(&screen, &["another app holds it"]);
+    assert!(app.choices().iter().all(|c| c.slides != FAN0));
+}
+
+#[test]
+fn the_together_line_lights_what_every_fan_runs_in_or_none() {
+    let mut app = root_app();
+    draw(&app, 140, 45);
+    let row = |app: &App| {
+        let screen = draw(app, 140, 45);
+        screen.lines().nth(usize::from(words_row(app, Slides::All))).unwrap().to_owned()
+    };
+    let lit = |app: &App, mode| {
+        let buffer = draw_buffer(app, 140, 45);
+        word_on(&buffer, app, Slides::All, mode).1.bg == Theme::new(Depth::TrueColor).badge().bg
+    };
+    assert!(lit(&app, Mode::Mac));
+    // One fan on its way to Fixed: the line says so.
+    let fans = vec![(0, FanControl::Taking { target: 2000.0 }), (1, FanControl::System)];
+    app.set_control(Ok(ControlStatus { fans, guard: None, unlock_not_back: false }), false);
+    assert!(row(&app).contains("mixed"), "{}", row(&app));
+    assert!(!lit(&app, Mode::Mac) && !lit(&app, Mode::Fixed) && !lit(&app, Mode::Curve));
+    let fans = vec![(0, FanControl::Taking { target: 2000.0 }), (1, FanControl::Taking { target: 2000.0 })];
+    app.set_control(Ok(ControlStatus { fans, guard: None, unlock_not_back: false }), false);
+    assert!(row(&app).contains("taking…"), "{}", row(&app));
+}
+
+#[test]
+fn the_mode_words_fit_80_columns_with_the_target() {
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("F0Md", 1);
+    let mut app = with_control(
+        app_from(smc, &[Duration::ZERO]),
+        vec![(0, FanControl::Held { target: 2000.0 }), (1, FanControl::System)],
+        None,
+    );
+    for icons in [Icons::NONE, Icons::NERD] {
+        app.icons = icons;
+        let screen = draw(&app, 80, 24);
+        let row = screen.lines().nth(usize::from(words_row(&app, FAN0))).unwrap().to_owned();
+        assert!(row.contains("Fixed") && row.contains("Curve ") && row.contains("→ 2,000"), "{row}");
+    }
+}
+
+#[test]
+fn a_press_on_a_mode_word_let_go_elsewhere_picks_nothing() {
+    let mut app = root_app();
+    draw(&app, 140, 45);
+    let c = app.choices().into_iter().find(|c| c.slides == FAN0 && c.mode == Mode::Fixed).unwrap();
+    assert_eq!(app.on_mouse(down(c.area.x, c.area.y)), None);
+    assert_eq!(app.on_mouse(up(c.area.x + 30, c.area.y + 5)), None);
+    // Nor does a later release anywhere.
+    assert_eq!(app.on_mouse(up(c.area.x, c.area.y)), None);
+}
+
+#[test]
+fn picking_curve_again_leaves_a_fan_on_its_curve_alone() {
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("F0Md", 1);
+    let mut app = with_control(
+        app_from(smc, &[Duration::ZERO]),
+        vec![(0, FanControl::Following { target: 3000.0 }), (1, FanControl::System)],
+        None,
+    );
+    assert_eq!(app.choose(FAN0, Mode::Curve), None);
+    assert!(matches!(app.choose(FAN1, Mode::Curve), Some(Request::Follow { fan: 1, .. })));
+}
+
+#[test]
+fn a_fan_on_its_way_lights_where_it_goes_in_the_manual_colour() {
+    let theme = Theme::new(Depth::TrueColor);
+    let taking = with_control(app(), vec![(0, FanControl::Taking { target: 3000.0 })], None);
+    let buffer = draw_buffer(&taking, 140, 45);
+    assert_eq!(word_on(&buffer, &taking, FAN0, Mode::Fixed).1.fg, theme.manual().fg);
+    assert_eq!(word_on(&buffer, &taking, FAN0, Mode::Curve).1.fg, theme.dim().fg);
+    let mut following = with_control(app(), vec![(0, FanControl::Taking { target: 3000.0 })], None);
+    following.curves.fan_mut(0).follow = true;
+    let buffer = draw_buffer(&following, 140, 45);
+    assert_eq!(word_on(&buffer, &following, FAN0, Mode::Curve).1.fg, theme.manual().fg);
+    assert_eq!(word_on(&buffer, &following, FAN0, Mode::Fixed).1.fg, theme.dim().fg);
+}
+
+#[test]
+fn with_icons_each_mode_word_is_where_it_is_drawn() {
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("F0Md", 1);
+    let mut app = with_control(
+        app_from(smc, &[Duration::ZERO]),
+        vec![(0, FanControl::Held { target: 2000.0 }), (1, FanControl::System)],
+        None,
+    );
+    app.icons = Icons::NERD;
+    for (w, h) in [(80, 24), (140, 45)] {
+        let buffer = draw_buffer(&app, w, h);
+        assert_eq!(word_on(&buffer, &app, FAN0, Mode::Mac).0, " Mac ");
+        assert_eq!(word_on(&buffer, &app, FAN0, Mode::Fixed).0, " \u{F033E} Fixed ");
+        assert_eq!(word_on(&buffer, &app, FAN0, Mode::Curve).0, " Curve ");
+        assert_eq!(word_on(&buffer, &app, FAN1, Mode::Mac).0, " \u{F0035} Mac ");
+        assert_eq!(word_on(&buffer, &app, FAN1, Mode::Fixed).0, " Fixed ");
+    }
 }
