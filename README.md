@@ -21,6 +21,14 @@ ends. A small root daemon that keeps curves running without the TUI comes next.
 - A terminal with truecolor for the full palette; others get the nearest 256 colours.
 - A [Nerd Font](https://www.nerdfonts.com) (v3) for the icons, or run with `--no-icons`.
 
+## Install
+
+```sh
+brew install dokadev/tap/anemo
+```
+
+Or build it (below), or unpack the archive of a [release](https://github.com/DokaDev/anemo/releases).
+
 ## Run
 
 ```sh

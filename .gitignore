@@ -2,3 +2,6 @@ target/
 *.log
 *.exit
 .DS_Store
+dist/
+THIRD-PARTY-NOTICES.html
+anemo.rb
