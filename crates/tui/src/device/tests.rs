@@ -84,9 +84,9 @@ fn a_full_channel_turns_lost_samples_into_missed_ones() {
     let handle = thread::spawn(move || device.run(Duration::from_millis(20), rx, out));
     // Let samples pile up behind a channel of one.
     thread::sleep(Duration::from_millis(200));
-    let Some(Message::Sample { missed: first, .. }) = messages.blocking_recv() else { panic!("a sample") };
+    // The first sample may count some itself: on a slow machine the thread starts late.
+    let Some(Message::Sample { .. }) = messages.blocking_recv() else { panic!("a sample") };
     let Some(Message::Sample { missed, .. }) = messages.blocking_recv() else { panic!("a sample") };
-    assert_eq!(first, 0);
     assert!(missed >= 3, "the samples dropped while the UI was away are counted: {missed}");
     commands.send(Command::Quit).unwrap();
     assert!(handle.join().unwrap());
