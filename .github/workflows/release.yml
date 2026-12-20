@@ -97,7 +97,12 @@ jobs:
           TAG: ${{ needs.build.outputs.tag }}
         run: |
           notes="For Apple Silicon Macs. Install with \`brew install dokadev/tap/anemo\`, or unpack the archive; its .sha256 is its checksum."
-          gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes --notes "$notes" dist/*
+          # A re-run finds the release already made: replace its files, so the tap step still runs.
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes --notes "$notes" dist/*
+          fi
 
   homebrew:
     name: Homebrew tap
