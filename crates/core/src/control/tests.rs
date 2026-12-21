@@ -1239,6 +1239,43 @@ fn an_unlock_a_killed_anemo_left_stuck_is_tried_until_it_goes_back() {
 }
 
 #[test]
+fn without_a_temperature_no_fan_is_newly_taken_but_a_stuck_one_is_still_tried() {
+    let now = Instant::now();
+    let smc = FakeSmc::m3_pro();
+    for sensor in ["Tp0a", "Tp0b", "Tp0c", "Te05", "Te0H", "Tg0U", "Tg0V"] {
+        smc.remove(sensor);
+    }
+    smc.set_u8("F0Md", 1);
+    smc.refuse("F0Md", 0x86);
+    let smc = Arc::new(smc);
+    let mut control = recovering(&smc, &["F0Md"], now);
+    let curve = crate::curve::Preset::Balanced.curve();
+    for request in [
+        Request::Follow { fan: 1, curve: curve.clone() },
+        hold(1, 3000.0),
+        Request::HoldAll { rpm: 3000.0 },
+        Request::Step { fan: 1, by: 100.0 },
+        Request::FollowAll { curves: vec![(0, curve.clone()), (1, curve.clone())] },
+    ] {
+        control.request(&smc, request, now);
+        assert_eq!(control.status().fan(1), Some(BLIND));
+        assert_eq!(control.status().fan(0), Some(FanControl::NotBack));
+    }
+    assert_eq!(smc.u8_of("F1Md"), Some(0));
+    assert!(smc.writes().iter().all(|(key, _)| !key.starts_with("F1")), "{:?}", smc.writes());
+    smc.allow("F0Md");
+    control.step(&smc, None, now + Duration::from_secs(1));
+    assert_eq!(control.status().fan(0), Some(FanControl::System));
+    // Once a temperature reads, a fan can be taken.
+    smc.set_flt("Tp0a", 60.0);
+    let later = now + Duration::from_secs(2);
+    let snapshot = Sampler::discover(smc.clone()).unwrap().sample(later);
+    control.step(&smc, Some(&snapshot), later);
+    control.request(&smc, hold(1, 3000.0), later);
+    assert_eq!(control.status().fan(1), Some(held(3000.0)));
+}
+
+#[test]
 fn another_apps_fan_is_left_alone_while_a_stuck_one_is_tried() {
     let now = Instant::now();
     let smc = Arc::new(FakeSmc::m3_pro());

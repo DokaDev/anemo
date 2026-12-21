@@ -21,6 +21,7 @@
 //!   [`BlindPolicy::Release`], when none can be read it goes back to the system instead);
 //! - the unlock is written only when the fan's mode reads 3, the firmware holding it; any other
 //!   refusal is not answered with a write to `Ftst`;
+//! - while no CPU or GPU sensor reads, no fan is newly taken: nothing could guard it;
 //! - a mode key must be a one-byte `ui8 ` and a target a four-byte `flt `, else the fan is left
 //!   alone.
 //! - a held fan the system took back (after sleep, say) is taken again after [`RETAKE_EVERY`],
@@ -132,7 +133,8 @@ pub enum ControlError {
     Timeout,
     /// The system took the fan back more than [`MAX_RETAKES`] times.
     TakenBack,
-    /// No CPU or GPU sensor could be read, and [`BlindPolicy::Release`] handed the fan back.
+    /// No CPU or GPU sensor could be read: the fan was not taken, or [`BlindPolicy::Release`]
+    /// handed it back.
     Blind,
     /// The SMC refused a write.
     Refused(SmcError),
@@ -647,6 +649,10 @@ impl Controller {
             FanControl::Held { .. } | FanControl::Following { .. } => self.hold_at(smc, i, rpm),
             FanControl::Taking { .. } => slot.state = FanControl::Taking { target: rpm },
             FanControl::NotBack => {}
+            FanControl::System | FanControl::Failed(_) if self.hottest.is_none() => {
+                slot.state = FanControl::Failed(ControlError::Blind);
+                slot.curve = None;
+            }
             FanControl::System | FanControl::Failed(_) => {
                 slot.retakes.clear();
                 self.take(smc, i, rpm, now, true);

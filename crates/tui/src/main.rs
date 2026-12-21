@@ -93,8 +93,11 @@ fn main() -> ExitCode {
     };
     let root = system::is_root();
     let boot = if root { system::boot_session() } else { None };
-    let take = move |smc: &AppleSmc| Lease::take(smc, Path::new(lease::DIR), lease::OWNER, boot.clone());
-    let (first, control, lease) = start(&mut sampler, root, &take);
+    let take =
+        move |smc: &AppleSmc, found: fn()| Lease::take(smc, Path::new(lease::DIR), lease::OWNER, boot.clone(), found);
+    let (first, control, lease) = start(&mut sampler, root, |smc| {
+        take(smc, || say("handing back the fans a killed anemo left held, which can take a few seconds…"))
+    });
     let busy = matches!(control, Err(ReadOnly::OtherAnemo));
     let other_app = system::running(OTHER_FAN_APP) == Some(true);
     let mut app = App::new(Machine::detect(), opts.interval, Theme::new(Depth::detect()));
@@ -128,7 +131,7 @@ fn main() -> ExitCode {
     let (commands, inbox) = std_mpsc::channel();
     let mut device = Device::new(sampler, control.ok(), lease);
     if busy {
-        device = device.waiting(Box::new(take));
+        device = device.waiting(Box::new(move |smc| take(smc, || {})));
     }
     for request in follow {
         let _ = commands.send(Command::Control(request));
@@ -147,10 +150,10 @@ fn main() -> ExitCode {
         Ok(runtime) => panic::catch_unwind(AssertUnwindSafe(|| {
             runtime.block_on(run(app, messages, commands.clone(), curves_file.as_deref()))
         })),
-        Err(e) => Ok((Err(e), false)),
+        Err(e) => Ok((Err(e), false, None)),
     };
     // Ending the device thread hands back every fan anemo holds: wait for it, whatever happened.
-    if outcome.as_ref().map_or(true, |(_, owned)| *owned) {
+    if outcome.as_ref().map_or(true, |(_, owned, _)| *owned) {
         say("handing the fans back to the system…");
     }
     let _ = commands.send(Command::Quit);
@@ -159,14 +162,17 @@ fn main() -> ExitCode {
     if !all_back {
         say("not every fan went back to the system: run `sudo anemo --restore`, or restart the Mac");
     }
+    if let Ok((_, _, Some(why))) = &outcome {
+        say(why);
+    }
     match outcome {
         Err(panic) => panic::resume_unwind(panic),
-        Ok((Err(e), _)) => {
+        Ok((Err(e), ..)) => {
             say(e);
             ExitCode::FAILURE
         }
-        Ok((Ok(()), _)) if !all_back => ExitCode::FAILURE,
-        Ok((Ok(()), _)) => ExitCode::SUCCESS,
+        Ok((Ok(()), ..)) if !all_back => ExitCode::FAILURE,
+        Ok((Ok(()), ..)) => ExitCode::SUCCESS,
     }
 }
 
@@ -327,7 +333,8 @@ fn restore() -> ExitCode {
     ExitCode::from(restore_with(lease, AppleSmc::open, &mut io::stdout()))
 }
 
-/// Hands every fan back, unless another anemo has the lease, and removes the marker once all are.
+/// Hands every fan back, unless another anemo has the lease. The marker is written first and
+/// removed once all are back: when one is not, whoever held it, the next anemo tries again.
 /// Each key goes to `out`. The exit code: 0 when all came back, 1 when not, 2 when refused.
 fn restore_with<S: SmcIo>(
     lease: Result<Lease, Refused>,
@@ -346,6 +353,9 @@ fn restore_with<S: SmcIo>(
             None
         }
     };
+    if let Some(Err(e)) = lease.as_mut().map(Lease::mark) {
+        say(format!("the next anemo will not know of a fan that does not come back: {e}"));
+    }
     let smc = match open() {
         Ok(smc) => smc,
         Err(e) => {
@@ -376,13 +386,14 @@ fn restore_with<S: SmcIo>(
     0
 }
 
-/// Runs the UI. Whether anemo owned a fan when it ended, so the caller can say it hands them back.
+/// Runs the UI. Whether anemo owned a fan when it ended, so the caller can say it hands them back,
+/// and why the control lease could not be taken meanwhile, when it could not.
 async fn run(
     mut app: App,
     mut messages: mpsc::Receiver<Message>,
     commands: std_mpsc::Sender<Command>,
     curves_file: Option<&Path>,
-) -> (io::Result<()>, bool) {
+) -> (io::Result<()>, bool, Option<String>) {
     let result = match open_terminal() {
         // Never dropped: ratatui's Terminal prints from its drop when it cannot show the cursor,
         // and printing to a dead terminal panics (see install_panic_hook).
@@ -393,7 +404,7 @@ async fn run(
         Err(e) => Err(e),
     };
     restore_terminal();
-    (result, app.owns_any())
+    (result, app.owns_any(), app.no_lease)
 }
 
 /// The full-screen terminal, set up without ratatui's panic hook (see `install_panic_hook`).

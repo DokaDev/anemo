@@ -85,7 +85,8 @@ The SMC enforces nothing, so anemo does:
 - When the hottest CPU or GPU sensor, averaged over a few seconds, reaches 95 °C, or one
   reading reaches 100 °C, or none can be read, every fan anemo holds goes to its maximum, and
   no lower target is taken until the average is below 90 °C. Cooling only goes up; held fans
-  stay at max after that for you to lower, and followed curves ease back down.
+  stay at max after that for you to lower, and followed curves ease back down. While none can
+  be read, no fan is newly taken.
 - While anemo holds a fan, the guard looks every second, whatever `--interval` is.
 - A held fan the system took back (after sleep) is taken again 5 seconds later, at most three
   times in two minutes; then the system keeps it.

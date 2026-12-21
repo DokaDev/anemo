@@ -58,6 +58,8 @@ pub enum Message {
     Refused(String),
     /// anemo still only reads, now for this reason.
     ReadOnly(ReadOnly),
+    /// anemo still only reads: the control lease cannot be taken, and why.
+    NoLease(String),
 }
 
 pub struct Device<S: SmcIo> {
@@ -200,8 +202,7 @@ impl<S: SmcIo> Device<S> {
                 return;
             }
             Err(Refused::Unusable(e)) => {
-                let _ = out.try_send(Message::ReadOnly(ReadOnly::NoLease));
-                let _ = out.try_send(Message::Refused(format!("the control lease cannot be taken: {e}")));
+                let _ = out.try_send(Message::NoLease(format!("the control lease cannot be taken: {e}")));
                 return;
             }
         };

@@ -35,7 +35,7 @@ impl Scratch {
     }
 
     fn take(&self, smc: &FakeSmc, boot: &str) -> Result<Taken, Refused> {
-        Lease::take(smc, &self.dir(), self.owner, Some(boot.into()))
+        Lease::take(smc, &self.dir(), self.owner, Some(boot.into()), || {})
     }
 
     /// An anemo of `boot` that marked the fans and was killed.
@@ -121,7 +121,7 @@ fn in_doubt_about_the_boot_the_fans_are_handed_back() {
     for (written, now) in [("", Some("a")), ("a", None)] {
         s.killed(written);
         let smc = held();
-        drop(Lease::take(&smc, &s.dir(), s.owner, now.map(String::from)).unwrap());
+        drop(Lease::take(&smc, &s.dir(), s.owner, now.map(String::from), || {}).unwrap());
         assert_eq!(modes(&smc), [Some(0); 3], "marker {written:?}, boot {now:?}");
     }
     // A marker that cannot be read counts as one.
@@ -274,11 +274,30 @@ fn a_kill_at_any_write_of_the_recovery_is_recovered_by_the_one_after() {
         let smc = held();
         let killed = KilledAt { smc: &smc, writes_left: AtomicUsize::new(writes_left), lands };
         let ended =
-            catch_unwind(AssertUnwindSafe(|| Lease::take(&killed, &s.dir(), s.owner, Some("a".into())).is_ok()));
+            catch_unwind(AssertUnwindSafe(|| Lease::take(&killed, &s.dir(), s.owner, Some("a".into()), || {}).is_ok()));
         assert!(ended.is_err_and(|e| e.is::<Killed>()), "killed at write {writes_left}");
         assert!(s.marker().exists(), "killed at write {writes_left}, landed: {lands}");
         let _lease = s.take(&smc, "a").unwrap();
         assert_eq!(modes(&smc), [Some(0); 3], "killed at write {writes_left}, landed: {lands}");
         assert!(!s.marker().exists());
     }
+}
+
+#[test]
+fn recovery_is_told_of_before_it_starts_and_only_when_there_is_any() {
+    let s = Scratch::new("told");
+    let smc = held();
+    let take = |told: &mut bool| {
+        Lease::take(&smc, &s.dir(), s.owner, Some("a".into()), || {
+            assert_eq!(modes(&smc), [Some(1); 3], "before");
+            *told = true;
+        })
+        .unwrap()
+    };
+    let mut told = false;
+    drop(take(&mut told));
+    assert!(!told);
+    s.killed("a");
+    drop(take(&mut told));
+    assert!(told);
 }

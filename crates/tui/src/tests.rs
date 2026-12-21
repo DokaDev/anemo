@@ -82,7 +82,7 @@ fn a_fan_a_killed_anemo_held_can_be_controlled_again() {
     let dir = root.join("anemo");
     Lease::acquire(&dir, owner, None).unwrap().mark().unwrap();
     let mut sampler = one_manual();
-    let (_, control, lease) = start(&mut sampler, true, |smc| Lease::take(smc, &dir, owner, None));
+    let (_, control, lease) = start(&mut sampler, true, |smc| Lease::take(smc, &dir, owner, None, || {}));
     assert!(lease.is_some());
     assert_eq!(sampler.smc().u8_of("F0Md"), Some(0));
     let mut control = control.ok().unwrap();
@@ -130,5 +130,31 @@ fn restore_hands_back_under_the_lease_and_removes_the_marker_only_once_all_are()
     let unusable = Err(Refused::Unusable(std::io::Error::other("no")));
     assert_eq!(restore_with(unusable, || Ok(smc.clone()), &mut out), 0);
     assert_eq!(smc.u8_of("F0Md"), Some(0));
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_restore_that_fails_leaves_a_marker_even_when_there_was_none() {
+    let root = std::env::temp_dir().join(format!("anemo-restore-none-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir(&root).unwrap();
+    let owner = fs::metadata(&root).unwrap().uid();
+    let dir = root.join("anemo");
+    let acquire = || Lease::acquire(&dir, owner, None);
+    // Fan 0 held by an anemo from before the marker, and refusing.
+    let smc = Arc::new(FakeSmc::m3_pro());
+    smc.set_u8("F0Md", 1);
+    smc.refuse("F0Md", 0x86);
+    assert_eq!(restore_with(acquire(), || Ok(smc.clone()), &mut Vec::new()), 1);
+    assert!(dir.join("owned").exists());
+    // So the next anemo hands it back, rather than take it for another app's.
+    smc.allow("F0Md");
+    assert!(Lease::take(&smc, &dir, owner, None, || {}).unwrap().stuck.is_empty());
+    assert_eq!(smc.u8_of("F0Md"), Some(0));
+    assert!(!dir.join("owned").exists());
+    // The SMC did not even open.
+    let closed = || -> Result<FakeSmc, SmcError> { Err(SmcError::NoService) };
+    assert_eq!(restore_with(acquire(), closed, &mut Vec::new()), 1);
+    assert!(dir.join("owned").exists());
     fs::remove_dir_all(&root).unwrap();
 }

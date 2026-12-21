@@ -30,7 +30,7 @@ impl Place {
 
     fn take<S: SmcIo>(&self, smc: &S) -> Result<Lease, Refused> {
         let owner = fs::metadata(&self.0).unwrap().uid();
-        Lease::take(smc, &self.0.join("anemo"), owner, Some("boot".into())).map(|taken| {
+        Lease::take(smc, &self.0.join("anemo"), owner, Some("boot".into()), || {}).map(|taken| {
             assert!(taken.stuck.is_empty());
             taken.lease
         })
@@ -39,7 +39,7 @@ impl Place {
     /// What a device waits with for the lease in this place.
     fn taker(&self) -> Take<Arc<FakeSmc>> {
         let (dir, owner) = (self.0.join("anemo"), fs::metadata(&self.0).unwrap().uid());
-        Box::new(move |smc| Lease::take(smc, &dir, owner, Some("boot".into())))
+        Box::new(move |smc| Lease::take(smc, &dir, owner, Some("boot".into()), || {}))
     }
 
     fn marker(&self) -> PathBuf {
@@ -483,4 +483,17 @@ fn the_lease_of_an_anemo_that_ended_is_taken_without_touching_the_fans() {
     assert!(matches!(messages.try_recv(), Ok(Message::ReadOnly(ReadOnly::OtherAnemo))));
     assert!(matches!(messages.try_recv(), Ok(Message::Control(_))));
     assert!(smc.writes().is_empty());
+}
+
+#[test]
+fn a_lease_that_cannot_be_taken_says_why() {
+    let place = Place::new();
+    let smc = left_slow();
+    // A file where the lease's folder should be.
+    fs::write(place.0.join("anemo"), "").unwrap();
+    let mut device = Device::new(Sampler::discover(smc.clone()).unwrap(), None, None).waiting(place.taker());
+    let (out, mut messages) = tokio::sync::mpsc::channel(64);
+    device.try_lease(&out);
+    assert!(matches!(messages.try_recv(), Ok(Message::NoLease(why)) if why.contains("is not what anemo made")));
+    assert!(device.waiting.is_some() && smc.writes().is_empty());
 }

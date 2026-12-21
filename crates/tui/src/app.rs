@@ -121,6 +121,8 @@ pub struct App {
     curves_changed: bool,
     /// Why the curves file was not used, kept on screen: edits are not saved this session.
     pub curves_problem: Option<String>,
+    /// Why the control lease could not be taken while anemo ran: said as it ends.
+    pub no_lease: Option<String>,
     /// The hottest CPU or GPU sensor smoothed as curves read it, for the curve page.
     smoothed: Option<f64>,
     /// How far each fan's drawing has turned.
@@ -175,6 +177,7 @@ impl App {
             point: 0,
             curves_changed: false,
             curves_problem: None,
+            no_lease: None,
             smoothed: None,
             spin: Spin::default(),
             spin_area: Cell::new(None),
@@ -260,6 +263,10 @@ impl App {
             }
             Message::Control(control) => self.on_control(control),
             Message::Refused(why) => self.notice = Some(why),
+            Message::NoLease(why) => {
+                self.no_lease = Some(why);
+                self.on_message(Message::ReadOnly(ReadOnly::NoLease));
+            }
             Message::ReadOnly(why) => {
                 // A notice from before may give the old reason.
                 if self.read_only() != Some(why) {
@@ -279,6 +286,7 @@ impl App {
     /// say in full: why a fan was not held, and that a fan held at its minimum no longer
     /// speeds up with heat.
     fn on_control(&mut self, new: ControlStatus) {
+        self.no_lease = None;
         if self.read_only().is_some_and(|why| why != ReadOnly::NotRoot) {
             self.notice = Some("the other anemo ended: this one controls the fans now".into());
         }

@@ -83,10 +83,18 @@ pub struct Lease {
 }
 
 impl Lease {
-    /// Takes the lease and hands back what a killed anemo left held, as far as it goes. `owner` is the user the folder must belong to.
-    pub fn take<S: SmcIo>(smc: &S, dir: &Path, owner: u32, boot: Option<String>) -> Result<Taken, Refused> {
+    /// Takes the lease and hands back what a killed anemo left held, as far as it
+    /// goes; `found` is called before that, which can take seconds. `owner` is the user the folder must belong to.
+    pub fn take<S: SmcIo>(
+        smc: &S,
+        dir: &Path,
+        owner: u32,
+        boot: Option<String>,
+        found: impl FnOnce(),
+    ) -> Result<Taken, Refused> {
         let mut lease = Lease::acquire(dir, owner, boot)?;
         if lease.left_behind() {
+            found();
             let stuck: Vec<(Key, SmcError)> =
                 recover(smc).into_iter().filter_map(|(key, result)| Some((key, result.err()?))).collect();
             if !stuck.is_empty() {

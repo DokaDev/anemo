@@ -465,9 +465,10 @@ fn a_reason_to_only_read_can_change_and_end() {
     a.notice = Some("another anemo controls the fans".into());
     a.on_message(Message::ReadOnly(ReadOnly::OtherAnemo));
     assert!(a.notice.is_some(), "nothing changed");
-    a.on_message(Message::ReadOnly(ReadOnly::NoLease));
+    a.on_message(Message::NoLease("the folder is a link".into()));
+    assert_eq!(a.no_lease.as_deref(), Some("the folder is a link"), "said as anemo ends");
     assert_eq!((a.read_only(), a.notice.as_deref()), (Some(ReadOnly::NoLease), None));
     a.on_message(Message::Control(status(vec![(0, FanControl::System)])));
-    assert_eq!(a.read_only(), None);
+    assert_eq!((a.read_only(), &a.no_lease), (None, &None));
     assert!(a.notice.as_deref().is_some_and(|n| n.contains("this one controls the fans now")));
 }
