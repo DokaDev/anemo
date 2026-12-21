@@ -524,8 +524,9 @@ fn a_daemon_that_hangs_ends_itself_for_launchd_to_start_anew() {
     let s = Scratch::following("hangs", &[0, 1]);
     let (code, log) = Child::start(&s, true).end();
     assert_eq!(code, Some(STUCK), "{log}");
-    assert!(log.contains("stuck while it may hold fans") && log.contains("every fan is back"), "{log}");
+    assert!(log.contains("it hung, and every fan was handed back"), "{log}");
     assert!(s.run_dir("owned").exists() && s.run_dir("starts").exists());
+    assert!(!s.run_dir("hangs").exists(), "a fan was held: nothing may hold up the next");
 }
 
 #[test]
@@ -540,7 +541,7 @@ fn a_daemon_that_was_stopped_for_long_is_not_taken_for_one_that_hangs() {
     child.signal("TERM");
     let (code, log) = child.end();
     assert_eq!(code, Some(40), "{log}");
-    assert!(!log.contains("stuck"), "{log}");
+    assert!(!log.contains("it hung"), "{log}");
 }
 
 #[test]
@@ -857,13 +858,14 @@ fn a_hang_while_it_follows_has_the_fans_handed_back_and_the_marker_stay() {
         let smc = Arc::new(FakeSmc::m3_pro());
         let (writes, reads) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
         let setup = setup(&s.0);
-        let pulse = setup.pulse.clone();
+        let (pulse, owner) = (setup.pulse.clone(), setup.owner);
         let rescued = Arc::new(AtomicBool::new(false));
         let stuck = {
             let (pulse, dir, theirs, rescued) = (pulse.clone(), setup.lease_dir.clone(), smc.clone(), rescued.clone());
             let (smc, writes, reads) = (smc.clone(), writes.clone(), reads.clone());
             move || {
-                watchdog::rescue(&pulse, &dir, move || Ok(theirs), Duration::from_secs(10), |_| {});
+                let rescue = watchdog::rescue(&pulse, (&dir, owner, None), move || Ok(theirs), Duration::from_secs(10));
+                assert_eq!(rescue, Rescue::Back, "the lease is the daemon's own");
                 // The daemon hangs still, and its fans are back. The process would end here.
                 assert_eq!(modes(&smc), BACK);
                 rescued.store(true, Ordering::SeqCst);
@@ -958,4 +960,107 @@ fn the_watchdog_knows_of_a_session_for_as_long_as_it_runs() {
         },
     );
     assert_eq!(code, 0);
+}
+
+#[test]
+fn after_it_hung_with_no_fan_held_it_waits_ever_longer_and_with_one_not_at_all() {
+    let s = Scratch::following("hung", &[0, 1]);
+    fs::create_dir(s.0.join("run")).unwrap();
+    let files = Files::new(&s.0.join("run"));
+    let smc = Arc::new(FakeSmc::m3_pro());
+    // How long until it opens the SMC.
+    let waits = |log_has: &str| {
+        let began = std::cell::Cell::new(None);
+        let opened = std::cell::Cell::new(None);
+        let open = || {
+            opened.set(began.get().map(|began: tokio::time::Instant| began.elapsed().as_secs()));
+            Err::<Arc<FakeSmc>, _>(SmcError::NoService)
+        };
+        let (_, log) = s.run_as(as_shipped(&s.0), true, open, |log| {
+            began.set(began.get().or_else(|| Some(tokio::time::Instant::now())));
+            log.contains("trying again")
+        });
+        assert!(log.contains(log_has), "{log}");
+        opened.get().unwrap_or(0)
+    };
+    for (rescue, wait) in [
+        (Rescue::NoneHeld, 60),
+        (Rescue::Others, 120),
+        (Rescue::NoneHeld, 240),
+        // With a fan held it tries again at once: not counted.
+        (Rescue::Back, 240),
+        (Rescue::NotBack, 240),
+        (Rescue::Silent, 240),
+    ] {
+        files.hung(rescue);
+        let hangs = files.hangs();
+        assert!(waits("in a row with no fan held").abs_diff(wait) <= 1, "{rescue:?}");
+        // Ending well forgets them, which is not what is looked at here.
+        fs::write(s.run_dir("hangs"), hangs.to_string()).unwrap();
+    }
+    fs::write(s.run_dir("hangs"), "4000000000").unwrap();
+    assert!(waits("waiting 1800 s first").abs_diff(1800) <= 1);
+    // A killed anemo's fans do not wait for that.
+    fs::write(s.run_dir("hangs"), "9").unwrap();
+    s.acquire().unwrap().mark().unwrap();
+    assert_eq!(waits("trying again"), 0);
+    s.acquire().unwrap().clear().unwrap();
+    // Once the SMC answers it is over.
+    fs::write(s.run_dir("hangs"), "1").unwrap();
+    let (_, log) = s.run_as(
+        as_shipped(&s.0),
+        true,
+        || Ok(smc.clone()),
+        |log| {
+            let follows = log.contains("fan 0: following");
+            assert!(!follows || !s.run_dir("hangs").exists());
+            follows
+        },
+    );
+    assert!(log.contains("waiting 60 s first"), "{log}");
+}
+
+/// An SMC that is only written while the daemon knows that it has the lease.
+struct Leased(Arc<FakeSmc>, Arc<Pulse>);
+
+impl SmcIo for Leased {
+    fn key_count(&self) -> Result<u32, SmcError> {
+        self.0.key_count()
+    }
+
+    fn key_at(&self, index: u32) -> Result<Key, SmcError> {
+        self.0.key_at(index)
+    }
+
+    fn key_info(&self, key: Key) -> Result<KeyInfo, SmcError> {
+        self.0.key_info(key)
+    }
+
+    fn read_with(&self, key: Key, info: KeyInfo) -> Result<Vec<u8>, SmcError> {
+        self.0.read_with(key, info)
+    }
+
+    fn write_with(&self, key: Key, info: KeyInfo, bytes: &[u8]) -> Result<(), SmcError> {
+        assert!(self.1.has_lease(), "{key} is written");
+        self.0.write_with(key, info, bytes)
+    }
+}
+
+#[test]
+fn whenever_it_writes_the_watchdog_knows_that_the_lease_is_its_own() {
+    // As it recovers and as it follows.
+    let s = Scratch::following("own", &[0, 1]);
+    let smc = killed(&s);
+    let setup = setup(&s.0);
+    let pulse = setup.pulse.clone();
+    let open = || Ok(Leased(smc.clone(), pulse.clone()));
+    let (code, log) = s.run_as(setup, false, open, |log| log.matches("following its curve").count() == 2);
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+    assert!(!pulse.has_lease());
+    // And idle it has none.
+    s.write(&[0, 1], false);
+    let setup = self::setup(&s.0);
+    let pulse = setup.pulse.clone();
+    let idles = |log: &str| log.contains("\nidle\n") && !pulse.has_lease();
+    assert_eq!(s.run_as(setup, false, || Ok(smc.clone()), idles).0, 0);
 }

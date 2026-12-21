@@ -1,3 +1,5 @@
+use std::os::unix::fs::MetadataExt as _;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use anemo_core::smc::fake::FakeSmc;
@@ -137,26 +139,81 @@ fn a_connection_whose_reads_keep_failing_is_opened_anew() {
 }
 
 /// A folder for the lease, with or without the marker.
-fn lease_dir(name: &str, marked: bool) -> std::path::PathBuf {
+fn lease_dir(name: &str, marked: bool) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("anemo-watchdog-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir(&dir).unwrap();
     if marked {
-        std::fs::write(dir.join(lease::MARKER), "").unwrap();
+        acquire(&dir).unwrap().mark().unwrap();
     }
     dir
+}
+
+fn owner(dir: &Path) -> u32 {
+    std::fs::metadata(dir).unwrap().uid()
+}
+
+fn acquire(dir: &Path) -> Result<Lease, Refused> {
+    Lease::acquire(dir, owner(dir), None)
+}
+
+/// Both fans held, by whoever.
+fn held() -> Arc<FakeSmc> {
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("F0Md", 1);
+    smc.set_u8("F1Md", 1);
+    Arc::new(smc)
+}
+
+/// A rescue over a connection to `smc`.
+fn rescued(pulse: &Pulse, dir: &Path, smc: &Arc<FakeSmc>) -> Rescue {
+    let smc = smc.clone();
+    rescue(pulse, (dir, owner(dir), None), move || Ok(smc), RESCUE_WITHIN)
 }
 
 #[test]
 fn a_rescue_without_the_marker_touches_no_fan() {
     let dir = lease_dir("unmarked", false);
-    let smc = Arc::new(FakeSmc::m3_pro());
-    smc.set_u8("F0Md", 1);
-    let (pulse, theirs) = (Pulse::default(), smc.clone());
-    rescue(&pulse, &dir, move || Ok(theirs), RESCUE_WITHIN, quiet);
+    let (smc, pulse) = (held(), Pulse::default());
+    assert_eq!(rescued(&pulse, &dir, &smc), Rescue::NoneHeld);
     assert!(smc.writes().is_empty(), "another app's");
     assert!(pulse.closed.load(Ordering::SeqCst));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_rescue_without_the_lease_leaves_the_fans_of_the_anemo_that_has_it() {
+    let dir = lease_dir("theirs", true);
+    let (smc, pulse) = (held(), Arc::new(Pulse::default()));
+    let app = acquire(&dir).unwrap();
+    assert_eq!(rescued(&pulse, &dir, &smc), Rescue::Others);
+    assert!(smc.writes().is_empty());
+    // Killed: the lease can be had, and with it the fans are handed back.
+    drop(app);
+    assert_eq!(rescued(&pulse, &dir, &smc), Rescue::Back);
+    assert_eq!((smc.u8_of("F0Md"), smc.u8_of("F1Md")), (Some(0), Some(0)));
+    assert!(dir.join(lease::MARKER).exists(), "for a write that lands late");
+    // The stuck side has it: this process's own lock is not in the way.
+    let (smc, _own, leased) = (held(), acquire(&dir).unwrap(), pulse.lease());
+    assert_eq!(rescued(&pulse, &dir, &smc), Rescue::Back);
+    assert_eq!(smc.u8_of("F0Md"), Some(0));
+    drop(leased);
+    assert_eq!(rescued(&pulse, &dir, &held()), Rescue::Others, "until it is let go");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn last_words_that_get_stuck_do_not_keep_it_from_ending() {
+    let gate = Arc::new(Gate::default());
+    gate.set(true);
+    let (theirs, began) = (gate.clone(), Instant::now());
+    at_most(Duration::from_millis(50), move || theirs.pass());
+    assert!(began.elapsed() >= Duration::from_millis(50));
+    gate.set(false);
+    let said = Arc::new(AtomicBool::new(false));
+    let theirs = said.clone();
+    at_most(Duration::from_secs(10), move || theirs.store(true, Ordering::SeqCst));
+    assert!(said.load(Ordering::SeqCst), "and those that do not are waited for");
 }
 
 #[test]
@@ -172,16 +229,40 @@ fn a_rescue_that_gets_stuck_itself_is_given_up() {
     let (done, wait) = mpsc::channel();
     let theirs = dir.clone();
     thread::spawn(move || {
-        rescue(&Pulse::default(), &theirs, open, Duration::from_millis(100), quiet);
-        let _ = done.send(());
+        let place = (theirs.as_path(), owner(&theirs), None);
+        let _ = done.send(rescue(&Pulse::default(), place, open, Duration::from_millis(100)));
     });
-    assert!(wait.recv_timeout(Duration::from_secs(5)).is_ok());
+    assert_eq!(wait.recv_timeout(Duration::from_secs(5)), Ok(Rescue::Silent));
     gate.set(false);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn looks_and_rescue_together_are_over_before_launchd_kills_it() {
-    let worst = LOOK_EVERY * (LOOKS + 1) + RESCUE_WITHIN;
+    let worst = LOOK_EVERY * (LOOKS + 1) + RESCUE_WITHIN + Duration::from_secs(1);
     assert!(worst < Duration::from_secs(30), "{worst:?}");
+}
+
+#[test]
+fn a_connection_that_fails_again_and_again_is_said_once() {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let broken = Arc::new(AtomicBool::new(true));
+    let theirs = broken.clone();
+    let open = move || Ok(Breaking(Arc::new(FakeSmc::m3_pro()), theirs.clone()));
+    let say = |_: &str| {
+        SAID.fetch_add(1, Ordering::SeqCst);
+    };
+    let link = Link::open(open, Arc::default(), Duration::ZERO, say).unwrap();
+    for _ in 0..10 {
+        assert!(link.key_count().is_err());
+    }
+    assert_eq!(SAID.load(Ordering::SeqCst), 1);
+    // It works again, and fails anew: that is news.
+    broken.store(false, Ordering::SeqCst);
+    assert!(link.key_count().is_ok());
+    broken.store(true, Ordering::SeqCst);
+    for _ in 0..10 {
+        assert!(link.key_count().is_err());
+    }
+    assert_eq!(SAID.load(Ordering::SeqCst), 2);
 }

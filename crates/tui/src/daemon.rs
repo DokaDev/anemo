@@ -10,9 +10,10 @@
 //!
 //! A thread of its own watches that it gets on (`watchdog`), and hands the fans back if it hangs.
 //!
-//! It keeps two files beside the lease, written only while it has it: `status.toml`, what it does,
-//! for anyone to read; and `starts`, when it started and has not ended well since. After too many
-//! of those in a short time it leaves the fans to the Mac.
+//! It keeps files beside the lease. Two are written only while it has it: `status.toml`, what it
+//! does, for anyone to read; and `starts`, when it started and has not ended well since. After too
+//! many of those in a short time it leaves the fans to the Mac. The third, `hangs`, counts how often
+//! in a row it hung with no fan held, after which it waits before it tries again.
 
 #[cfg(test)]
 mod tests;
@@ -45,7 +46,7 @@ use crate::device::{Command, Device, Message};
 use crate::lease::{self, Lease, Refused, Taken};
 use crate::system_curves::Place;
 use refollow::{FIRST, LONGEST, Refollow};
-use watchdog::{Link, Pulse};
+use watchdog::{Leased, Link, Pulse, Rescue};
 
 // A panic hands the fans back by unwinding; an abort would hand nothing back.
 #[cfg(not(panic = "unwind"))]
@@ -123,8 +124,13 @@ where
     };
     let stuck = {
         let (pulse, dir, open) = (setup.pulse.clone(), setup.lease_dir.clone(), open.clone());
+        let (owner, boot) = (setup.owner, setup.boot.clone());
         move || {
-            watchdog::rescue(&pulse, &dir, open, watchdog::RESCUE_WITHIN, log_line);
+            let rescue = watchdog::rescue(&pulse, (&dir, owner, boot), open, watchdog::RESCUE_WITHIN);
+            watchdog::at_most(Duration::from_secs(1), move || {
+                Files::new(&dir).hung(rescue);
+                log_line(rescue.words());
+            });
             std::process::exit(STUCK);
         }
     };
@@ -251,7 +257,17 @@ async fn run<S: SmcIo + Send + 'static>(
     let mut wait = setup.retry_first;
     let mut past = Past::default();
     log.say(format!("{} started, pid {}", env!("CARGO_PKG_VERSION"), std::process::id()));
+    let hangs = files.hangs();
+    let mut end = None;
+    if hangs > 0 && !left_behind(setup) {
+        let pause = (FIRST * 2u32.saturating_pow(hangs - 1)).min(LONGEST);
+        log.say(format!("it hung {hangs} times in a row with no fan held: waiting {} s first", pause.as_secs()));
+        end = watch(setup, log, &mut stop, Some(pause)).await;
+    }
     let end = loop {
+        if let Some(end) = end {
+            break end;
+        }
         match go(setup, &open, log, &mut files, &mut past, &mut stop).await {
             End::Again => {
                 log.unhush();
@@ -271,11 +287,11 @@ async fn run<S: SmcIo + Send + 'static>(
                     wait = (wait * 2).min(LONGEST);
                     pause
                 };
-                if let Some(end) = watch(setup, log, &mut stop, Some(pause)).await {
-                    break end;
+                if let Some(ended) = watch(setup, log, &mut stop, Some(pause)).await {
+                    end = Some(ended);
                 }
             }
-            end => break end,
+            ended => end = Some(ended),
         }
     };
     let well = matches!(end, End::Over { back: true });
@@ -310,7 +326,7 @@ async fn go<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
         Ok(count) => count,
         Err(e) => return End::later(crate::describe(&e)),
     };
-    let taken = match lease(setup, &smc, log, stop).await {
+    let (taken, leased) = match lease(setup, &smc, log, stop).await {
         Ok(taken) => taken,
         Err(end) => return end,
     };
@@ -322,6 +338,8 @@ async fn go<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
         log.say(format!("{signal}: ending"));
         return End::Over { back: taken.stuck.is_empty() };
     }
+    // The SMC answered all along: whatever hung before is over.
+    files.answered();
     let stuck = !taken.stuck.is_empty();
     if count == 0 && !stuck {
         log.say(none);
@@ -335,7 +353,7 @@ async fn go<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
     }
     if wanted.is_empty() && !stuck {
         files.status("idle", None, log);
-        drop(taken);
+        drop((taken, leased));
         return idle(setup, log, past, stop).await;
     }
     let mut sampler = match Sampler::discover(smc) {
@@ -376,7 +394,7 @@ async fn go<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
     }
     if wanted.is_empty() && !stuck {
         files.status("idle", None, log);
-        drop(lease);
+        drop((lease, leased));
         return idle(setup, log, past, stop).await;
     }
     let device = Device::new(sampler, Some(control.with_blind(BlindPolicy::Release)), Some(lease));
@@ -385,7 +403,10 @@ async fn go<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
     let curves = Curves { wanted, from, until_back: !unread.is_empty() };
     match follow(device, setup, curves, log, files, stop).await {
         // What was stuck is back.
-        None if unread.is_empty() => idle(setup, log, past, stop).await,
+        None if unread.is_empty() => {
+            drop(leased);
+            idle(setup, log, past, stop).await
+        }
         None => {
             past.was_stuck = true;
             End::Again
@@ -401,12 +422,17 @@ async fn lease<S: SmcIo, F: Future<Output = &'static str>>(
     smc: &S,
     log: &mut Log<'_>,
     stop: &mut Stop<'_, F>,
-) -> Result<Taken, End> {
+) -> Result<(Taken, Leased), End> {
     let mut waiting = false;
     loop {
-        let found = || log.say("a killed anemo left its mark: handing the fans back first");
+        let mut leased = None;
+        // Called with the lock, before the first write.
+        let found = || {
+            leased = Some(setup.pulse.lease());
+            log.say("a killed anemo left its mark: handing the fans back first");
+        };
         match Lease::take(smc, &setup.lease_dir, setup.owner, setup.boot.clone(), found) {
-            Ok(taken) => return Ok(taken),
+            Ok(taken) => return Ok((taken, leased.unwrap_or_else(|| setup.pulse.lease()))),
             Err(Refused::Unusable(e)) => return Err(End::later(format!("the control lease cannot be taken: {e}"))),
             Err(Refused::Busy) if !waiting => {
                 waiting = true;
@@ -630,6 +656,7 @@ struct StatusFile<'a> {
 struct Files {
     status: PathBuf,
     starts: PathBuf,
+    hangs: PathBuf,
     /// It wrote its status.
     said: bool,
     /// It counted its start, and whether there were too many.
@@ -638,7 +665,13 @@ struct Files {
 
 impl Files {
     fn new(dir: &Path) -> Files {
-        Files { status: dir.join("status.toml"), starts: dir.join("starts"), said: false, counted: None }
+        Files {
+            status: dir.join("status.toml"),
+            starts: dir.join("starts"),
+            hangs: dir.join("hangs"),
+            said: false,
+            counted: None,
+        }
     }
 
     fn status(&mut self, state: &str, told: Option<&Told>, log: &mut Log<'_>) {
@@ -680,10 +713,31 @@ impl Files {
         crashing
     }
 
+    /// How many times in a row it hung with no fan held.
+    fn hangs(&self) -> u32 {
+        fs::read_to_string(&self.hangs).ok().and_then(|text| text.trim().parse().ok()).unwrap_or(0)
+    }
+
+    /// It hung, and is about to end. Counted only when that left no fan held: then it waits ever
+    /// longer before it tries again. With a fan held it must try again at once, however often.
+    fn hung(&self, rescue: Rescue) {
+        if matches!(rescue, Rescue::NoneHeld | Rescue::Others) {
+            let _ = config::write_file(&self.hangs, &format!("{}\n", self.hangs().saturating_add(1)));
+        }
+    }
+
+    /// The SMC answers.
+    fn answered(&self) {
+        let _ = fs::remove_file(&self.hangs);
+    }
+
     /// The daemon ends: `well`, its starts are forgotten.
     fn end(&self, well: bool) {
         if self.said {
             let _ = fs::remove_file(&self.status);
+        }
+        if well {
+            self.answered();
         }
         if well && self.counted.is_some() {
             let _ = fs::remove_file(&self.starts);
