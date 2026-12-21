@@ -17,6 +17,7 @@ use crate::value;
 /// How long a sensor may read exactly the same value before it counts as stale.
 pub const STALE_AFTER: Duration = Duration::from_secs(30);
 
+const CPU: [Group; 2] = [Group::CpuPerformance, Group::CpuEfficiency];
 const FNUM: Key = Key::from_static("FNum");
 /// More fans than this is not a Mac: a misread `FNum`. Fan keys go up to `F9..` anyway.
 const MAX_FANS: u8 = 10;
@@ -54,6 +55,8 @@ pub struct Sampler<S> {
     fans: Vec<FanDef>,
     sensors: Vec<SensorDef>,
     held: Vec<Option<Held>>,
+    /// A CPU sensor has read a temperature.
+    cpu_seen: bool,
 }
 
 impl<S: SmcIo> Sampler<S> {
@@ -75,7 +78,7 @@ impl<S: SmcIo> Sampler<S> {
         sensors.sort_by_key(|s| (s.group, s.key));
         let fans = (0..fan_count(&smc)?).map(|n| FanDef::find(&smc, n)).filter(|f| f.actual.is_some()).collect();
         let held = sensors.iter().map(|_| None).collect();
-        Ok(Sampler { smc, fans, sensors, held })
+        Ok(Sampler { smc, fans, sensors, held, cpu_seen: false })
     }
 
     /// The SMC it reads, for whoever also writes to it on the same thread.
@@ -113,7 +116,9 @@ impl<S: SmcIo> Sampler<S> {
             let stale = def.group.can_go_stale() && held_for >= STALE_AFTER;
             sensors.push(SensorReading { key: def.key, group: def.group, celsius, stale });
         }
-        Snapshot { fans, sensors }
+        let cpu = sensors.iter().any(|s| CPU.contains(&s.group) && s.celsius.is_some());
+        self.cpu_seen |= cpu;
+        Snapshot { fans, sensors, cpu_lost: self.cpu_seen && !cpu }
     }
 }
 
@@ -173,6 +178,8 @@ pub struct Snapshot {
     pub fans: Vec<FanReading>,
     /// In group order, then by key.
     pub sensors: Vec<SensorReading>,
+    /// No CPU sensor reads a temperature, though one has before.
+    pub cpu_lost: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -207,6 +214,24 @@ pub struct GroupSummary {
 }
 
 impl Snapshot {
+    /// The hottest CPU or GPU sensor, which fans are controlled by. A parked (stale) sensor still
+    /// reads a temperature, so it counts here, unlike in the group figures.
+    ///
+    /// `None` when none reads, and when the CPU's all stopped reading: what is left, the GPU's,
+    /// may be cool while the CPU is not. A Mac whose CPU sensors never read goes by its GPU's. The
+    /// GPU's stopping is not the same: it can be off while the CPU never is, and then its heat is
+    /// not missed.
+    pub fn hottest(&self) -> Option<f64> {
+        if self.cpu_lost { None } else { self.hottest_that_reads() }
+    }
+
+    /// The hottest CPU or GPU sensor of those that read, even when the CPU's stopped: enough to
+    /// know that it is hot, not that it is cool.
+    pub(crate) fn hottest_that_reads(&self) -> Option<f64> {
+        let watched = |s: &&SensorReading| CPU.contains(&s.group) || s.group == Group::Gpu;
+        self.sensors.iter().filter(watched).filter_map(|s| s.celsius).reduce(f64::max)
+    }
+
     /// The groups that have sensors, in order.
     pub fn groups(&self) -> Vec<Group> {
         let mut groups: Vec<Group> = self.sensors.iter().map(|s| s.group).collect();

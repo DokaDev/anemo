@@ -16,7 +16,8 @@
 //! - targets are clamped to the fan's own minimum and maximum (never below, never 0);
 //! - a fan whose mode reads manual when anemo did not set it belongs to someone else: not taken;
 //! - when the hottest CPU or GPU sensor, smoothed over a few seconds, reaches [`GUARD_CELSIUS`],
-//!   or a single reading reaches [`GUARD_SPIKE_CELSIUS`], or none can be read, every fan anemo
+//!   or a single reading reaches [`GUARD_SPIKE_CELSIUS`], or none can be read (nor when the CPU's
+//!   all stopped reading, whatever the GPU's say: [`Snapshot::hottest`]), every fan anemo
 //!   owns goes to its maximum and stays there until the user lowers it after it cools (with
 //!   [`BlindPolicy::Release`], when none can be read it goes back to the system instead);
 //! - the unlock is written only when the fan's mode reads 3, the firmware holding it; any other
@@ -44,7 +45,6 @@ use std::time::{Duration, Instant};
 use crate::curve::{self, Curve};
 use crate::fan::FanMode;
 use crate::sample::Snapshot;
-use crate::sensor::Group;
 use crate::smc::{Key, KeyInfo, SmcError, SmcIo};
 use crate::value;
 
@@ -83,8 +83,6 @@ pub const CURVE_MIN_CHANGE: f64 = 25.0;
 const MAX_PLAUSIBLE_RPM: f64 = 20_000.0;
 
 const FTST: Key = Key::from_static("Ftst");
-/// The groups the guard watches.
-const GUARDED: [Group; 3] = [Group::CpuPerformance, Group::CpuEfficiency, Group::Gpu];
 
 /// What anemo does with a fan.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -307,7 +305,7 @@ impl Controller {
     /// The fans of `snapshot` that can be held: those with mode and target keys and a sane
     /// range. `None` when no CPU or GPU temperature reads, since the guard could not watch.
     pub fn new<S: SmcIo>(smc: &S, snapshot: &Snapshot, now: Instant) -> Option<Controller> {
-        hottest_guarded(snapshot)?;
+        snapshot.hottest()?;
         Some(Controller::build(smc, snapshot, now))
     }
 
@@ -363,7 +361,7 @@ impl Controller {
             })
             .collect();
         let ftst = smc.key_info(FTST).ok().filter(|i| i.ty == value::UI8 && i.size == 1);
-        let hottest = hottest_guarded(snapshot);
+        let hottest = snapshot.hottest();
         Controller {
             slots,
             ftst,
@@ -500,11 +498,11 @@ impl Controller {
             for slot in &mut self.slots {
                 slot.actual = snap.fans.iter().find(|f| f.index == slot.index).and_then(|f| f.actual);
             }
-            self.hottest = hottest_guarded(snap);
+            self.hottest = snap.hottest();
             self.smoothed =
                 curve::smoothed(self.smoothed, self.hottest, now.saturating_duration_since(self.smoothed_at));
             self.smoothed_at = now;
-            self.guard(smc);
+            self.guard(smc, snap.hottest_that_reads());
             if self.guard.is_none() {
                 self.follow_curves(smc, now);
             } else {
@@ -846,12 +844,13 @@ impl Controller {
     /// reads; it lets go once the smoothed hottest is [`GUARD_HYSTERESIS`] below. The fans stay
     /// where they are then: curves ease down, held fans wait for the user. With
     /// [`BlindPolicy::Release`], when none reads the fans go back to the system instead. Reads
-    /// the sample `step` took in.
-    fn guard<S: SmcIo>(&mut self, smc: &S) {
+    /// the sample `step` took in, and of it `spike`, the hottest of whatever sensors read.
+    fn guard<S: SmcIo>(&mut self, smc: &S, spike: Option<f64>) {
         let (raw, smoothed) = (self.hottest, self.smoothed);
         self.blind = if raw.is_some() { 0 } else { self.blind + 1 };
+        let spike = spike.filter(|r| *r >= GUARD_SPIKE_CELSIUS);
         let trip = match (raw, smoothed) {
-            (Some(r), _) if r >= GUARD_SPIKE_CELSIUS => Some(Guard::Hot(r)),
+            _ if spike.is_some() => spike.map(Guard::Hot),
             (Some(_), Some(s)) if s >= GUARD_CELSIUS => Some(Guard::Hot(s)),
             (None, _) if self.blind >= BLIND_SAMPLES => Some(Guard::Blind),
             _ => None,
@@ -913,12 +912,6 @@ impl Controller {
         }
         back.is_ok()
     }
-}
-
-/// The hottest CPU or GPU sensor that reads a temperature, `None` when none does. A parked
-/// (stale) sensor still reads one, so it counts here, unlike in the group figures.
-fn hottest_guarded(snap: &Snapshot) -> Option<f64> {
-    snap.sensors.iter().filter(|s| GUARDED.contains(&s.group)).filter_map(|s| s.celsius).reduce(f64::max)
 }
 
 /// Hands every fan back to the system (mode 1 to 0), then `Ftst` to 0: for recovery after

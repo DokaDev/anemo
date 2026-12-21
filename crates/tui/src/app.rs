@@ -333,7 +333,7 @@ impl App {
     /// behind): those stay in the histories as gaps, so the charts keep real time.
     pub fn on_snapshot(&mut self, snapshot: Snapshot, missed: usize) {
         let elapsed = self.interval * u32::try_from(missed + 1).unwrap_or(u32::MAX);
-        self.smoothed = curve::smoothed(self.smoothed, hottest_cpu_or_gpu(&snapshot), elapsed);
+        self.smoothed = curve::smoothed(self.smoothed, snapshot.hottest(), elapsed);
         let gaps = missed.min(self.cap);
         for group in snapshot.groups().into_iter().filter(|g| charted(*g)) {
             let ring = self.groups.entry(group).or_insert_with(|| Ring::new(self.cap));
@@ -877,15 +877,4 @@ pub fn elsewhere_words(fan: u8, other: Option<bool>, in_control: bool) -> String
 /// The preset a curve is, when it is one.
 pub fn preset_of(curve: &Curve) -> Option<Preset> {
     Preset::ALL.into_iter().find(|p| p.curve() == *curve)
-}
-
-/// The hottest CPU or GPU sensor that reads, parked or not: what curves follow.
-pub fn hottest_cpu_or_gpu(snapshot: &Snapshot) -> Option<f64> {
-    use anemo_core::sensor::Group;
-    snapshot
-        .sensors
-        .iter()
-        .filter(|s| matches!(s.group, Group::CpuPerformance | Group::CpuEfficiency | Group::Gpu))
-        .filter_map(|s| s.celsius)
-        .reduce(f64::max)
 }
