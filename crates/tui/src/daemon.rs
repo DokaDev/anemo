@@ -279,6 +279,18 @@ fn left_behind(setup: &Setup) -> bool {
     marked(setup) && !matches!(Lease::acquire(&setup.lease_dir, setup.owner, setup.boot.clone()), Err(Refused::Busy))
 }
 
+/// The same, for the last time, as the daemon ends: whether there is none. The lock of an anemo that
+/// was just killed can be held a moment longer, by a child of its own that was about to run
+/// something else: that is not one that lives.
+fn none_left(setup: &Setup) -> bool {
+    (0..4).all(|again| {
+        if again > 0 {
+            thread::sleep(Duration::from_millis(50));
+        }
+        !left_behind(setup)
+    }) || !marked(setup)
+}
+
 fn marked(setup: &Setup) -> bool {
     setup.lease_dir.join(lease::MARKER).exists()
 }
@@ -392,7 +404,7 @@ async fn run<S: SmcIo + Send + 'static>(
             End::Aside => match wake.aside(log).await {
                 Some(signal) => {
                     log.say(format!("{signal}: ending"));
-                    break End::Over { back: !left_behind(setup) };
+                    break End::Over { back: none_left(setup) };
                 }
                 // The curves are read anew.
                 None => {
@@ -576,7 +588,7 @@ async fn lease<S: SmcIo, F: Future<Output = &'static str>>(
             Err(Refused::Busy) => {}
         }
         if let Some(woken) = wake.within(setup.lock_every).await {
-            return Err(End::woken(woken, log, || !left_behind(setup)));
+            return Err(End::woken(woken, log, || none_left(setup)));
         }
     }
 }
@@ -627,7 +639,7 @@ async fn watch<F: Future<Output = &'static str>>(
     loop {
         let left = pause.map_or(setup.soon, |pause| pause.saturating_sub(began.elapsed()));
         if let Some(woken) = wake.within(left.min(setup.soon)).await {
-            return Some(End::woken(woken, log, || !left_behind(setup)));
+            return Some(End::woken(woken, log, || none_left(setup)));
         }
         if pause.is_some_and(|pause| began.elapsed() >= pause) || left_behind(setup) {
             return None;
