@@ -1,0 +1,284 @@
+use std::sync::Arc;
+
+use anemo_core::control::{BlindPolicy, Controller};
+use anemo_core::curve::Preset;
+use anemo_core::sample::Sampler;
+use anemo_core::smc::fake::FakeSmc;
+
+use super::*;
+
+const TAKEN_BACK: FanControl = FanControl::Failed(ControlError::TakenBack);
+const BLIND: FanControl = FanControl::Failed(ControlError::Blind);
+const BUSY: FanControl = FanControl::Failed(ControlError::Busy);
+const FOLLOWING: FanControl = FanControl::Following { target: 2000.0 };
+
+/// The scheduler of fan 0, told second by second how it stands.
+struct Rig {
+    refollow: Refollow,
+    start: Instant,
+    /// Seconds since the start.
+    at: u64,
+    sees: Snapshot,
+    blind: Snapshot,
+}
+
+impl Rig {
+    fn new() -> Rig {
+        let start = Instant::now();
+        let sees = Sampler::discover(FakeSmc::m3_pro()).unwrap().sample(start);
+        let blind = Snapshot { sensors: Vec::new(), ..sees.clone() };
+        let refollow = Refollow::new(vec![(0, Preset::Balanced.curve())], start);
+        Rig { refollow, start, at: 0, sees, blind }
+    }
+
+    fn tell(&mut self, state: FanControl, snapshot: &Snapshot) -> bool {
+        let status = ControlStatus { fans: vec![(0, state)], guard: None, unlock_not_back: false };
+        let due = self.refollow.due(&status, snapshot, self.start + Duration::from_secs(self.at));
+        assert!(due.iter().all(|r| matches!(r, Request::Follow { fan: 0, .. })));
+        !due.is_empty()
+    }
+
+    /// The seconds within the next `secs` at which it asks, while the fan stands so.
+    fn asks(&mut self, state: FanControl, secs: u64) -> Vec<u64> {
+        let snapshot = self.sees.clone();
+        self.asks_seeing(state, secs, &snapshot)
+    }
+
+    fn asks_seeing(&mut self, state: FanControl, secs: u64, snapshot: &Snapshot) -> Vec<u64> {
+        let mut asked = Vec::new();
+        for _ in 0..secs {
+            if self.tell(state, snapshot) {
+                asked.push(self.at);
+            }
+            self.at += 1;
+        }
+        asked
+    }
+}
+
+fn manual(snapshot: &Snapshot) -> Snapshot {
+    let mut snapshot = snapshot.clone();
+    snapshot.fans[0].mode = Some(FanMode::Manual);
+    snapshot
+}
+
+#[test]
+fn it_asks_at_once_as_it_starts_and_not_again_while_the_fan_follows() {
+    let mut r = Rig::new();
+    assert_eq!(r.asks(FanControl::System, 1), [0]);
+    assert!(r.asks(FanControl::Taking { target: 2000.0 }, 10).is_empty());
+    assert!(r.asks(FOLLOWING, 10_000).is_empty());
+}
+
+#[test]
+fn a_fan_that_is_refused_again_and_again_is_asked_for_ever_more_rarely() {
+    let mut r = Rig::new();
+    let asked = r.asks(FanControl::Failed(ControlError::Timeout), 4 * 3600);
+    let gaps: Vec<u64> = asked.windows(2).map(|w| w[1] - w[0]).collect();
+    // Each a few seconds more than the wait: the state is only believed after SETTLE.
+    assert_eq!(gaps[..6], [65, 125, 245, 485, 965, 1805]);
+    assert!(gaps[6..].iter().all(|gap| *gap == 1805));
+}
+
+#[test]
+fn following_steadily_for_half_an_hour_forgets_the_waits() {
+    for (steady, wait) in [(1799, 120), (1801, 60)] {
+        let mut r = Rig::new();
+        r.asks(FanControl::System, 1);
+        r.asks(FOLLOWING, 60);
+        r.asks(TAKEN_BACK, 61);
+        r.asks(FOLLOWING, steady);
+        let failed = r.at;
+        assert_eq!(r.asks(TAKEN_BACK, 200)[0] - failed, wait, "after {steady} s");
+    }
+}
+
+#[test]
+fn nothing_is_asked_for_until_a_temperature_read_for_a_minute() {
+    let mut r = Rig::new();
+    let blind = r.blind.clone();
+    r.asks(FanControl::System, 1);
+    r.asks(FOLLOWING, 60);
+    assert!(r.asks_seeing(BLIND, 7200, &blind).is_empty(), "overdue, and still blind");
+    assert!(r.asks(BLIND, 59).is_empty());
+    assert!(r.asks_seeing(BLIND, 1, &blind).is_empty(), "a gap of one reading starts the minute anew");
+    let sees = r.at;
+    assert_eq!(r.asks(BLIND, 61), [sees + 60]);
+    // The same as it starts.
+    let mut r = Rig::new();
+    assert!(r.asks_seeing(FanControl::System, 5, &blind).is_empty());
+    assert_eq!(r.asks(FanControl::System, 61), [65]);
+}
+
+#[test]
+fn a_fan_held_elsewhere_is_left_for_half_an_hour_at_a_time() {
+    let mut r = Rig::new();
+    let held = manual(&r.sees);
+    assert!(r.asks_seeing(FanControl::System, 5000, &held).is_empty(), "never while it reads manual");
+    // Free since, and looked at when the half hour is over.
+    assert_eq!(r.asks(FanControl::System, 401), [5400]);
+    // The controller found it held as it went to take it.
+    let mut r = Rig::new();
+    r.asks(FanControl::System, 1);
+    assert_eq!(r.asks(BUSY, 1805), [1805], "from when that is believed");
+}
+
+#[test]
+fn a_fan_that_was_stuck_waits_before_it_is_taken_again() {
+    let mut r = Rig::new();
+    assert!(r.asks(FanControl::NotBack, 500).is_empty(), "the controller is at it");
+    assert_eq!(r.asks(FanControl::System, 61), [560]);
+}
+
+#[test]
+fn without_root_it_does_not_ask_again() {
+    let mut r = Rig::new();
+    r.asks(FanControl::System, 1);
+    assert!(r.asks(FanControl::Failed(ControlError::NotPermitted), 7200).is_empty());
+}
+
+#[test]
+fn a_state_from_before_the_request_does_not_lengthen_the_wait() {
+    let mut r = Rig::new();
+    r.asks(FanControl::System, 4);
+    r.asks(FOLLOWING, 10);
+    let failed = r.at;
+    assert_eq!(r.asks(TAKEN_BACK, 61)[0] - failed, 60);
+}
+
+#[test]
+fn a_long_gap_asks_once_not_for_every_wait_missed() {
+    let mut r = Rig::new();
+    r.asks(FanControl::System, 1);
+    r.asks(FOLLOWING, 10);
+    r.asks(TAKEN_BACK, 10);
+    r.at += 24 * 3600;
+    assert_eq!(r.asks(TAKEN_BACK, 60).len(), 1);
+}
+
+/// The controller of the daemon and the scheduler together, a second at a time, on a clock of
+/// their own.
+struct World {
+    smc: Arc<FakeSmc>,
+    sampler: Sampler<Arc<FakeSmc>>,
+    control: Controller,
+    refollow: Refollow,
+    now: Instant,
+    asked: usize,
+}
+
+impl World {
+    fn new(smc: FakeSmc) -> World {
+        let smc = Arc::new(smc);
+        let now = Instant::now();
+        let mut sampler = Sampler::discover(smc.clone()).unwrap();
+        let control = Controller::new(&smc, &sampler.sample(now), now).unwrap().with_blind(BlindPolicy::Release);
+        let curve = Preset::Balanced.curve();
+        let refollow = Refollow::new(vec![(0, curve.clone()), (1, curve)], now);
+        World { smc, sampler, control, refollow, now, asked: 0 }
+    }
+
+    fn second(&mut self) {
+        self.now += Duration::from_secs(1);
+        let snapshot = self.sampler.sample(self.now);
+        self.control.step(&self.smc, Some(&snapshot), self.now);
+        for request in self.refollow.due(&self.control.status(), &snapshot, self.now) {
+            self.asked += 1;
+            self.control.request(&self.smc, request, self.now);
+        }
+    }
+
+    fn seconds(&mut self, n: u32) {
+        for _ in 0..n {
+            self.second();
+        }
+    }
+
+    fn follows(&self) -> [bool; 2] {
+        [0, 1].map(|fan| matches!(self.control.status().fan(fan), Some(FanControl::Following { .. })))
+    }
+
+    fn modes(&self) -> [Option<u8>; 2] {
+        ["F0Md", "F1Md"].map(|key| self.smc.u8_of(key))
+    }
+
+    fn temperatures(&self, celsius: f32) {
+        for key in ["Tp0a", "Tp0b", "Tp0c", "Te05", "Te0H", "Tg0U", "Tg0V"] {
+            self.smc.set_flt(key, celsius);
+        }
+    }
+}
+
+#[test]
+fn when_the_sensors_go_the_fans_go_back_and_follow_again_once_they_read_for_a_minute() {
+    let mut w = World::new(FakeSmc::m3_pro());
+    w.seconds(5);
+    assert_eq!((w.follows(), w.modes()), ([true; 2], [Some(1); 2]));
+    w.temperatures(-3.1);
+    w.seconds(3);
+    assert_eq!((w.follows(), w.modes()), ([false; 2], [Some(0); 2]));
+    let asked = w.asked;
+    w.seconds(3600);
+    assert_eq!((w.asked, w.modes()), (asked, [Some(0); 2]), "blind: left with the Mac");
+    w.temperatures(60.0);
+    w.seconds(59);
+    assert_eq!(w.modes(), [Some(0); 2]);
+    w.seconds(4);
+    assert_eq!((w.follows(), w.modes()), ([true; 2], [Some(1); 2]));
+}
+
+#[test]
+fn sensors_that_come_and_go_do_not_have_the_fans_go_back_and_forth() {
+    let mut w = World::new(FakeSmc::m3_pro());
+    // Every other two minutes without a temperature, for three hours.
+    for _ in 0..45 {
+        w.temperatures(60.0);
+        w.seconds(120);
+        w.temperatures(-3.1);
+        w.seconds(120);
+        assert_eq!(w.modes(), [Some(0); 2]);
+    }
+    assert!(w.asked <= 2 * 11, "{} times", w.asked);
+}
+
+#[test]
+fn a_fan_the_system_keeps_taking_back_is_left_to_it_ever_longer() {
+    let mut w = World::new(FakeSmc::m3_pro());
+    for _ in 0..3 * 3600 {
+        w.second();
+        w.smc.set_u8("F0Md", 0);
+        w.smc.set_u8("F1Md", 0);
+    }
+    assert!(w.asked <= 2 * 11, "{} times in three hours", w.asked);
+}
+
+#[test]
+fn after_a_sleep_a_fan_the_mac_took_back_is_followed_again() {
+    let mut w = World::new(FakeSmc::m3_pro());
+    w.seconds(10);
+    let asked = w.asked;
+    // The clock stood still; the Mac took both fans.
+    w.smc.set_u8("F0Md", 0);
+    w.smc.set_u8("F1Md", 0);
+    w.control.woke(w.now);
+    w.seconds(3);
+    assert_eq!(w.modes(), [Some(0); 2], "the firmware settles first");
+    w.seconds(5);
+    assert_eq!((w.follows(), w.modes(), w.asked), ([true; 2], [Some(1); 2], asked));
+}
+
+#[test]
+fn another_apps_fan_is_never_written() {
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("F0Md", 1);
+    smc.set_flt("F0Tg", 2500.0);
+    let mut w = World::new(smc);
+    w.seconds(2 * 3600);
+    assert_eq!(w.follows(), [false, true]);
+    assert!(w.smc.writes().iter().all(|(key, _)| !key.starts_with("F0")), "{:?}", w.smc.writes());
+    assert_eq!(w.smc.flt_of("F0Tg"), Some(2500.0));
+    // The app lets it go: followed within the half hour.
+    w.smc.set_u8("F0Md", 0);
+    w.seconds(1801);
+    assert_eq!(w.follows(), [true; 2]);
+}

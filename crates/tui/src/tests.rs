@@ -217,3 +217,8 @@ fn another_anemo_is_looked_for_only_while_a_fan_is_held_elsewhere() {
     others.look(&mut app, now + OTHER_ANEMO_EVERY, || Some(false));
     assert_eq!(others.answers.blocking_recv(), Some(Some(false)));
 }
+
+#[test]
+fn the_daemon_without_root_ends_and_asks_for_nothing() {
+    assert_eq!(format!("{:?}", super::daemon(false)), format!("{:?}", std::process::ExitCode::from(2)));
+}

@@ -31,6 +31,8 @@ use anemo_core::smc::{Key, SmcError, SmcIo};
 
 /// Where the lease lives.
 pub const DIR: &str = "/var/run/anemo";
+/// The marker's name in there.
+pub const MARKER: &str = "owned";
 /// Who must own it: root.
 pub const OWNER: u32 = 0;
 
@@ -111,7 +113,7 @@ impl Lease {
     pub fn acquire(dir: &Path, owner: u32, boot: Option<String>) -> Result<Lease, Refused> {
         let lock = open_lock(dir, owner).map_err(Refused::Unusable)?;
         match lock.try_lock() {
-            Ok(()) => Ok(Lease { marker: dir.join("owned"), boot, marked: false, _lock: lock }),
+            Ok(()) => Ok(Lease { marker: dir.join(MARKER), boot, marked: false, _lock: lock }),
             Err(TryLockError::WouldBlock) => Err(Refused::Busy),
             Err(TryLockError::Error(e)) => Err(Refused::Unusable(e)),
         }

@@ -78,3 +78,12 @@ fn a_view_does_not_restore() {
     assert!(matches!(parse_str(&["--restore", "--fast"]), Parsed::Fail(_)));
     assert!(matches!(parse_str(&["--restore", "--help"]), Parsed::Exit(_)));
 }
+
+#[test]
+fn the_daemon_is_two_words_alone_and_not_in_the_usage() {
+    assert_eq!(parse_str(&["daemon", "run"]), Parsed::Daemon);
+    for args in [&["daemon"][..], &["daemon", "stop"], &["daemon", "run", "--view"], &["--view", "daemon", "run"]] {
+        assert!(matches!(parse_str(args), Parsed::Fail(_)), "{args:?}");
+    }
+    assert!(!USAGE.contains("daemon"));
+}

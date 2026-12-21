@@ -88,6 +88,7 @@ impl Place {
 
     /// Writes the curves in place of the file, whole or not at all, making its folder when that
     /// is missing. Only curves that read back as they are here are written.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the sudo actions that write it are a later step"))]
     pub fn write(&self, curves: &Curves) -> io::Result<()> {
         let text = config::render(curves);
         if text.len() as u64 > MAX_BYTES || config::parse(&text).as_ref() != Ok(curves) {

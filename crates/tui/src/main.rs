@@ -14,6 +14,7 @@ compile_error!("anemo runs on Apple Silicon Macs only");
 mod app;
 mod cli;
 mod config;
+mod daemon;
 mod device;
 mod elevate;
 mod format;
@@ -22,7 +23,6 @@ mod lease;
 mod mode;
 mod slider;
 mod spin;
-#[cfg_attr(not(test), expect(dead_code, reason = "what follows these curves, the daemon, is the next step"))]
 mod system_curves;
 mod theme;
 mod ui;
@@ -83,6 +83,7 @@ fn main() -> ExitCode {
                 step => ask_or_say(step, "handing the fans back", &args),
             };
         }
+        Parsed::Daemon => return daemon(system::is_root()),
         Parsed::CurvesRead(path) => return curves_read(&path),
         Parsed::CurvesWrite(path) => return curves_write(&path),
         Parsed::Exit(text) => {
@@ -397,6 +398,26 @@ fn start<S: SmcIo>(
     match control {
         Ok((control, lease)) => (first, Ok(control), lease),
         Err(why) => (first, Err(why), None),
+    }
+}
+
+/// `anemo daemon run`. It never asks for root: launchd starts it with it, and there is nobody to
+/// ask.
+fn daemon(root: bool) -> ExitCode {
+    if !root {
+        say("the daemon controls the fans, which needs root, and it does not ask for it");
+        return ExitCode::from(2);
+    }
+    // Its output is a log, not a screen to put right.
+    let _ = panic::take_hook();
+    match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(runtime) => ExitCode::from(
+            runtime.block_on(daemon::serve(daemon::Setup::system(system::boot_session()), AppleSmc::open)),
+        ),
+        Err(e) => {
+            say(e);
+            ExitCode::FAILURE
+        }
     }
 }
 

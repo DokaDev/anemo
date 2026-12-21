@@ -35,6 +35,8 @@ pub enum Parsed {
     Run(Opts),
     /// Hand every fan back and exit.
     Restore,
+    /// Follow root's curves without a screen, for launchd. Not in the usage: nothing installs it yet.
+    Daemon,
     /// Internal, for anemo run with sudo: print the curves file, as the user who ran it.
     CurvesRead(std::path::PathBuf),
     /// Internal: write the curves file from stdin, as the user who ran it.
@@ -48,7 +50,13 @@ pub enum Parsed {
 pub fn parse(args: impl IntoIterator<Item = String>) -> Parsed {
     let mut opts = Opts { interval: Duration::from_secs(1), view: false, icons: true };
     let mut restore = false;
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().peekable();
+    if args.next_if(|arg| arg == "daemon").is_some() {
+        return match (args.next().as_deref(), args.next()) {
+            (Some("run"), None) => Parsed::Daemon,
+            _ => Parsed::Fail("it is anemo daemon run, and nothing after it".into()),
+        };
+    }
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Parsed::Exit(USAGE.into()),
