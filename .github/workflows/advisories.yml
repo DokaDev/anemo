@@ -1,0 +1,23 @@
+name: Advisories
+
+# An advisory is published whether or not anemo changes: ci.yml sees it only with the next push,
+# so the dependencies are looked at every week too.
+on:
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    name: advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: cargo-deny
+        run: bash .github/scripts/check-tools.sh cargo-deny
+      - run: cargo deny --log-level warn --all-features check advisories

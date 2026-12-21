@@ -44,3 +44,15 @@ jobs:
         run: bash .github/scripts/check-tools.sh actionlint
       - run: actionlint -color
       - run: shellcheck .github/scripts/*.sh scripts/*.sh
+
+  # Advisories, licences (permissive only), bans and sources of the dependencies: deny.toml.
+  deny:
+    name: cargo deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: cargo-deny
+        run: bash .github/scripts/check-tools.sh cargo-deny
+      - run: cargo deny --log-level warn --all-features check

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # check-tools.sh <tool>: one of the checkers CI runs, as its release binary for x86_64 Linux:
-# `actionlint` (the workflows). Pinned to a version and to the SHA-256 of its archive (from the
-# GitHub release's asset digest); a download that does not match fails here. CI tools only, never
+# `actionlint` (the workflows) or `cargo-deny` (deny.toml). Each is pinned to a version and to
+# the SHA-256 of its archive (from the GitHub release's asset digest); a download that does not
+# match fails here. CI tools only, never
 # dependencies of anemo. Installed in $RUNNER_TEMP/bin, which goes on the PATH of the steps after
 # this one.
 # To bump one: change its version and its digest together.
@@ -9,6 +10,8 @@ set -euo pipefail
 
 actionlint_version=1.7.12
 actionlint_sha256=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+cargo_deny_version=0.22.3
+cargo_deny_sha256=f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
 
 if [[ $(uname -sm) != "Linux x86_64" ]]; then
   echo "check-tools.sh downloads the x86_64 Linux builds; this is $(uname -sm)" >&2
@@ -37,8 +40,15 @@ case "${1:-}" in
     tar -xzf "$work/$name" -C "$bin" actionlint
     "$bin/actionlint" -version
     ;;
+  cargo-deny)
+    name=cargo-deny-$cargo_deny_version-x86_64-unknown-linux-musl
+    fetch "https://github.com/EmbarkStudios/cargo-deny/releases/download/$cargo_deny_version/$name.tar.gz" \
+      "$cargo_deny_sha256"
+    tar -xzf "$work/$name.tar.gz" -C "$bin" --strip-components=1 "$name/cargo-deny"
+    "$bin/cargo-deny" --version
+    ;;
   *)
-    echo "usage: check-tools.sh actionlint" >&2
+    echo "usage: check-tools.sh actionlint|cargo-deny" >&2
     exit 2
     ;;
 esac
