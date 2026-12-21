@@ -1288,3 +1288,91 @@ fn another_apps_fan_is_left_alone_while_a_stuck_one_is_tried() {
     }
     assert_eq!(smc.u8_of("F1Md"), Some(1));
 }
+
+const CPU_KEYS: [&str; 5] = ["Tp0a", "Tp0b", "Tp0c", "Te05", "Te0H"];
+
+/// No CPU sensor reads any more; the GPU's read a cool 40 °C.
+fn cpu_gone(smc: &FakeSmc) {
+    for k in CPU_KEYS {
+        smc.set_flt(k, -3.1);
+    }
+    for k in ["Tg0U", "Tg0V"] {
+        smc.set_flt(k, 40.0);
+    }
+}
+
+#[test]
+fn a_cool_gpu_does_not_stand_in_for_a_cpu_that_stopped_reading() {
+    let mut r = rig_at(80.0);
+    r.request(on_ramp(0), 0);
+    let target = r.fan(0).target();
+    cpu_gone(&r.smc);
+    r.tick(1000);
+    assert_eq!((r.fan(0).target(), r.control.status().guard), (target, None), "one such sample is let pass");
+    r.tick(2000);
+    assert_eq!(r.control.status().guard, Some(Guard::Blind));
+    assert_eq!(r.fan(0), following(5349.0));
+    r.tick(60_000);
+    assert_eq!(r.fan(0), following(5349.0), "nor does it let go by the GPU");
+    r.request(hold(1, 2000.0), 60_100);
+    assert_eq!(r.fan(1), BLIND, "and no other fan is taken");
+    // The daemon's way: back to the Mac.
+    let mut r = rig_releasing(smc_at(80.0));
+    r.request(on_ramp(0), 0);
+    cpu_gone(&r.smc);
+    r.tick(1000);
+    assert!(r.fan(0).owned());
+    r.tick(2000);
+    assert_eq!((r.fan(0), r.smc.u8_of("F0Md")), (BLIND, Some(0)));
+}
+
+#[test]
+fn cpu_sensors_that_miss_one_sample_in_two_never_trip_the_guard() {
+    let mut r = rig_at(80.0);
+    r.request(on_ramp(0), 0);
+    for s in 1..60 {
+        if s % 2 == 0 {
+            r.smc.set_flt("Tp0a", 80.0);
+        } else {
+            cpu_gone(&r.smc);
+        }
+        r.tick(s * 1000);
+        assert_eq!(r.control.status().guard, None);
+    }
+    assert!(r.fan(0).target().is_some_and(|t| t > ramp_rpm(75.0)), "nor slow the fan by the GPU: {:?}", r.fan(0));
+}
+
+#[test]
+fn a_hot_gpu_still_trips_the_guard_at_once_while_the_cpu_does_not_read() {
+    let mut r = rig_releasing(smc_at(60.0));
+    r.request(hold(0, 1400.0), 0);
+    cpu_gone(&r.smc);
+    r.smc.set_flt("Tg0U", 101.0);
+    r.tick(1000);
+    assert_eq!((r.fan(0), r.control.status().guard), (held(5349.0), Some(Guard::Hot(101.0))));
+}
+
+#[test]
+fn a_mac_whose_cpu_sensors_never_read_goes_by_its_gpus() {
+    let smc = smc_at(60.0);
+    cpu_gone(&smc);
+    let mut r = rig(smc);
+    r.request(on_ramp(0), 0);
+    for s in 1..10 {
+        r.tick(s * 1000);
+    }
+    assert_eq!((r.fan(0), r.control.status().guard), (following(ramp_rpm(40.0)), None));
+}
+
+#[test]
+fn a_gpu_that_stops_reading_is_not_missed_while_the_cpu_reads() {
+    let mut r = rig_at(60.0);
+    r.request(on_ramp(0), 0);
+    for k in ["Tg0U", "Tg0V"] {
+        r.smc.set_flt(k, -3.1);
+    }
+    for s in 1..10 {
+        r.tick(s * 1000);
+    }
+    assert_eq!((r.fan(0), r.control.status().guard), (following(ramp_rpm(60.0)), None));
+}

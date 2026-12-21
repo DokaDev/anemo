@@ -14,8 +14,6 @@ use anemo_core::curve::Curve;
 use anemo_core::fan::FanMode;
 use anemo_core::sample::Snapshot;
 
-use crate::app::hottest_cpu_or_gpu;
-
 /// How long before a fan that stopped following is asked for again; twice that each time after.
 pub const FIRST: Duration = Duration::from_secs(60);
 /// The longest it gets, and what a fan held elsewhere is left for at once.
@@ -65,7 +63,7 @@ impl Refollow {
 
     /// What to ask for now, going by a reading and the state of control with it.
     pub fn due(&mut self, status: &ControlStatus, snapshot: &Snapshot, now: Instant) -> Vec<Request> {
-        if hottest_cpu_or_gpu(snapshot).is_none() {
+        if snapshot.hottest().is_none() {
             self.sees_since = None;
             self.was_blind = true;
         } else {
