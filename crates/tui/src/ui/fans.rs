@@ -12,6 +12,9 @@
 //!  All   █▏───────────────────────  1,662 rpm
 //!        together · 1,458–5,349
 //! ```
+//!
+//! A fan held only along with another says so (`Curve · with fan 0`), and one that nobody runs,
+//! that it is at its minimum: neither is the Mac's.
 
 use anemo_core::control::FanControl;
 use anemo_core::fan::FanReading;
@@ -145,6 +148,12 @@ fn fan_lines(
         _ => None,
     };
     let range = fan.min.zip(fan.max).map(|(min, max)| format!(" · {}–{}", format::rpm(min), format::rpm(max)));
+    let room = width.saturating_sub(second.iter().map(Span::width).sum());
+    if let Some((words, style)) = beside(fan, shown, app)
+        && let Some(words) = words.into_iter().find(|w| w.chars().count() <= room)
+    {
+        second.push(Span::styled(words, style));
+    }
     after_words(&mut second, width, matches!(shown, Shown::Going(_)), failure, target, range, theme);
     ([Line::from(first), Line::from(second)], words)
 }
@@ -158,15 +167,34 @@ fn failure(control: Option<FanControl>, shown: Shown, theme: &Theme) -> Option<(
     }
 }
 
+/// What goes right after the modes of a fan that is not the Mac's though nobody asked for it: that
+/// it goes along with another, or that nobody runs it. In shorter and shorter words, for the width.
+fn beside(fan: &FanReading, shown: Shown, app: &App) -> Option<([String; 3], Style)> {
+    let theme = &app.theme;
+    if let Some(other) = app.along_with(fan.index) {
+        let words = [format!(" · with fan {other}"), format!(" with fan {other}"), format!(" w/ fan {other}")];
+        return Some((words, theme.manual()));
+    }
+    let failed = matches!(app.fan_control(fan.index), Some(FanControl::Failed(_)));
+    let words = [" · at its minimum", " · at minimum", " at minimum"].map(str::to_owned);
+    (shown == Shown::Parked).then(|| (words, if failed { theme.error() } else { theme.manual() }))
+}
+
 /// How a fan runs, as its line shows it but without the modes to pick: the lit one, and why it is
-/// not anemo's or that it is on its way.
-pub(super) fn mode_now(fan: &FanReading, app: &App) -> Vec<Span<'static>> {
+/// not anemo's or that it is on its way; and, when there is room for `company`, the fan it goes
+/// along with.
+pub(super) fn mode_now(fan: &FanReading, company: bool, app: &App) -> Vec<Span<'static>> {
     let (theme, icons) = (&app.theme, app.icons);
     let shown = app.shown(fan);
     let going = matches!(shown, Shown::Going(_));
-    let state = no_mode(shown, icons, theme).or_else(|| shown.mode().map(|m| lit_word(m, going, icons, theme)));
+    let beside = beside(fan, shown, app);
+    let state = match (&beside, shown) {
+        (Some((_, style)), Shown::Parked) => Some(Span::styled("at its minimum", *style)),
+        _ => no_mode(shown, icons, theme).or_else(|| shown.mode().map(|m| lit_word(m, going, icons, theme))),
+    };
+    let beside = beside.filter(|_| company && shown != Shown::Parked).map(|([words, ..], style)| (words, style));
     let note = failure(app.fan_control(fan.index), shown, theme).or_else(|| going.then(|| taking(theme)));
-    state.into_iter().chain(note.map(|(n, style)| Span::styled(n, style))).collect()
+    state.into_iter().chain(beside.into_iter().chain(note).map(|(n, style)| Span::styled(n, style))).collect()
 }
 
 /// The fans together: a gauge over the range they share, filled to their average speed, the
@@ -239,7 +267,7 @@ fn no_mode(shown: Shown, icons: Icons, theme: &Theme) -> Option<Span<'static>> {
     match shown {
         Shown::Elsewhere => Some(Span::styled("held elsewhere", theme.manual())),
         Shown::NotBack => Some(Span::styled(format!("{}NOT BACK", icons.alert()), theme.error())),
-        Shown::In(..) | Shown::Going(_) => None,
+        Shown::In(..) | Shown::Going(_) | Shown::Parked => None,
     }
 }
 

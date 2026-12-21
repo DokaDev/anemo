@@ -237,6 +237,33 @@ impl App {
         self.control.as_ref().err().copied()
     }
 
+    /// The fan that the one of this index goes along with, when nobody asked for it.
+    pub fn along_with(&self, index: u8) -> Option<u8> {
+        self.control().and_then(|c| c.with(index))
+    }
+
+    /// The Mac runs no fan now, because one is held.
+    fn runs_none(&self) -> bool {
+        match &self.control {
+            Ok(control) => control.unlocked || self.unlock_stays,
+            Err(_) => self.snapshot.as_ref().is_some_and(|s| s.unlocked),
+        }
+    }
+
+    /// Why this fan does not go to the Mac when it is given back, if it does not.
+    fn stays(&self, index: u8) -> Option<String> {
+        if let Some(other) = self.along_with(index) {
+            return Some(format!(
+                "fan {index} goes with fan {other}: the Mac runs every fan or none · give fan {other} back too"
+            ));
+        }
+        let fan = self.snapshot.as_ref()?.fans.iter().find(|f| f.index == index)?;
+        let held = self.control()?.fans.iter().find(|(_, state)| state.owned());
+        let who = held.map_or_else(|| "another app holds one".into(), |(other, _)| format!("fan {other} is held"));
+        (self.shown(fan) == Shown::Parked)
+            .then(|| format!("fan {index} stays at its minimum: the Mac runs no fan while {who}"))
+    }
+
     /// What anemo does with the fan of this index, when it may control fans.
     pub fn fan_control(&self, index: u8) -> Option<FanControl> {
         self.control().and_then(|c| c.fan(index))
@@ -294,8 +321,8 @@ impl App {
     }
 
     /// Takes a new state of control, with a word for what changed that the fan line cannot
-    /// say in full: why a fan was not held, and that a fan held at its minimum no longer
-    /// speeds up with heat.
+    /// say in full: why a fan was not held, that a fan held at its minimum no longer speeds up
+    /// with heat, and why one is held that nobody asked for.
     fn on_control(&mut self, new: ControlStatus) {
         self.no_lease = None;
         if self.read_only().is_some_and(|why| why != ReadOnly::View) {
@@ -324,6 +351,14 @@ impl App {
                     }
                     _ => {}
                 }
+            }
+            // One whose curve is followed is about to be asked for itself, or was refused before.
+            let news = |(fan, _): &&(u8, u8)| old.with(*fan).is_none() && !self.curves.fan(*fan).follow;
+            if let Some((fan, other)) = new.along.iter().find(news)
+                && self.notice.is_none()
+            {
+                self.notice =
+                    Some(format!("fan {fan} goes along with fan {other} on its curve: the Mac runs every fan or none"));
             }
         }
         self.control = Ok(new);
@@ -426,9 +461,10 @@ impl App {
         self.choices.borrow().clone()
     }
 
-    /// How a fan runs: Mac, Fixed or Curve (or on its way), held elsewhere, or not back.
+    /// How a fan runs: Mac, Fixed or Curve (or on its way), held elsewhere, not back, or nobody's.
     pub fn shown(&self, fan: &FanReading) -> Shown {
-        mode::shown(self.fan_control(fan.index), fan.mode, self.curves.fan(fan.index).follow)
+        let follows = self.curves.fan(fan.index).follow || self.along_with(fan.index).is_some();
+        mode::shown(self.fan_control(fan.index), fan.mode, follows, self.runs_none())
     }
 
     /// How the fans run together, when they all run one way.
@@ -454,14 +490,15 @@ impl App {
                 Request::FollowAll { curves: fans.iter().map(|&f| (f, self.curves.fan(f).curve)).collect() }
             }
         };
-        // Already on its curve: following it afresh would skip easing down.
-        let now = match slides {
-            Slides::Fan { position, .. } => {
-                self.snapshot.as_ref().and_then(|s| s.fans.get(position)).map(|f| self.shown(f))
+        // Already on its curve, and not only along with another: there is nothing to ask for.
+        let (now, along) = match slides {
+            Slides::Fan { position, index } => {
+                let fan = self.snapshot.as_ref().and_then(|s| s.fans.get(position));
+                (fan.map(|f| self.shown(f)), self.along_with(index).is_some())
             }
-            Slides::All => self.shown_together(),
+            Slides::All => (self.shown_together(), self.control().is_some_and(|c| !c.along.is_empty())),
         };
-        if mode == Mode::Curve && matches!(now, Some(Shown::In(Mode::Curve, _))) {
+        if mode == Mode::Curve && matches!(now, Some(Shown::In(Mode::Curve, _))) && !along {
             return None;
         }
         let request = self.manual(request)?;
@@ -721,6 +758,7 @@ impl App {
                 if self.read_only().is_some() {
                     return None;
                 }
+                self.notice = self.stays(fan);
                 return Some(Request::Release { fan });
             }
             _ => return None,
@@ -728,10 +766,16 @@ impl App {
         if !edited || self.curves.fan(fan).curve == before {
             return None;
         }
-        // A fan that follows this curve, or is being taken to, follows the edit.
+        // A fan that follows this curve, or is being taken to, follows the edit. For another it is
+        // what it goes by once it goes along.
         let following = matches!(self.fan_control(fan), Some(FanControl::Following { .. }))
             || (self.curves.fan(fan).follow && matches!(self.fan_control(fan), Some(FanControl::Taking { .. })));
-        following.then(|| Request::Follow { fan, curve: self.curves.fan(fan).curve })
+        let curve = self.curves.fan(fan).curve;
+        if following && self.along_with(fan).is_none() {
+            Some(Request::Follow { fan, curve })
+        } else {
+            self.fan_control(fan).map(|_| Request::Curve { fan, curve })
+        }
     }
 
     fn nudge(&mut self, fan: u8, celsius: f64, fraction: f64) {
@@ -753,15 +797,18 @@ impl App {
             KeyCode::Char('k') | KeyCode::Up if self.together => self.together = false,
             KeyCode::Char('k') | KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Char('j') | KeyCode::Down => {}
-            // Space goes round Mac, Fixed and Curve.
+            // Space goes round Mac, Fixed and Curve. A fan that nobody asked for is where Mac puts it.
             KeyCode::Char(' ') => {
                 let (slides, now) = if self.together {
-                    (Slides::All, self.shown_together())
+                    (Slides::All, self.shown_together().and_then(Shown::mode))
                 } else {
                     let fan = self.selected_fan()?;
-                    (Slides::Fan { position: self.selected, index: fan.index }, Some(self.shown(fan)))
+                    let shown = self.shown(fan);
+                    let nobodys = shown == Shown::Parked || self.along_with(fan.index).is_some();
+                    let now = if nobodys { Some(Mode::Mac) } else { shown.mode() };
+                    (Slides::Fan { position: self.selected, index: fan.index }, now)
                 };
-                let next = now.and_then(Shown::mode).map_or(Mode::Mac, Mode::next);
+                let next = now.map_or(Mode::Mac, Mode::next);
                 return self.choose(slides, next);
             }
             _ => return self.fan_request(code).and_then(|request| self.manual(request)),
@@ -781,6 +828,7 @@ impl App {
                 self.notice = Some(elsewhere_words(fan, self.other_anemo.as_ref(), self.read_only().is_none()));
                 return None;
             }
+            Request::Release { fan } => self.notice = self.stays(fan),
             Request::ReleaseAll | Request::HoldAll { .. } | Request::StepAll { .. } | Request::FixAll => {
                 self.notice = self
                     .held_elsewhere()
@@ -796,7 +844,7 @@ impl App {
         let manual: Vec<u8> = match &request {
             Request::Hold { fan, .. } | Request::Step { fan, .. } | Request::Release { fan } => vec![*fan],
             Request::ReleaseAll | Request::HoldAll { .. } | Request::StepAll { .. } | Request::FixAll => every_fan(),
-            Request::Follow { .. } | Request::FollowAll { .. } => Vec::new(),
+            Request::Follow { .. } | Request::FollowAll { .. } | Request::Curve { .. } => Vec::new(),
         };
         for fan in manual {
             if self.curves.fan(fan).follow {

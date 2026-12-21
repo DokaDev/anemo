@@ -275,7 +275,7 @@ fn a_narrow_screen_drops_whole_parts_and_never_cuts_a_number() {
 }
 
 fn with_control(mut app: App, fans: Vec<(u8, FanControl)>, guard: Option<Guard>) -> App {
-    app.set_control(Ok(ControlStatus { fans, guard, unlock_not_back: false }), false);
+    app.set_control(Ok(ControlStatus { fans, guard, unlock_not_back: false, ..ControlStatus::default() }), false);
     app
 }
 
@@ -321,7 +321,10 @@ fn a_tripped_guard_takes_the_status_line() {
 #[test]
 fn another_fan_app_is_named() {
     let mut app = app();
-    app.set_control(Ok(ControlStatus { fans: vec![], guard: None, unlock_not_back: false }), true);
+    app.set_control(
+        Ok(ControlStatus { fans: vec![], guard: None, unlock_not_back: false, ..ControlStatus::default() }),
+        true,
+    );
     assert_shows(&draw(&app, 160, 45), &["Macs Fan Control runs and may fight anemo"]);
 }
 
@@ -414,7 +417,10 @@ fn what_did_not_go_back_comes_before_a_notice() {
 /// `Ftst` has not gone back for as long as `since`.
 fn unlock_not_back(app: &mut App, since: Duration) {
     let t0 = Instant::now();
-    app.set_control(Ok(ControlStatus { fans: vec![], guard: None, unlock_not_back: true }), false);
+    app.set_control(
+        Ok(ControlStatus { fans: vec![], guard: None, unlock_not_back: true, ..ControlStatus::default() }),
+        false,
+    );
     app.watch_unlock(t0);
     app.watch_unlock(t0 + since);
 }
@@ -425,7 +431,10 @@ fn an_unlock_that_goes_back_a_moment_later_is_not_spoken_of() {
     // The controller looks again after a second.
     unlock_not_back(&mut app, Duration::from_millis(1500));
     assert_hides(&draw(&app, 140, 45), &["Ftst"]);
-    app.set_control(Ok(ControlStatus { fans: vec![], guard: None, unlock_not_back: false }), false);
+    app.set_control(
+        Ok(ControlStatus { fans: vec![], guard: None, unlock_not_back: false, ..ControlStatus::default() }),
+        false,
+    );
     app.watch_unlock(Instant::now() + Duration::from_secs(2));
     // The next one counts from its own start.
     unlock_not_back(&mut app, Duration::from_millis(1500));
@@ -1024,7 +1033,7 @@ fn a_stopped_fan_is_drawn_dim_throughout() {
 fn root_app() -> App {
     let mut app = app();
     let fans = vec![(0, FanControl::System), (1, FanControl::System)];
-    app.set_control(Ok(ControlStatus { fans, guard: None, unlock_not_back: false }), false);
+    app.set_control(Ok(ControlStatus { fans, guard: None, unlock_not_back: false, ..ControlStatus::default() }), false);
     app
 }
 
@@ -1290,7 +1299,7 @@ fn the_together_line_keeps_its_target_on_a_narrow_screen() {
     smc.set_u8("F1Md", 1);
     let mut app = app_from(smc, &[Duration::ZERO]);
     let fans = vec![(0, FanControl::Held { target: 2000.0 }), (1, FanControl::Held { target: 2000.0 })];
-    app.set_control(Ok(ControlStatus { fans, guard: None, unlock_not_back: false }), false);
+    app.set_control(Ok(ControlStatus { fans, guard: None, unlock_not_back: false, ..ControlStatus::default() }), false);
     let screen = draw(&app, 80, 24);
     let all = screen.lines().nth(usize::from(words_row(&app, Slides::All))).unwrap().to_owned();
     assert!(all.contains("→ 2,000"), "{all}");
@@ -1457,6 +1466,147 @@ fn each_fan_shows_mac_fixed_and_curve_with_the_one_it_runs_in_lit() {
     assert!(row.contains("→ 2,000"), "{row}");
 }
 
+/// Fan 0 held on a Mac that runs every fan or none, and fan 1 so; the fans read as they would.
+fn first_held(fan0: FanControl, fan1: FanControl) -> App {
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("Ftst", 1);
+    smc.set_u8("F0Md", 1);
+    smc.set_u8("F1Md", u8::from(matches!(fan1, FanControl::Following { .. })));
+    let mut app = app_from(smc, &[Duration::ZERO]);
+    let along = if fan1.owned() { vec![(1, 0)] } else { Vec::new() };
+    let fans = vec![(0, fan0), (1, fan1)];
+    app.set_control(Ok(ControlStatus { fans, along, unlocked: true, ..ControlStatus::default() }), false);
+    app
+}
+
+const HELD: FanControl = FanControl::Held { target: 2000.0 };
+const ALONG: FanControl = FanControl::Following { target: 1500.0 };
+
+/// The line under a fan's bar.
+fn modes_line(app: &App, slides: Slides, width: u16) -> String {
+    let screen = draw(app, width, 45);
+    let line = screen.lines().nth(usize::from(words_row(app, slides))).unwrap();
+    line.split(['│', '\u{2503}']).nth(1).unwrap().trim().to_owned()
+}
+
+#[test]
+fn a_fan_that_goes_along_says_with_which_and_is_not_the_macs() {
+    let badge = Theme::new(Depth::TrueColor).badge();
+    for icons in [Icons::NONE, Icons::NERD] {
+        for (width, words) in [
+            (140, "· with fan 0"),
+            (100, "· with fan 0"),
+            (80, if icons == Icons::NONE { "Curve  with fan 0" } else { "Curve  w/ fan 0" }),
+        ] {
+            let mut app = first_held(HELD, ALONG);
+            app.icons = icons;
+            let line = modes_line(&app, FAN1, width);
+            assert!(line.contains(words), "{width}: {line}");
+            let buffer = draw_buffer(&app, width, 45);
+            assert_eq!(word_on(&buffer, &app, FAN1, Mode::Curve).1.bg, badge.bg);
+            assert_ne!(word_on(&buffer, &app, FAN1, Mode::Mac).1.bg, badge.bg);
+            assert!(!modes_line(&app, FAN0, width).contains("with"), "the one asked for");
+        }
+        let mut taking = first_held(HELD, FanControl::Taking { target: 1500.0 });
+        taking.icons = icons;
+        assert!(modes_line(&taking, FAN1, 140).contains("· with fan 0"));
+    }
+}
+
+#[test]
+fn a_fan_nobody_runs_is_said_to_be_at_its_minimum() {
+    let failed = FanControl::Failed(ControlError::Timeout);
+    let badge = Theme::new(Depth::TrueColor).badge();
+    for (fan1, colour) in [(FanControl::System, Theme::manual as fn(&Theme) -> _), (failed, Theme::error)] {
+        let app = first_held(HELD, fan1);
+        for (width, words) in [(140, "· at its minimum"), (80, "at minimum")] {
+            let line = modes_line(&app, FAN1, width);
+            assert!(line.contains(words), "{width}: {line}");
+            let buffer = draw_buffer(&app, width, 45);
+            for mode in Mode::ALL {
+                assert_ne!(word_on(&buffer, &app, FAN1, mode).1.bg, badge.bg, "{mode:?} is not what it runs in");
+            }
+            let c = app.choices().into_iter().find(|c| c.slides == FAN1 && c.mode == Mode::Curve).unwrap();
+            let style = buffer.cell((c.area.right() + 3, c.area.y)).unwrap().style();
+            assert_eq!(style.fg, colour(&Theme::new(Depth::TrueColor)).fg);
+        }
+    }
+    // A view sees it too, whoever holds the other.
+    let mut view = first_held(HELD, FanControl::System);
+    view.set_control(Err(ReadOnly::View), false);
+    assert!(modes_line(&view, FAN1, 140).contains("at its minimum"));
+}
+
+#[test]
+fn a_fan_on_its_way_back_is_the_macs_unless_the_unlock_stays() {
+    let mut app = first_held(HELD, FanControl::System);
+    let status = ControlStatus { fans: vec![(1, FanControl::System)], unlock_not_back: true, ..Default::default() };
+    app.set_control(Ok(status), false);
+    app.watch_unlock(Instant::now());
+    assert!(!modes_line(&app, FAN1, 140).contains("minimum"));
+    app.watch_unlock(Instant::now() + UNLOCK_SAID_AFTER);
+    assert!(modes_line(&app, FAN1, 140).contains("at its minimum"));
+}
+
+#[test]
+fn the_strip_and_the_curve_page_say_with_which_fan_one_goes() {
+    let following = FanControl::Following { target: 2000.0 };
+    let mut app = first_held(following, ALONG);
+    app.advance_spin(Instant::now());
+    let first = " ⣷ Fan 0  1,349 rpm   Curve";
+    for page in ['2', '3'] {
+        press(&mut app, KeyCode::Char(page));
+        let strip = |app: &App, width| strip_lines(&draw(app, width, 24)).iter().map(|l| l.to_string()).collect();
+        let lines: Vec<String> = strip(&app, 80);
+        assert_eq!(lines, [first, " ⣷ Fan 1  1,495 rpm   Curve  · with fan 0"]);
+        // Narrower: which one goes first, then the speeds. How it runs is never cut.
+        let lines: Vec<String> = strip(&app, 41);
+        assert_eq!(lines, [first, " ⣷ Fan 1  1,495 rpm   Curve  · with fan 0"]);
+        for width in [40, 29] {
+            let lines: Vec<String> = strip(&app, width);
+            assert_eq!(lines, [first, " ⣷ Fan 1  1,495 rpm   Curve"], "{width}");
+        }
+        let lines: Vec<String> = strip(&app, 27);
+        assert_eq!(lines, [" ⣷ Fan 0  Curve", " ⣷ Fan 1  Curve"]);
+    }
+    press(&mut app, KeyCode::Char(']'));
+    assert_shows(&draw(&app, 140, 45), &["along with fan 0 · at 1,500 rpm"]);
+    let mut parked = first_held(HELD, FanControl::System);
+    parked.advance_spin(Instant::now());
+    press(&mut parked, KeyCode::Char('3'));
+    press(&mut parked, KeyCode::Char(']'));
+    assert_shows(&draw(&parked, 140, 45), &["Fan 1  1,495 rpm  at its minimum", "at its minimum · Enter follows it"]);
+}
+
+#[test]
+fn the_mouse_on_mac_explains_a_fan_that_goes_along_and_curve_asks_for_it() {
+    let mut app = first_held(HELD, ALONG);
+    draw(&app, 140, 45);
+    assert_eq!(click(&mut app, FAN1, Mode::Mac), Some(Request::Release { fan: 1 }));
+    draw(&app, 140, 45);
+    assert_shows(&draw(&app, 80, 45), &["fan 1 goes with fan 0: the Mac runs every fan or none · give fan 0 back too"]);
+    assert!(!app.curves.fan(1).follow);
+    assert!(matches!(click(&mut app, FAN1, Mode::Curve), Some(Request::Follow { fan: 1, .. })));
+    // The line of all of them: on a curve, but one of them only along with the other.
+    let mut app = first_held(FanControl::Following { target: 2000.0 }, ALONG);
+    let buffer = draw_buffer(&app, 140, 45);
+    let badge = Theme::new(Depth::TrueColor).badge();
+    assert_eq!(word_on(&buffer, &app, Slides::All, Mode::Curve).1.bg, badge.bg);
+    let all = click(&mut app, Slides::All, Mode::Curve);
+    assert!(matches!(&all, Some(Request::FollowAll { curves }) if curves.len() == 2), "{all:?}");
+    let mut app = first_held(HELD, ALONG);
+    assert!(modes_line(&app, Slides::All, 140).contains("mixed"));
+    assert_eq!(click(&mut app, Slides::All, Mode::Mac), Some(Request::ReleaseAll));
+    assert_eq!(app.notice, None);
+}
+
+/// A press on a mode word, let go there.
+fn click(app: &mut App, slides: Slides, mode: Mode) -> Option<Request> {
+    let c = app.choices().into_iter().find(|c| c.slides == slides && c.mode == mode).unwrap();
+    assert_eq!(app.on_mouse(down(c.area.x + 1, c.area.y)), None);
+    app.on_mouse(up(c.area.x + 1, c.area.y))
+}
+
 #[test]
 fn a_mode_word_is_a_button() {
     let mut app = root_app();
@@ -1495,7 +1645,12 @@ fn space_goes_round_mac_fixed_and_curve() {
     app.on_snapshot(sampler.sample(Instant::now()), 0);
     let status = |app: &mut App, fan0: FanControl| {
         app.set_control(
-            Ok(ControlStatus { fans: vec![(0, fan0), (1, FanControl::System)], guard: None, unlock_not_back: false }),
+            Ok(ControlStatus {
+                fans: vec![(0, fan0), (1, FanControl::System)],
+                guard: None,
+                unlock_not_back: false,
+                ..ControlStatus::default()
+            }),
             false,
         );
     };
@@ -1553,11 +1708,11 @@ fn the_together_line_lights_what_every_fan_runs_in_or_none() {
     assert!(lit(&app, Mode::Mac));
     // One fan on its way to Fixed: the line says so.
     let fans = vec![(0, FanControl::Taking { target: 2000.0 }), (1, FanControl::System)];
-    app.set_control(Ok(ControlStatus { fans, guard: None, unlock_not_back: false }), false);
+    app.set_control(Ok(ControlStatus { fans, guard: None, unlock_not_back: false, ..ControlStatus::default() }), false);
     assert!(row(&app).contains("mixed"), "{}", row(&app));
     assert!(!lit(&app, Mode::Mac) && !lit(&app, Mode::Fixed) && !lit(&app, Mode::Curve));
     let fans = vec![(0, FanControl::Taking { target: 2000.0 }), (1, FanControl::Taking { target: 2000.0 })];
-    app.set_control(Ok(ControlStatus { fans, guard: None, unlock_not_back: false }), false);
+    app.set_control(Ok(ControlStatus { fans, guard: None, unlock_not_back: false, ..ControlStatus::default() }), false);
     assert!(row(&app).contains("taking…"), "{}", row(&app));
 }
 
@@ -1641,7 +1796,12 @@ fn a_fan_held_elsewhere_is_not_said_to_be_anyones_in_particular() {
     let smc = FakeSmc::m3_pro();
     smc.set_u8("F0Md", 1);
     let mut app = app_from(smc, &[Duration::ZERO]);
-    let control = ControlStatus { fans: vec![(0, FanControl::System)], guard: None, unlock_not_back: false };
+    let control = ControlStatus {
+        fans: vec![(0, FanControl::System)],
+        guard: None,
+        unlock_not_back: false,
+        ..ControlStatus::default()
+    };
     for state in [Err(ReadOnly::View), Err(ReadOnly::OtherAnemo), Ok(control)] {
         let waiting = state == Err(ReadOnly::OtherAnemo);
         let running = match state {

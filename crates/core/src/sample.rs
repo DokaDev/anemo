@@ -9,7 +9,7 @@ mod tests;
 
 use std::time::{Duration, Instant};
 
-use crate::fan::{FanMode, FanReading};
+use crate::fan::{FTST, FanMode, FanReading};
 use crate::sensor::{self, Group};
 use crate::smc::{Key, KeyInfo, SmcError, SmcIo};
 use crate::value;
@@ -57,6 +57,7 @@ pub struct Sampler<S> {
     held: Vec<Option<Held>>,
     /// This Mac has CPU sensors, whether they read or not.
     has_cpu: bool,
+    ftst: Field,
 }
 
 impl<S: SmcIo> Sampler<S> {
@@ -83,7 +84,8 @@ impl<S: SmcIo> Sampler<S> {
         sensors.sort_by_key(|s| (s.group, s.key));
         let fans = (0..fan_count(&smc)?).map(|n| FanDef::find(&smc, n)).filter(|f| f.actual.is_some()).collect();
         let held = sensors.iter().map(|_| None).collect();
-        Ok(Sampler { smc, fans, sensors, held, has_cpu })
+        let ftst = smc.key_info(FTST).ok().map(|info| (FTST, info));
+        Ok(Sampler { smc, fans, sensors, held, has_cpu, ftst })
     }
 
     /// The SMC it reads, for whoever also writes to it on the same thread.
@@ -122,7 +124,8 @@ impl<S: SmcIo> Sampler<S> {
             sensors.push(SensorReading { key: def.key, group: def.group, celsius, stale });
         }
         let cpu = sensors.iter().any(|s| CPU.contains(&s.group) && s.celsius.is_some());
-        Snapshot { fans, sensors, cpu_lost: self.has_cpu && !cpu }
+        let unlocked = read_number(&self.smc, self.ftst) == Some(1.0);
+        Snapshot { fans, sensors, cpu_lost: self.has_cpu && !cpu, unlocked }
     }
 }
 
@@ -184,6 +187,8 @@ pub struct Snapshot {
     pub sensors: Vec<SensorReading>,
     /// This Mac has CPU sensors, and none reads a temperature.
     pub cpu_lost: bool,
+    /// `Ftst` is set: the system runs no fan, and one that nobody holds stays at its minimum.
+    pub unlocked: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

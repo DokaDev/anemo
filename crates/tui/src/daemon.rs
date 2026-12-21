@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anemo_core::control::{BlindPolicy, ControlError, ControlStatus, FanControl, GUARD_EVERY, Guard};
+use anemo_core::control::{BlindPolicy, ControlError, ControlStatus, FanControl, GUARD_EVERY, Guard, Request};
 use anemo_core::curve::Curve;
 use anemo_core::fan::FanMode;
 use anemo_core::sample::{Sampler, Snapshot, fan_count};
@@ -490,7 +490,7 @@ async fn go<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
         return End::Over { back: true };
     }
 
-    let mut wanted = if past.idled { Vec::new() } else { wanted(setup, log) };
+    let (mut wanted, others) = if past.idled { Default::default() } else { wanted(setup, log) };
     if !wanted.is_empty() && files.crashing(unix_now(), log) {
         log.say("it ended badly too often lately: no curve is followed until it is started anew");
         wanted.clear();
@@ -544,7 +544,7 @@ async fn go<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
     let device = Device::new(sampler, Some(control.with_blind(BlindPolicy::Release)), Some(lease));
     log.unhush();
     let from = Instant::now() + if std::mem::take(&mut past.was_stuck) { FIRST } else { Duration::ZERO };
-    let curves = Curves { wanted, from, until_back: !unread.is_empty() };
+    let curves = Curves { wanted, others, from, until_back: !unread.is_empty() };
     match follow(device, setup, curves, log, files, wake).await {
         // What was stuck is back.
         None if unread.is_empty() => {
@@ -596,25 +596,27 @@ async fn lease<S: SmcIo, F: Future<Output = &'static str>>(
     }
 }
 
-/// The curves to follow. Whatever is wrong with the file, there are none.
-fn wanted(setup: &Setup, log: &mut Log<'_>) -> Vec<(u8, Curve)> {
+/// The curves to follow, and those of the other fans, which they go by when they go along with one
+/// that is. Whatever is wrong with the file, there are none.
+fn wanted(setup: &Setup, log: &mut Log<'_>) -> (FanCurves, FanCurves) {
     let file = setup.curves.file();
     let curves = match setup.curves.read() {
         Ok(Some(curves)) => curves,
         Ok(None) => {
             log.say(format!("there is no {}: the fans stay with the Mac", file.display()));
-            return Vec::new();
+            return Default::default();
         }
         Err(why) => {
             log.say(format!("the curves are not used, and the fans stay with the Mac: {why}"));
-            return Vec::new();
+            return Default::default();
         }
     };
-    let wanted: Vec<_> = curves.fans.into_iter().filter(|(_, fan)| fan.follow).map(|(i, fan)| (i, fan.curve)).collect();
+    let (wanted, others): (Vec<_>, Vec<_>) = curves.fans.into_iter().partition(|(_, fan)| fan.follow);
     if wanted.is_empty() {
         log.say(format!("no curve in {} is to be followed: the fans stay with the Mac", file.display()));
     }
-    wanted
+    let curves = |fans: Vec<(u8, config::FanCurve)>| fans.into_iter().map(|(i, fan)| (i, fan.curve)).collect();
+    (curves(wanted), curves(others))
 }
 
 /// Nothing to follow, and no lease held: the signal is waited for, and a killed anemo's mark
@@ -686,9 +688,14 @@ impl Drop for Running {
     }
 }
 
+/// Fans by index, each with its curve.
+type FanCurves = Vec<(u8, Curve)>;
+
 /// What a session follows.
 struct Curves {
-    wanted: Vec<(u8, Curve)>,
+    wanted: FanCurves,
+    /// What the others go by when they go along with one of those.
+    others: FanCurves,
     /// From when.
     from: Instant,
     /// Only until what was stuck is back: then it is gone through anew, for a fan that did not read.
@@ -712,6 +719,9 @@ async fn follow<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
         Ok(started) => started,
         Err(e) => return Some(End::later(format!("cannot start the device thread: {e}"))),
     };
+    for (fan, curve) in curves.others {
+        let _ = running.commands.send(Command::Control(Request::Curve { fan, curve }));
+    }
     loop {
         let message = tokio::select! {
             woken = wake.next() => match woken {
@@ -767,7 +777,7 @@ impl Told {
         let mut news = false;
         for &(fan, state) in &status.fans {
             let manual = snapshot.fans.iter().any(|f| f.index == fan && f.mode == Some(FanMode::Manual));
-            let words = words(state, manual);
+            let words = words(state, manual, status.with(fan), status.unlocked);
             if self.fans.get(&fan).is_none_or(|last| *last != words) {
                 log.say(format!("fan {fan}: {words}"));
                 self.fans.insert(fan, words);
@@ -785,15 +795,18 @@ impl Told {
     }
 }
 
-/// How a fan runs, without its speed, which changes all the time.
-fn words(state: FanControl, manual: bool) -> String {
+/// How a fan runs, without its speed, which changes all the time. `along` is the fan it goes along
+/// with, when it does; while the Mac `runs_none`, one that nobody holds is not with it.
+fn words(state: FanControl, manual: bool, along: Option<u8>, runs_none: bool) -> String {
+    let along = along.map(|other| format!(", along with fan {other}")).unwrap_or_default();
+    let nobodys = if runs_none { AT_ITS_MINIMUM } else { WITH_THE_MAC };
     match state {
         state if manual && !state.owned() => ELSEWHERE.into(),
-        FanControl::System | FanControl::Failed(ControlError::Busy) => WITH_THE_MAC.into(),
-        FanControl::Taking { .. } => "being taken".into(),
-        FanControl::Held { .. } | FanControl::Following { .. } => "following its curve".into(),
+        FanControl::System | FanControl::Failed(ControlError::Busy) => nobodys.into(),
+        FanControl::Taking { .. } => format!("being taken{along}"),
+        FanControl::Held { .. } | FanControl::Following { .. } => format!("following its curve{along}"),
         FanControl::NotBack => "did not go back: set to its maximum, tried again every second".into(),
-        FanControl::Failed(e) => format!("{WITH_THE_MAC}: {}", control_error(e)),
+        FanControl::Failed(e) => format!("{nobodys}: {}", control_error(e)),
     }
 }
 
@@ -821,12 +834,14 @@ impl Status {
 
     /// The fans it has, or is taking or handing back.
     pub fn has(&self) -> Vec<u8> {
-        let its = |how: &str| how != ELSEWHERE && !how.starts_with(WITH_THE_MAC);
+        let its = |how: &str| how != ELSEWHERE && ![WITH_THE_MAC, AT_ITS_MINIMUM].iter().any(|w| how.starts_with(w));
         self.fans.iter().filter(|(_, how)| its(how)).filter_map(|(fan, _)| fan.parse().ok()).collect()
     }
 }
 
 const STATUS: &str = "status.toml";
+/// Not with the Mac, which runs no fan while one is held.
+const AT_ITS_MINIMUM: &str = "at its minimum, while another is held";
 const ELSEWHERE: &str = "held elsewhere, left alone";
 const WITH_THE_MAC: &str = "with the Mac";
 

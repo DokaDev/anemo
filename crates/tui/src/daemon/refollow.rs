@@ -72,7 +72,14 @@ impl Refollow {
         }
         let blind = self.was_blind;
         let manual = |index| snapshot.fans.iter().any(|f| f.index == index && f.mode == Some(FanMode::Manual));
-        self.fans.iter_mut().filter_map(|fan| fan.due(status.fan(fan.index)?, manual(fan.index), blind, now)).collect()
+        let due = |fan: &mut Fan| {
+            // Held along with another, it goes on by itself once that one is asked for no more.
+            if let (Some(FanControl::Following { .. }), Some(_)) = (status.fan(fan.index), status.with(fan.index)) {
+                return Some(fan.follow());
+            }
+            fan.due(status.fan(fan.index)?, manual(fan.index), blind, now)
+        };
+        self.fans.iter_mut().filter_map(due).collect()
     }
 }
 
@@ -118,6 +125,10 @@ impl Fan {
         }
         self.next = None;
         self.asked = Some(now);
-        Some(Request::Follow { fan: self.index, curve: self.curve.clone() })
+        Some(self.follow())
+    }
+
+    fn follow(&self) -> Request {
+        Request::Follow { fan: self.index, curve: self.curve.clone() }
     }
 }

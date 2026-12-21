@@ -1,7 +1,8 @@
 //! The fan strip at the top of the sensors and curve pages: a line for each fan, with a small
 //! drawing that turns as the overview's do, its name, its speed and how it runs, in the
 //! overview's words and colours. It is only to look at: no keys, nothing for the mouse. It gives
-//! way when the page needs the rows, or when a line would be cut (the speeds go first).
+//! way when the page needs the rows, or when a line would be cut (which fan another goes along with
+//! is left out first, then the speeds).
 //!
 //! ```text
 //!  ⣷ Fan 0  1,861 rpm   Fixed
@@ -32,9 +33,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot, nee
     if area.height < need.saturating_add(rows) {
         return area;
     }
-    let fitting = [true, false]
+    let fitting = [(true, true), (true, false), (false, false)]
         .into_iter()
-        .map(|speeds| fans.iter().map(|fan| line(fan, speeds, app)).collect::<Vec<_>>())
+        .map(|(speeds, company)| fans.iter().map(|fan| line(fan, speeds, company, app)).collect::<Vec<_>>())
         .find(|lines| lines.iter().all(|l| l.width() <= usize::from(area.width)));
     let Some(lines) = fitting else { return area };
     let [strip, page] = Layout::vertical([Constraint::Length(rows), Constraint::Min(0)]).areas(area);
@@ -48,7 +49,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot, nee
     page
 }
 
-fn line(fan: &FanReading, speed: bool, app: &App) -> Line<'static> {
+fn line(fan: &FanReading, speed: bool, company: bool, app: &App) -> Line<'static> {
     let theme = &app.theme;
     let drawing = if app.spin.turning(fan.index) {
         fan.fraction().map_or(theme.text(), |place| Style::new().fg(theme.fan_level(place)))
@@ -66,6 +67,6 @@ fn line(fan: &FanReading, speed: bool, app: &App) -> Line<'static> {
         spans.push(Span::styled(format!("{rpm:>6}"), theme.text().add_modifier(Modifier::BOLD)));
         spans.push(Span::styled(" rpm  ", theme.dim()));
     }
-    spans.extend(fans::mode_now(fan, app));
+    spans.extend(fans::mode_now(fan, company, app));
     Line::from(spans)
 }

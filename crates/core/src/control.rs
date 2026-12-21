@@ -23,8 +23,9 @@
 //!   owns goes to its maximum and stays there until the user lowers it after it cools (with
 //!   [`BlindPolicy::Release`], when none can be read it goes back to the system instead);
 //! - while `Ftst` is set the system runs no fan, and the firmware keeps one nobody holds at its
-//!   minimum: when the guard acts then, it takes those too, but for another program's, and hands
-//!   them back once it lets go;
+//!   minimum. So the fans are held all or none then: with one that was asked for, the others go
+//!   along on their own curves ([`ControlStatus::along`]), but for another program's, and they go
+//!   back with the last one that was asked for;
 //! - the unlock is written only when the fan's mode reads 3, the firmware holding it; any other
 //!   refusal is not answered with a write to `Ftst`;
 //! - a fan another program takes while anemo waits for it is left to that one, with no write;
@@ -48,8 +49,8 @@ mod tests;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use crate::curve::{self, Curve};
-use crate::fan::FanMode;
+use crate::curve::{self, Curve, Preset};
+use crate::fan::{FTST, FanMode};
 use crate::sample::Snapshot;
 use crate::smc::{Key, KeyInfo, SmcError, SmcIo};
 use crate::value;
@@ -66,6 +67,10 @@ pub const RETAKE_EVERY: Duration = Duration::from_secs(5);
 /// How many retakes within [`RETAKE_WINDOW`] before anemo lets the system have the fan.
 pub const MAX_RETAKES: usize = 3;
 pub const RETAKE_WINDOW: Duration = Duration::from_secs(120);
+/// How long before a fan that could not be taken along with another is tried again; twice that each
+/// time after, up to [`ALONG_LONGEST`]. When it is hot the guard does not wait for that.
+pub const ALONG_AGAIN: Duration = Duration::from_secs(60);
+pub const ALONG_LONGEST: Duration = Duration::from_secs(30 * 60);
 /// How often a fan that did not go back is tried again.
 pub const NOT_BACK_RETRY: Duration = Duration::from_secs(1);
 /// After anemo hands a fan (or `Ftst`) back, how long it makes sure it stays back, reading it
@@ -93,8 +98,6 @@ pub const CURVE_EASE_RPM_PER_S: f64 = 50.0;
 pub const CURVE_MIN_CHANGE: f64 = 25.0;
 /// A fan range beyond this is a misread.
 const MAX_PLAUSIBLE_RPM: f64 = 20_000.0;
-
-const FTST: Key = Key::from_static("Ftst");
 
 /// What anemo does with a fan.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -198,14 +201,17 @@ pub enum Request {
     FixAll,
     /// Have each fan listed follow its curve: the fans together.
     FollowAll { curves: Vec<(u8, Curve)> },
-    /// Hand fan `fan` back to the system.
+    /// What curve fan `fan` is to follow when it goes along with another. It takes no fan.
+    Curve { fan: u8, curve: Curve },
+    /// Hand fan `fan` back to the system. While the system runs none, because of another that was
+    /// asked for, it goes along with that one instead.
     Release { fan: u8 },
     /// Hand every fan back to the system.
     ReleaseAll,
 }
 
 /// The state of control, for the UI.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ControlStatus {
     /// Each controllable fan by index.
     pub fans: Vec<(u8, FanControl)>,
@@ -213,11 +219,22 @@ pub struct ControlStatus {
     pub guard: Option<Guard>,
     /// anemo set `Ftst` and could not write it back yet: it keeps trying.
     pub unlock_not_back: bool,
+    /// The fans nobody asked for, which anemo holds because the system runs none while it holds
+    /// another: each with that one.
+    pub along: Vec<(u8, u8)>,
+    /// `Ftst` is set, by anemo or another program, and not on its way back: the system runs no fan,
+    /// and one that nobody holds stays at its minimum.
+    pub unlocked: bool,
 }
 
 impl ControlStatus {
     pub fn fan(&self, index: u8) -> Option<FanControl> {
         self.fans.iter().find(|(i, _)| *i == index).map(|(_, c)| *c)
+    }
+
+    /// The fan that the one of this index goes along with, when it does.
+    pub fn with(&self, index: u8) -> Option<u8> {
+        self.along.iter().find(|(i, _)| *i == index).map(|(_, other)| *other)
     }
 }
 
@@ -230,8 +247,7 @@ struct Slot {
     min: f64,
     max: f64,
     state: FanControl,
-    /// It was asked for. One that is held without that is so only along with one that was
-    /// ([`Slot::along`]).
+    /// It was asked for, the last time anemo took it: what counts is [`Slot::asked_for`].
     chosen: bool,
     /// The speed it turned at in the last sample.
     actual: Option<f64>,
@@ -245,6 +261,10 @@ struct Slot {
     retakes: Vec<Instant>,
     /// The curve it follows, when it does.
     curve: Option<Curve>,
+    /// The curve it is to follow when it goes along with another.
+    own: Curve,
+    /// How long after it failed it is tried again, when it is to go along with another.
+    along_wait: Duration,
     /// When its curve target was last worked out, for easing down.
     curve_at: Instant,
     /// The eased curve target, unrounded: easing builds up below the written target until a
@@ -264,6 +284,10 @@ impl Slot {
     /// anemo holds it, or is taking it: unlike one that would not go back, it is not on its way out.
     fn kept(&self) -> bool {
         self.state.target().is_some()
+    }
+
+    fn asked_for(&self) -> bool {
+        self.kept() && self.chosen
     }
 
     /// Held only along with a fan that was asked for.
@@ -286,9 +310,18 @@ impl Slot {
                 .is_ok_and(|t| at(t, 0.0) || at(t, self.min) || self.written.is_some_and(|w| at(t, w)))
     }
 
+    /// It follows this curve, or is being taken to.
+    fn follows(&self, curve: &Curve) -> bool {
+        let held = matches!(self.state, FanControl::Held { .. });
+        self.kept() && !held && self.curve.as_ref() == Some(curve)
+    }
+
     /// It is not anemo's, for this reason.
     fn fail(&mut self, why: ControlError) {
-        (self.state, self.curve, self.chosen) = (FanControl::Failed(why), None, false);
+        (self.state, self.curve) = (FanControl::Failed(why), None);
+        if why != ControlError::Busy {
+            self.along_wait = (self.along_wait * 2).clamp(ALONG_AGAIN, ALONG_LONGEST);
+        }
     }
 
     fn clamp(&self, rpm: f64) -> f64 {
@@ -334,6 +367,8 @@ pub struct Controller {
     left: Vec<Key>,
     /// When handing those back was last tried.
     left_last_try: Instant,
+    /// [`ControlStatus::unlocked`], as last looked at.
+    runs_none: bool,
 }
 
 impl Controller {
@@ -389,6 +424,8 @@ impl Controller {
                     unlocking: false,
                     retakes: Vec::new(),
                     curve: None,
+                    own: Preset::Balanced.curve(),
+                    along_wait: Duration::ZERO,
                     curve_at: now,
                     eased: 0.0,
                     handed_back: None,
@@ -416,6 +453,7 @@ impl Controller {
             ftst_reclaimed: false,
             left: Vec::new(),
             left_last_try: now,
+            runs_none: false,
         }
     }
 
@@ -435,7 +473,17 @@ impl Controller {
                 .collect(),
             guard: self.guard,
             unlock_not_back: (self.unlocked && !self.owns_any()) || self.left.contains(&FTST),
+            along: self.along(),
+            unlocked: self.runs_none,
         }
+    }
+
+    /// Each fan that goes along, with the one it does.
+    fn along(&self) -> Vec<(u8, u8)> {
+        let asked = self.slots.iter().find(|s| s.asked_for());
+        let other = asked.or_else(|| self.slots.iter().find(|s| s.state == FanControl::NotBack));
+        let along = self.slots.iter().filter(|s| s.along());
+        other.map(|other| along.map(|s| (s.index, other.index)).collect()).unwrap_or_default()
     }
 
     /// Whether a fan is being taken or handed back, or the unlock: the caller should
@@ -509,15 +557,26 @@ impl Controller {
                     self.follow(smc, fan, curve, now);
                 }
             }
-            Request::Release { fan } => {
-                self.stop_following(fan);
+            Request::Curve { fan, curve } => {
                 if let Some(i) = self.slots.iter().position(|s| s.index == fan) {
-                    self.release(smc, i, false);
+                    self.slots[i].own = curve;
+                    if self.slots[i].along() {
+                        self.go_along(smc, i);
+                    }
+                }
+            }
+            Request::Release { fan } => {
+                if let Some(i) = self.slots.iter().position(|s| s.index == fan) {
+                    let other = self.slots.iter().any(|s| s.asked_for() && s.index != fan);
+                    if other && self.slots[i].kept() && self.unlock_on(smc) {
+                        self.go_along(smc, i);
+                    } else {
+                        self.release(smc, i, false);
+                    }
                 }
             }
             Request::ReleaseAll => {
                 for i in 0..self.slots.len() {
-                    self.slots[i].curve = None;
                     self.release(smc, i, false);
                 }
             }
@@ -619,16 +678,55 @@ impl Controller {
         self.settle(smc, Some(now));
     }
 
-    /// Hands back the fans held only along with others, once the guard they were taken for lets
-    /// go, or once anemo has no other: none that was asked for, and none that did not go back.
+    /// Every fan or none: while `Ftst` is set and one is held that was asked for, takes the others
+    /// along. Hands those back once none is held any more that was asked for; while the guard acts,
+    /// once none is left that did not go back either.
     fn keep_together<S: SmcIo>(&mut self, smc: &S) {
+        let unlocked = self.unlock_on(smc);
+        let asked = self.slots.iter().any(Slot::asked_for);
         let others = !self.left.is_empty() || self.slots.iter().any(|s| s.state.owned() && !s.along());
-        if self.guard.is_some() && others {
+        for i in 0..self.slots.len() {
+            let slot = &mut self.slots[i];
+            if asked {
+                let since_try = self.now.saturating_duration_since(slot.last_try);
+                let due = match slot.state {
+                    FanControl::System => true,
+                    FanControl::Failed(_) => since_try >= slot.along_wait,
+                    _ => false,
+                };
+                // One that reads manual is another program's.
+                if due && unlocked && self.hottest.is_some() && read_u8(smc, slot.mode) != Ok(1) {
+                    self.go_along(smc, i);
+                }
+            } else {
+                slot.along_wait = Duration::ZERO;
+                if slot.along() && !(self.guard.is_some() && others) {
+                    self.release(smc, i, false);
+                }
+            }
+        }
+        self.runs_none = unlocked && (!self.unlocked || self.owns_any());
+    }
+
+    /// Has fan `i`, which nobody asks for, or not any more, follow its own curve along with one
+    /// that was asked for: at its maximum while the guard acts.
+    fn go_along<S: SmcIo>(&mut self, smc: &S, i: usize) {
+        let slot = &mut self.slots[i];
+        slot.chosen = false;
+        if slot.follows(&slot.own) {
             return;
         }
-        for i in 0..self.slots.len() {
-            if self.slots[i].along() {
-                self.release(smc, i, false);
+        slot.curve = Some(slot.own.clone());
+        slot.curve_at = self.now;
+        let max = slot.max.floor();
+        let rpm = if self.guard.is_some() { max } else { slot.curve_rpm(self.smoothed).unwrap_or(max) };
+        match slot.state {
+            FanControl::Held { .. } | FanControl::Following { .. } => self.hold_at(smc, i, rpm),
+            FanControl::Taking { .. } => slot.state = FanControl::Taking { target: rpm },
+            FanControl::NotBack => {}
+            FanControl::System | FanControl::Failed(_) => {
+                slot.retakes.clear();
+                self.take(smc, i, rpm, self.now, true);
             }
         }
     }
@@ -689,7 +787,7 @@ impl Controller {
         let slot = &mut self.slots[i];
         // While the guard acts, fans stay at their maximum.
         let rpm = if self.guard.is_some() { slot.max.floor() } else { slot.clamp(rpm) };
-        slot.chosen = slot.state != FanControl::NotBack;
+        slot.chosen = true;
         match slot.state {
             FanControl::Held { .. } | FanControl::Following { .. } => self.hold_at(smc, i, rpm),
             FanControl::Taking { .. } => slot.state = FanControl::Taking { target: rpm },
@@ -808,12 +906,17 @@ impl Controller {
         }
     }
 
-    /// The fan goes back to a fixed target (or to the system) rather than its curve.
     /// Has `fan` follow `curve`. A new curve takes effect at once, up or down, but not past the
-    /// guard; without a temperature to read it, the fan goes to its maximum.
+    /// guard; without a temperature to read it, the fan goes to its maximum. One that follows it
+    /// already, if only along with another, goes on as it was.
     fn follow<S: SmcIo>(&mut self, smc: &S, fan: u8, curve: Curve, now: Instant) {
         let Some(i) = self.slots.iter().position(|s| s.index == fan) else { return };
         let slot = &mut self.slots[i];
+        slot.own = curve.clone();
+        if slot.follows(&curve) {
+            slot.chosen = true;
+            return;
+        }
         slot.curve = Some(curve);
         slot.curve_at = now;
         let rpm = slot.curve_rpm(self.smoothed).unwrap_or(slot.max.floor());
@@ -890,7 +993,7 @@ impl Controller {
     /// stall the device thread; `wait` (the last hand-back) waits up to about 2 s.
     fn release<S: SmcIo>(&mut self, smc: &S, i: usize, wait: bool) -> bool {
         let slot = &mut self.slots[i];
-        slot.chosen = false;
+        slot.curve = None;
         match slot.state {
             FanControl::Held { .. }
             | FanControl::Following { .. }
@@ -901,7 +1004,6 @@ impl Controller {
                     if quick { release_once(smc, slot.mode, &[0, 3]) } else { release_field(smc, slot.mode, &[0, 3]) };
                 if tried.is_ok() {
                     self.slots[i].state = FanControl::System;
-                    self.slots[i].curve = None;
                     self.slots[i].handed_back = Some(self.now);
                     true
                 } else {
@@ -964,7 +1066,7 @@ impl Controller {
                     FanControl::System | FanControl::Failed(_)
                         if parked && read_u8(smc, self.slots[i].mode) != Ok(1) =>
                     {
-                        self.take(smc, i, max, self.now, true)
+                        self.go_along(smc, i)
                     }
                     _ => {}
                 }

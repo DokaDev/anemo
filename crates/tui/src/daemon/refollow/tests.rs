@@ -32,7 +32,8 @@ impl Rig {
     }
 
     fn tell(&mut self, state: FanControl, snapshot: &Snapshot) -> bool {
-        let status = ControlStatus { fans: vec![(0, state)], guard: None, unlock_not_back: false };
+        let status =
+            ControlStatus { fans: vec![(0, state)], guard: None, unlock_not_back: false, ..ControlStatus::default() };
         let due = self.refollow.due(&status, snapshot, self.start + Duration::from_secs(self.at));
         assert!(due.iter().all(|r| matches!(r, Request::Follow { fan: 0, .. })));
         !due.is_empty()
@@ -68,6 +69,21 @@ fn it_asks_at_once_as_it_starts_and_not_again_while_the_fan_follows() {
     assert_eq!(r.asks(FanControl::System, 1), [0]);
     assert!(r.asks(FanControl::Taking { target: 2000.0 }, 10).is_empty());
     assert!(r.asks(FOLLOWING, 10_000).is_empty());
+}
+
+#[test]
+fn a_fan_of_its_own_that_goes_along_with_another_is_asked_for_at_once() {
+    let mut r = Rig::new();
+    let mut asks = |state, along: Vec<(u8, u8)>| {
+        let status = ControlStatus { fans: vec![(0, state)], along, unlocked: true, ..ControlStatus::default() };
+        !r.refollow.due(&status, &r.sees, r.start).is_empty()
+    };
+    // It was refused, and another took it along since.
+    asks(FanControl::System, vec![]);
+    assert!(!asks(TAKEN_BACK, vec![]), "it waits");
+    assert!(!asks(FanControl::Taking { target: 2000.0 }, vec![(0, 1)]));
+    assert!(asks(FOLLOWING, vec![(0, 1)]), "so that it is kept when the other goes");
+    assert!(!asks(FOLLOWING, vec![]));
 }
 
 #[test]

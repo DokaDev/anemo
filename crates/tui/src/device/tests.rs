@@ -245,6 +245,30 @@ impl SmcIo for Watched {
 }
 
 #[test]
+fn a_curve_to_go_by_marks_no_fan_as_held() {
+    let place = Place::new();
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let lease = place.take(&smc).unwrap();
+    let mut sampler = Sampler::discover(smc.clone()).unwrap();
+    let now = Instant::now();
+    let control = Controller::new(&smc, &sampler.sample(now), now).unwrap();
+    // Nothing can be marked: a request that takes a fan is refused then.
+    fs::create_dir_all(place.0.join("anemo").join("owned.partial").join("x")).unwrap();
+    let (commands, rx) = mpsc::channel();
+    let (out, mut messages) = tokio::sync::mpsc::channel(64);
+    let device = Device::new(sampler, Some(control), Some(lease));
+    let handle = thread::spawn(move || device.run(Duration::from_secs(10), rx, out));
+    let curve = anemo_core::curve::Preset::Cool.curve();
+    commands.send(Command::Control(Request::Curve { fan: 1, curve })).unwrap();
+    assert!(matches!(messages.blocking_recv(), Some(Message::Control(_))));
+    assert!(matches!(messages.blocking_recv(), Some(Message::Fans(_))));
+    commands.send(Command::Control(Request::Hold { fan: 1, rpm: 2000.0 })).unwrap();
+    assert!(matches!(messages.blocking_recv(), Some(Message::Refused(_))));
+    drop(commands);
+    assert!(handle.join().unwrap() && smc.writes().is_empty());
+}
+
+#[test]
 fn a_kill_at_any_step_is_recovered_by_the_next_anemo() {
     let place = Place::new();
     let smc = FakeSmc::m3_pro();
@@ -276,7 +300,8 @@ fn a_kill_at_any_step_is_recovered_by_the_next_anemo() {
     assert_eq!(last, first);
     assert!(left[1..left.len() - 1].iter().all(|l| l.marker), "no write without the marker: {left:?}");
     left.dedup();
-    for held in [[Some(1), Some(3), Some(1)], [Some(1); 3], [Some(0), Some(1), Some(1)], [Some(3), Some(3), Some(1)]] {
+    // The firmware lets go of fan 1 first, taken along with the one asked for.
+    for held in [[Some(3), Some(1), Some(1)], [Some(1); 3], [Some(0), Some(1), Some(1)], [Some(3), Some(3), Some(1)]] {
         assert!(left.iter().any(|l| l.modes == held), "a kill with {held:?} is among them: {left:?}");
     }
     for l in left {

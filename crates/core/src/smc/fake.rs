@@ -18,13 +18,15 @@ struct State {
     /// Writes fail as from a process without root.
     read_only: bool,
     /// Mode writes (`F{n}Md=1`) fail with [`RESULT_LOCKED`] until `Ftst=1` is written and this
-    /// many more of them have been tried.
+    /// many more of them have been tried for the fan.
     locked: Option<u32>,
-    tries_since_unlock: u32,
+    tries_since_unlock: BTreeMap<Key, u32>,
     /// Once `Ftst` is 0 again the fans read 0, and refuse, until [`FakeSmc::reclaim`].
     reclaims_late: bool,
     /// Writes to these keys fail with this result byte.
     refused: BTreeMap<Key, u8>,
+    /// How many did.
+    refusals: BTreeMap<Key, usize>,
     /// Writes to these keys land only after this many more reads of the key: until then reads
     /// still show the value before them, as the real SMC can just after a write.
     lag: BTreeMap<Key, u32>,
@@ -85,7 +87,7 @@ impl FakeSmc {
     }
 
     /// The firmware holds the fans, as on chips where it does: every fan's mode reads 3, mode
-    /// writes need the `Ftst` unlock and then `tries` more attempts, and writing `Ftst` back to
+    /// writes need the `Ftst` unlock and then `tries` more attempts for each, and writing `Ftst` back to
     /// 0 puts every fan in automatic mode back to 3.
     pub fn lock_manual(&self, tries: u32) {
         let mut state = self.state();
@@ -113,6 +115,11 @@ impl FakeSmc {
     /// Writes to `name` go through again.
     pub fn allow(&self, name: &str) {
         self.state().refused.remove(&key(name));
+    }
+
+    /// How many writes to `name` failed because of [`refuse`](Self::refuse).
+    pub fn refused_writes(&self, name: &str) -> usize {
+        self.state().refusals.get(&key(name)).copied().unwrap_or_default()
     }
 
     /// From now on a write to `name` is answered at once but lands only after `reads` more
@@ -198,8 +205,9 @@ impl SmcIo for FakeSmc {
         if state.read_only {
             return Err(SmcError::Kern(KERN_NOT_PRIVILEGED));
         }
-        if let Some(result) = state.refused.get(&key) {
-            return Err(SmcError::Result(*result));
+        if let Some(result) = state.refused.get(&key).copied() {
+            *state.refusals.entry(key).or_default() += 1;
+            return Err(SmcError::Result(result));
         }
         let Some((ty, current)) = state.keys.get(&key).cloned() else {
             return Err(SmcError::Result(RESULT_NO_KEY));
@@ -213,8 +221,9 @@ impl SmcIo for FakeSmc {
             if !unlocked {
                 return Err(SmcError::Result(RESULT_LOCKED));
             }
-            state.tries_since_unlock += 1;
-            if state.tries_since_unlock <= tries {
+            let tried = state.tries_since_unlock.entry(key).or_default();
+            *tried = tried.saturating_add(1);
+            if *tried <= tries {
                 return Err(SmcError::Result(RESULT_LOCKED));
             }
         }
@@ -260,7 +269,7 @@ impl State {
     fn apply(&mut self, key: Key, ty: Key, bytes: &[u8]) {
         let ftst = key == Key::from_static("Ftst");
         if ftst && bytes == [1] {
-            self.tries_since_unlock = 0;
+            self.tries_since_unlock.clear();
         }
         self.keys.insert(key, (ty, bytes.to_vec()));
         if ftst && bytes == [0] && self.locked.is_some() && !self.reclaims_late {

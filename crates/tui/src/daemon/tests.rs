@@ -4,6 +4,7 @@ use std::process::{Command as Process, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
+use anemo_core::curve::Preset;
 use anemo_core::smc::fake::FakeSmc;
 use anemo_core::smc::{Key, KeyInfo};
 
@@ -161,6 +162,99 @@ fn fans_an_anemo_handed_back_just_now_are_taken_once_the_system_has_them_again()
     );
     assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
     assert!(!log.contains("refused"), "no fan is left for a minute: {log}");
+}
+
+/// A Mac that runs every fan or none, with only fan 0's curve to be followed: the other's is `other`.
+fn one_followed(name: &str, other: Preset) -> (Scratch, Arc<FakeSmc>) {
+    let s = Scratch::new(name);
+    let mut curves = Curves::default();
+    curves.fan_mut(0).follow = true;
+    curves.fan_mut(1).curve = other.curve();
+    setup(&s.0).curves.write(&curves).unwrap();
+    let smc = FakeSmc::m3_pro();
+    smc.lock_manual(1);
+    (s, Arc::new(smc))
+}
+
+/// Every fan with the firmware again.
+const LOCKED: [Option<u8>; 3] = [Some(3), Some(3), Some(0)];
+const ALONG: &str = "fan 1: following its curve, along with fan 0";
+
+#[test]
+fn with_one_curve_to_follow_the_other_fan_goes_along_on_its_own_and_back_with_it() {
+    let mut targets = Vec::new();
+    for other in [Preset::Quiet, Preset::Cool] {
+        let (s, smc) = one_followed(&format!("along-{other:?}"), other);
+        let file = fs::read(setup(&s.0).curves.file()).unwrap();
+        let mut status = String::new();
+        let (code, log) = s.run(
+            || Ok(smc.clone()),
+            |log| {
+                status = fs::read_to_string(s.run_dir("status.toml")).unwrap_or_default();
+                let both = log.contains(ALONG) && log.contains("fan 0: following its curve\n");
+                if both {
+                    targets.push(smc.flt_of("F1Tg").unwrap());
+                }
+                both && status.contains("along with fan 0")
+            },
+        );
+        assert_eq!((code, modes(&smc)), (0, LOCKED), "{log}");
+        assert!(!log.contains("fan 1: at its minimum\n") && !s.run_dir("owned").exists(), "{log}");
+        assert_eq!(fs::read(setup(&s.0).curves.file()).unwrap(), file, "nothing of it is saved");
+        let status: Status = toml::from_str(&status).unwrap();
+        assert_eq!(status.has(), [0, 1]);
+    }
+    assert!(targets[0] < *targets.last().unwrap(), "each on the curve in the file: {targets:?}");
+}
+
+#[test]
+fn it_steps_aside_with_a_fan_that_goes_along_and_a_killed_anemos_is_handed_back() {
+    let (s, smc) = one_followed("along-aside", Preset::Balanced);
+    let mut anemo = None;
+    let mut done = false;
+    let (code, log) = s.run(
+        || Ok(smc.clone()),
+        |log| {
+            if anemo.is_none() && log.contains(ALONG) {
+                let (smc, top) = (smc.clone(), s.0.clone());
+                anemo = Some(an_anemo(&s, move |held| {
+                    assert_eq!(modes(&smc), LOCKED, "handed back by the time it answers");
+                    let setup = setup(&top);
+                    let mut lease = Lease::acquire(&setup.lease_dir, setup.owner, setup.boot).unwrap();
+                    // It takes both the same way, and is killed: its mark stays.
+                    lease.mark().unwrap();
+                    for key in ["F0Md", "F1Md", "Ftst"] {
+                        smc.set_u8(key, 1);
+                    }
+                    drop(lease);
+                    drop(held);
+                }));
+            }
+            done |= anemo.as_ref().is_some_and(JoinHandle::is_finished);
+            done && log.matches(ALONG).count() == 2
+        },
+    );
+    anemo.unwrap().join().unwrap();
+    assert!(log.contains("a killed anemo left its mark: handing the fans back first"), "{log}");
+    assert_eq!((code, modes(&smc)), (0, LOCKED), "{log}");
+}
+
+#[test]
+fn a_fan_nobody_runs_is_not_said_to_be_with_the_mac_nor_the_daemons() {
+    let (s, smc) = one_followed("along-refused", Preset::Balanced);
+    smc.set_u8("F1Md", 0);
+    smc.refuse("F1Md", 0x86);
+    let mut status = String::new();
+    let (code, log) = s.run(
+        || Ok(smc.clone()),
+        |log| {
+            status = fs::read_to_string(s.run_dir("status.toml")).unwrap_or_default();
+            log.contains("fan 0: following") && status.contains("at its minimum")
+        },
+    );
+    assert_eq!(code, 0, "{log}");
+    assert!(log.contains("fan 1: at its minimum, while another is held: the SMC refused (SMC result 0x86)"), "{log}");
+    assert_eq!(toml::from_str::<Status>(&status).unwrap().has(), [0]);
 }
 
 #[test]

@@ -52,6 +52,11 @@ Each fan runs one of three ways, shown under its bar with the one it runs in lit
 - **Curve**: anemo has it follow the curve you draw on the curve page, and does so again as it
   starts.
 
+On some Macs, the M3 Pro among them, macOS runs every fan or none. There the other fans go along
+with one you set to Fixed or Curve: each follows its own curve, Balanced if you drew none, and says
+`Curve · with fan 0`. They go back to the Mac when that one does; until then, setting one of them to
+Mac changes nothing. None of this is saved: set such a fan to Fixed or Curve to have it so for itself.
+
 Click a word with the mouse (pressed and let go on it), or press space to go round them
 (not with `--view`). A fan another app holds, or
 another anemo, says `held elsewhere` instead. The line below the fans, All, does the same for every fan at once.
@@ -64,7 +69,7 @@ another anemo, says `held elsewhere` instead. The line below the fans, All, does
 | `space` | overview: Mac, Fixed or Curve, in turn |
 | `+` `-`, `PgUp` `PgDn` | Fixed, 100 or 500 rpm faster or slower |
 | `x` | Fixed at its maximum |
-| `a`, `A` | Mac for it, or for every fan |
+| `a`, `A` | Mac for it (see above where macOS runs every fan or none), or for every fan |
 | `m` | mouse on or off (on at start; off, the terminal selects text) |
 | mouse | overview: drag a fan's bar to hold it where the pointer is (a press alone does nothing); All's bar moves them together. The wheel scrolls as the arrow keys do, except on the curve page |
 | `c` | the selected fan's curve |
@@ -96,8 +101,10 @@ The SMC enforces nothing, so anemo does:
   none of the Mac's CPU sensors reads, anemo counts that as no temperature, even if the GPU's
   do. While there is no temperature, no fan is newly taken.
 - On Macs whose firmware holds the fans itself, such as the M3 Pro, holding one means unlocking them
-  all, and macOS then runs none: a fan nobody holds stays at its minimum. When it gets that hot,
-  anemo takes that one to its maximum too, until it cools.
+  all, and macOS then runs none: a fan nobody holds stays at its minimum. So anemo holds the others
+  along with it, and hands them all back together. One it cannot get says `at its minimum`; it is
+  tried again, later each time, and at once when it gets as hot as above. Another app's is left
+  alone until that lets go of it.
 - While anemo holds a fan, the guard looks every second, whatever `--interval` is.
 - A held fan the system took back (after sleep) is taken again 5 seconds later, at most three
   times in two minutes; then the system keeps it.
