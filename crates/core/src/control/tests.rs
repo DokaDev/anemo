@@ -566,6 +566,66 @@ fn a_fan_asked_for_just_after_it_was_handed_back_is_waited_for() {
 }
 
 #[test]
+fn a_fan_the_system_is_about_to_take_back_is_not_run_for_a_moment_before_that() {
+    let mut r = rig(FakeSmc::m3_pro());
+    r.smc.lock_manual(0);
+    r.smc.reclaim_late();
+    r.request(hold(0, 2000.0), 0);
+    r.step(100);
+    assert_eq!(modes(&r), [Some(1); 3]);
+    // As the SMC does, it says of the unlock for a moment that it is still on.
+    r.smc.lag_writes("Ftst", 3);
+    r.request(Request::Release { fan: 0 }, 1000);
+    // Until the system has it, it would take a mode write, and then take the fan back.
+    r.smc.lock_manual(0);
+    r.smc.set_u8("F0Md", 0);
+    r.smc.set_u8("F1Md", 0);
+    let before = r.written().len();
+    r.request(hold(0, 2500.0), 1700);
+    let taken = |r: &Rig| r.written()[before..].iter().any(|w| w.ends_with("Md=1"));
+    for ms in [1800, 2400, 3000, 3900] {
+        assert_eq!((r.fan(0), r.fan(1)), (FanControl::Taking { target: 2500.0 }, FanControl::System), "at {ms} ms");
+        r.step(ms);
+    }
+    assert!(!taken(&r), "{:?}", r.written());
+    r.smc.land_writes();
+    r.smc.allow_writes_at_once("Ftst");
+    r.smc.reclaim();
+    r.step(4000);
+    assert_eq!(r.smc.u8_of("Ftst"), Some(1), "at once when the system has it");
+    r.step(4100);
+    assert_eq!(modes(&r), [Some(1); 3]);
+}
+
+#[test]
+fn a_fan_the_system_does_not_take_back_is_taken_after_a_few_seconds() {
+    // Warm, the system runs its fans at mode 0, and lets one go for the asking.
+    let warm = |then: Option<u64>| {
+        let mut r = rig(FakeSmc::m3_pro());
+        let then = then.map(|ms| r.at(ms));
+        r.control = Controller::new(&*r.smc, &r.sampler.sample(r.t0), r.t0).unwrap().relocked_at(then);
+        r
+    };
+    let mut r = warm(Some(0));
+    r.request(hold(0, 2000.0), 1000);
+    r.step(3900);
+    assert!(r.smc.writes().is_empty());
+    r.step(4000);
+    assert_eq!((r.fan(0), modes(&r)), (held(2000.0), [Some(1), Some(0), Some(0)]), "with no unlock");
+    // Long after the unlock, or without one, nothing is waited for.
+    for then in [Some(0), None] {
+        let mut r = warm(then);
+        r.request(hold(0, 2000.0), 4000);
+        assert_eq!(r.fan(0), held(2000.0), "{then:?}");
+    }
+    let mut r = rig(FakeSmc::m3_pro());
+    r.request(hold(0, 2000.0), 0);
+    r.request(Request::Release { fan: 0 }, 1000);
+    r.request(hold(0, 2500.0), 1100);
+    assert_eq!(r.fan(0), held(2500.0), "no unlock was needed here");
+}
+
+#[test]
 fn the_wait_for_the_system_is_not_taken_off_the_unlock() {
     let mut r = just_handed_back(u32::MAX);
     r.request(hold(0, 3000.0), 0);

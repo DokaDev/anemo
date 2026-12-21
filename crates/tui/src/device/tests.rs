@@ -269,6 +269,32 @@ fn a_curve_to_go_by_marks_no_fan_as_held() {
 }
 
 #[test]
+fn an_anemo_that_ends_leaves_word_of_the_unlock_it_wrote_back_and_only_of_that() {
+    for locks in [true, false] {
+        let place = Place::new();
+        let smc = FakeSmc::m3_pro();
+        if locks {
+            smc.lock_manual(0);
+        }
+        let smc = Arc::new(smc);
+        let lease = place.take(&smc).unwrap();
+        let mut sampler = Sampler::discover(smc.clone()).unwrap();
+        let now = Instant::now();
+        let control = Controller::new(&smc, &sampler.sample(now), now).unwrap();
+        let (commands, rx) = mpsc::channel();
+        let (out, mut messages) = tokio::sync::mpsc::channel(64);
+        let device = Device::new(sampler, Some(control), Some(lease));
+        let handle = thread::spawn(move || device.run(Duration::from_millis(50), rx, out));
+        commands.send(Command::Control(Request::Hold { fan: 0, rpm: 3000.0 })).unwrap();
+        wait_for(&mut messages, 0, FanControl::Held { target: 3000.0 });
+        commands.send(Command::Quit).unwrap();
+        assert!(handle.join().unwrap());
+        let said = fs::read_to_string(place.0.join("anemo").join("control.lock")).unwrap();
+        assert_eq!(!said.is_empty(), locks, "{said:?}");
+    }
+}
+
+#[test]
 fn a_kill_at_any_step_is_recovered_by_the_next_anemo() {
     let place = Place::new();
     let smc = FakeSmc::m3_pro();

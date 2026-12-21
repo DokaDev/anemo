@@ -245,6 +245,9 @@ impl<S: SmcIo> Device<S> {
     fn hand_back(&mut self) -> bool {
         let Some(control) = &mut self.control else { return true };
         let back = control.release_all(self.sampler.smc());
+        if let (Some(then), Some(lease)) = (control.relocked(Instant::now()), &self.lease) {
+            lease.note_relocked(then.elapsed());
+        }
         if back && let Some(lease) = &mut self.lease {
             // A marker that stays only has the next anemo hand the fans back once more.
             let _ = lease.clear();
