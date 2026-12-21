@@ -106,7 +106,7 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
             format!(" {}fan {fan} did not go back · {} if it stays", icons.alert(), if_it_stays(app)),
             theme.error(),
         )
-    } else if control.is_some_and(|c| c.unlock_not_back) {
+    } else if app.unlock_stays {
         Line::styled(
             format!(" {}Ftst did not go back · {} if it stays", icons.alert(), if_it_stays(app)),
             theme.error(),

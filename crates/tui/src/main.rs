@@ -753,6 +753,7 @@ async fn event_loop(
         edits.hand_on(app, files, Instant::now());
         others.look(app, Instant::now(), look_who_else);
         app.advance_spin(Instant::now());
+        app.watch_unlock(Instant::now());
         if let Err(e) = terminal.draw(|frame| ui::render(frame, app)) {
             break Err(e);
         }

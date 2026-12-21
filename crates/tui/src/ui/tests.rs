@@ -13,7 +13,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Color;
 
 use super::render;
-use crate::app::{App, MOUSE_OFF, MOUSE_ON, Other, Page, ReadOnly};
+use crate::app::{App, MOUSE_OFF, MOUSE_ON, Other, Page, ReadOnly, UNLOCK_SAID_AFTER};
 use crate::icons::Icons;
 use crate::mode::Mode;
 use crate::slider::Slides;
@@ -407,8 +407,29 @@ fn what_did_not_go_back_comes_before_a_notice() {
     assert_shows(&screen, &["fan 0 did not go back"]);
     assert_hides(&screen, &["an old word"]);
     let mut unlock = with_control(self::app(), vec![(0, FanControl::System)], None);
-    unlock.set_control(Ok(ControlStatus { fans: vec![], guard: None, unlock_not_back: true }), false);
+    unlock_not_back(&mut unlock, UNLOCK_SAID_AFTER);
     assert_shows(&draw(&unlock, 140, 45), &["Ftst did not go back · anemo --restore if it stays"]);
+}
+
+/// `Ftst` has not gone back for as long as `since`.
+fn unlock_not_back(app: &mut App, since: Duration) {
+    let t0 = Instant::now();
+    app.set_control(Ok(ControlStatus { fans: vec![], guard: None, unlock_not_back: true }), false);
+    app.watch_unlock(t0);
+    app.watch_unlock(t0 + since);
+}
+
+#[test]
+fn an_unlock_that_goes_back_a_moment_later_is_not_spoken_of() {
+    let mut app = app();
+    // The controller looks again after a second.
+    unlock_not_back(&mut app, Duration::from_millis(1500));
+    assert_hides(&draw(&app, 140, 45), &["Ftst"]);
+    app.set_control(Ok(ControlStatus { fans: vec![], guard: None, unlock_not_back: false }), false);
+    app.watch_unlock(Instant::now() + Duration::from_secs(2));
+    // The next one counts from its own start.
+    unlock_not_back(&mut app, Duration::from_millis(1500));
+    assert_hides(&draw(&app, 140, 45), &["Ftst"]);
 }
 
 #[test]
@@ -1660,7 +1681,7 @@ fn where_a_daemon_is_installed_the_words_do_not_send_to_restore() {
     }
     let mut stuck = with_control(app(), vec![(0, FanControl::NotBack)], None);
     let mut unlock = app();
-    unlock.set_control(Ok(ControlStatus { fans: vec![], guard: None, unlock_not_back: true }), false);
+    unlock_not_back(&mut unlock, UNLOCK_SAID_AFTER);
     for app in [&mut stuck, &mut unlock] {
         app.daemon = true;
         app.help = true;

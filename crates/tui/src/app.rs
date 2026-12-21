@@ -61,6 +61,9 @@ pub const MOUSE_OFF: &str = "mouse off: the terminal selects text · m to drag t
 
 /// How far back the histories go.
 pub const HISTORY_SPAN: Duration = Duration::from_secs(600);
+/// How long `Ftst` must not have gone back before it is said. A read just after the write can still
+/// show the value before it, and the next look is a second later: that is no trouble yet.
+pub const UNLOCK_SAID_AFTER: Duration = Duration::from_secs(3);
 /// The time windows the charts show, cycled with `w`.
 pub const WINDOWS: [Duration; 3] = [Duration::from_secs(60), Duration::from_secs(300), Duration::from_secs(600)];
 
@@ -110,6 +113,9 @@ pub struct App {
     pub quit: bool,
     /// The state of fan control, or why anemo only reads.
     control: Result<ControlStatus, ReadOnly>,
+    /// Since when `Ftst` has not gone back, and whether that is long enough to say so.
+    unlock_since: Option<Instant>,
+    pub unlock_stays: bool,
     /// Another fan app runs, and may fight anemo over the fans.
     pub other_app: bool,
     /// The fan the fan keys act on, by its place among the snapshot's fans.
@@ -177,6 +183,8 @@ impl App {
             help: false,
             quit: false,
             control: Err(ReadOnly::View),
+            unlock_since: None,
+            unlock_stays: false,
             other_app: false,
             selected: 0,
             notice: None,
@@ -362,6 +370,16 @@ impl App {
     /// How far back the charts reach.
     pub fn window(&self) -> Duration {
         WINDOWS[self.window]
+    }
+
+    /// Sees how long `Ftst` has not gone back.
+    pub fn watch_unlock(&mut self, now: Instant) {
+        if self.control().is_some_and(|c| c.unlock_not_back) {
+            let since = *self.unlock_since.get_or_insert(now);
+            self.unlock_stays = now.saturating_duration_since(since) >= UNLOCK_SAID_AFTER;
+        } else {
+            (self.unlock_since, self.unlock_stays) = (None, false);
+        }
     }
 
     /// Turns the fans' drawings by the time since the last frame.
