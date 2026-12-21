@@ -1627,9 +1627,13 @@ fn a_fan_held_elsewhere_is_not_said_to_be_anyones_in_particular() {
     let control = ControlStatus { fans: vec![(0, FanControl::System)], guard: None, unlock_not_back: false };
     for state in [Err(ReadOnly::View), Err(ReadOnly::OtherAnemo), Ok(control)] {
         let waiting = state == Err(ReadOnly::OtherAnemo);
+        let running = match state {
+            Ok(_) => "fan 0 held elsewhere · by another app, or anemo 0.2.0 if it runs",
+            Err(_) => "fan 0 held elsewhere · another anemo runs and may hold it",
+        };
         app.set_control(state, false);
         for (other, words) in [
-            (Some(true), "fan 0 held elsewhere · another anemo runs and may hold it"),
+            (Some(true), running),
             (Some(false), "fan 0 held elsewhere · killed anemo? anemo --restore"),
             (None, "fan 0 held elsewhere: by another app or anemo"),
         ] {

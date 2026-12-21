@@ -768,11 +768,12 @@ impl App {
         }
         match request {
             Request::Release { fan } if self.is_held_elsewhere(fan) => {
-                self.notice = Some(elsewhere_words(fan, self.other_anemo));
+                self.notice = Some(elsewhere_words(fan, self.other_anemo, self.read_only().is_none()));
                 return None;
             }
             Request::ReleaseAll | Request::HoldAll { .. } | Request::StepAll { .. } | Request::FixAll => {
-                self.notice = self.held_elsewhere().map(|fan| elsewhere_words(fan, self.other_anemo));
+                self.notice =
+                    self.held_elsewhere().map(|fan| elsewhere_words(fan, self.other_anemo, self.read_only().is_none()));
             }
             _ => {}
         }
@@ -861,9 +862,11 @@ pub fn control_error(e: ControlError) -> String {
 
 /// What to say about a fan that reads manual though this anemo does not hold it. Who does cannot
 /// be read; whether another anemo runs can (`other`), and only when none does is handing the fan
-/// back advice.
-pub fn elsewhere_words(fan: u8, other: Option<bool>) -> String {
+/// back advice. While this one controls the fans (`in_control`) it has the lock, so another that
+/// runs only waits for it, unless it is 0.2.0, which knows no lock.
+pub fn elsewhere_words(fan: u8, other: Option<bool>, in_control: bool) -> String {
     let who = match other {
+        Some(true) if in_control => " · by another app, or anemo 0.2.0 if it runs",
         Some(true) => " · another anemo runs and may hold it",
         Some(false) => " · killed anemo? anemo --restore",
         None => ": by another app or anemo",

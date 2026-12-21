@@ -123,7 +123,7 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     } else if let Some(fan) = app.held_elsewhere() {
         let words = match app.read_only().filter(|why| *why == ReadOnly::OtherAnemo) {
             Some(why) => format!(" {}{}", icons.read_only(), why.words()),
-            None => format!(" {}", elsewhere_words(fan, app.other_anemo)),
+            None => format!(" {}", elsewhere_words(fan, app.other_anemo, app.read_only().is_none())),
         };
         Line::styled(words, theme.manual())
     } else if let (Page::Curve, Some(problem)) = (app.page, &app.curves_problem) {
