@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use anemo_core::smc::{SmcError, SmcIo};
 
 use super::aside::{self, Asked};
-use super::{Status, logfile};
+use super::{LINGER_EVERY, LINGER_LOOKS, Status, logfile};
 use crate::config::Curves;
 use crate::lease::{self, Lease, Refused};
 use crate::system_curves::{self, Place};
@@ -437,7 +437,17 @@ pub fn hand_back<S: SmcIo>(
     }
     let still = "a fan may be held still: run anemo --restore, or restart the Mac";
     let smc = open().map_err(|e| format!("{}; {still}", crate::describe(&e)))?;
-    match Lease::take(&smc, &places.lease_dir, places.owner, boot, |_| {}) {
+    // The lock of one just killed can be held a moment longer, as `none_left` has it.
+    let take = || Lease::take(&smc, &places.lease_dir, places.owner, boot.clone(), |_| {});
+    let mut taken = take();
+    for _ in 1..LINGER_LOOKS {
+        if !matches!(taken, Err(Refused::Busy)) {
+            break;
+        }
+        sleep(LINGER_EVERY);
+        taken = take();
+    }
+    match taken {
         Ok(taken) if taken.stuck.is_empty() => Ok(Back::Returned),
         Ok(taken) => {
             let keys: Vec<String> = taken.stuck.iter().map(|(key, e)| format!("{key} ({e})")).collect();

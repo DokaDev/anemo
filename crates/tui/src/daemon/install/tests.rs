@@ -638,3 +638,22 @@ fn a_daemon_that_may_be_there_still_with_the_fans_is_not_taken_for_an_anemo() {
     assert_eq!(mac.uninstall(&smc()).0, Vec::<String>::new());
     drop(lease);
 }
+
+#[test]
+fn the_fans_of_an_anemo_that_dies_just_then_are_handed_back() {
+    let mac = Mac::new("dies");
+    mac.install("1.0.0").unwrap();
+    let mut lease = mac.acquire().unwrap();
+    lease.mark().unwrap();
+    let smc = smc();
+    smc.set_u8("F0Md", 1);
+    // Its lock is held a moment longer.
+    let child = thread::spawn(move || {
+        sleep(LINGER_EVERY * 3 / 2);
+        drop(lease);
+    });
+    let (wrong, said) = mac.uninstall(&smc);
+    child.join().unwrap();
+    assert!(wrong.is_empty() && said.contains("handed back, and read so"), "{wrong:?} {said}");
+    assert_eq!(smc.u8_of("F0Md"), Some(0));
+}
