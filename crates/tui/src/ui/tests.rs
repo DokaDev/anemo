@@ -315,7 +315,7 @@ fn a_tripped_guard_takes_the_status_line() {
     let app = with_control(app(), vec![(0, FanControl::Held { target: 5349.0 })], Some(Guard::Hot(96.5)));
     assert_shows(&draw(&app, 160, 45), &["96.5° reached: fans at max until below 90.0° · a/A give them back"]);
     let blind = with_control(self::app(), vec![(0, FanControl::Held { target: 5349.0 })], Some(Guard::Blind));
-    assert_shows(&draw(&blind, 160, 45), &["no CPU/GPU temperature: fans at max until below 90.0°"]);
+    assert_shows(&draw(&blind, 160, 45), &["no CPU temperature reads: fans at max until below 90.0°"]);
 }
 
 #[test]

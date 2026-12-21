@@ -1353,9 +1353,9 @@ fn a_hot_gpu_still_trips_the_guard_at_once_while_the_cpu_does_not_read() {
 }
 
 #[test]
-fn a_mac_whose_cpu_sensors_never_read_goes_by_its_gpus() {
-    let smc = smc_at(60.0);
-    cpu_gone(&smc);
+fn a_mac_without_cpu_sensors_goes_by_its_gpus() {
+    let smc = smc_at(40.0);
+    CPU_KEYS.iter().for_each(|k| smc.remove(k));
     let mut r = rig(smc);
     r.request(on_ramp(0), 0);
     for s in 1..10 {
@@ -1375,4 +1375,48 @@ fn a_gpu_that_stops_reading_is_not_missed_while_the_cpu_reads() {
         r.tick(s * 1000);
     }
     assert_eq!((r.fan(0), r.control.status().guard), (following(ramp_rpm(60.0)), None));
+}
+
+#[test]
+fn cpu_sensors_that_are_silent_from_the_start_are_missed_too() {
+    let smc = smc_at(60.0);
+    cpu_gone(&smc);
+    let mut sampler = Sampler::discover(Arc::new(smc)).unwrap();
+    let now = Instant::now();
+    let snapshot = sampler.sample(now);
+    assert!(snapshot.cpu_lost);
+    assert!(Controller::new(sampler.smc(), &snapshot, now).is_none(), "the GPU alone guards nothing");
+    // Nor does the SMC telling nothing of them make it a Mac without.
+    let smc = smc_at(40.0);
+    CPU_KEYS[1..].iter().for_each(|k| smc.remove(k));
+    let mut sampler = Sampler::discover(Silent(smc, Key::from_static(CPU_KEYS[0]))).unwrap();
+    assert!(sampler.sample(now).cpu_lost);
+}
+
+#[test]
+fn at_a_short_interval_a_blink_of_the_sensors_is_let_pass() {
+    // The first silent sample, and how long after it the guard acts.
+    for (interval, acts) in [(250, 750), (500, 1000), (1000, 1000), (990, 990)] {
+        let mut r = rig_at(60.0);
+        r.request(hold(0, 1400.0), 0);
+        blind(&r);
+        let mut at = 1000;
+        while r.control.status().guard.is_none() {
+            r.tick(at);
+            at += interval;
+        }
+        assert_eq!(at - interval - 1000, acts, "every {interval} ms");
+    }
+    // Each blink is counted for itself.
+    let mut r = rig_at(60.0);
+    r.request(hold(0, 1400.0), 0);
+    for s in 0..40 {
+        if s % 4 == 3 {
+            r.smc.set_flt("Tp0a", 60.0);
+        } else {
+            blind(&r);
+        }
+        r.tick(1000 + s * 250);
+        assert_eq!(r.control.status().guard, None);
+    }
 }

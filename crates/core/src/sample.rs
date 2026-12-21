@@ -55,8 +55,8 @@ pub struct Sampler<S> {
     fans: Vec<FanDef>,
     sensors: Vec<SensorDef>,
     held: Vec<Option<Held>>,
-    /// A CPU sensor has read a temperature.
-    cpu_seen: bool,
+    /// This Mac has CPU sensors, whether they read or not.
+    has_cpu: bool,
 }
 
 impl<S: SmcIo> Sampler<S> {
@@ -67,18 +67,23 @@ impl<S: SmcIo> Sampler<S> {
     pub fn discover(smc: S) -> Result<Sampler<S>, SmcError> {
         let count = smc.key_count()?;
         let mut sensors = Vec::new();
+        let mut has_cpu = false;
         for index in 0..count {
             let Ok(key) = smc.key_at(index) else { continue };
             let Some(group) = sensor::classify(key) else { continue };
-            let Ok(info) = smc.key_info(key) else { continue };
-            if value::is_numeric(info.ty, info.size) {
+            let info = smc.key_info(key);
+            // One the SMC does not tell about now is a sensor all the same.
+            has_cpu |= CPU.contains(&group) && info.as_ref().map_or(true, |i| value::is_numeric(i.ty, i.size));
+            if let Ok(info) = info
+                && value::is_numeric(info.ty, info.size)
+            {
                 sensors.push(SensorDef { key, group, info });
             }
         }
         sensors.sort_by_key(|s| (s.group, s.key));
         let fans = (0..fan_count(&smc)?).map(|n| FanDef::find(&smc, n)).filter(|f| f.actual.is_some()).collect();
         let held = sensors.iter().map(|_| None).collect();
-        Ok(Sampler { smc, fans, sensors, held, cpu_seen: false })
+        Ok(Sampler { smc, fans, sensors, held, has_cpu })
     }
 
     /// The SMC it reads, for whoever also writes to it on the same thread.
@@ -117,8 +122,7 @@ impl<S: SmcIo> Sampler<S> {
             sensors.push(SensorReading { key: def.key, group: def.group, celsius, stale });
         }
         let cpu = sensors.iter().any(|s| CPU.contains(&s.group) && s.celsius.is_some());
-        self.cpu_seen |= cpu;
-        Snapshot { fans, sensors, cpu_lost: self.cpu_seen && !cpu }
+        Snapshot { fans, sensors, cpu_lost: self.has_cpu && !cpu }
     }
 }
 
@@ -178,7 +182,7 @@ pub struct Snapshot {
     pub fans: Vec<FanReading>,
     /// In group order, then by key.
     pub sensors: Vec<SensorReading>,
-    /// No CPU sensor reads a temperature, though one has before.
+    /// This Mac has CPU sensors, and none reads a temperature.
     pub cpu_lost: bool,
 }
 
@@ -217,15 +221,15 @@ impl Snapshot {
     /// The hottest CPU or GPU sensor, which fans are controlled by. A parked (stale) sensor still
     /// reads a temperature, so it counts here, unlike in the group figures.
     ///
-    /// `None` when none reads, and when the CPU's all stopped reading: what is left, the GPU's,
-    /// may be cool while the CPU is not. A Mac whose CPU sensors never read goes by its GPU's. The
+    /// `None` when none reads, and when it has CPU sensors but none of them does: what is left, the
+    /// GPU's, may be cool while the CPU is not. A Mac without CPU sensors goes by its GPU's. The
     /// GPU's stopping is not the same: it can be off while the CPU never is, and then its heat is
     /// not missed.
     pub fn hottest(&self) -> Option<f64> {
         if self.cpu_lost { None } else { self.hottest_that_reads() }
     }
 
-    /// The hottest CPU or GPU sensor of those that read, even when the CPU's stopped: enough to
+    /// The hottest CPU or GPU sensor of those that read, even when none of the CPU's does: enough to
     /// know that it is hot, not that it is cool.
     pub(crate) fn hottest_that_reads(&self) -> Option<f64> {
         let watched = |s: &&SensorReading| CPU.contains(&s.group) || s.group == Group::Gpu;

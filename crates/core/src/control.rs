@@ -16,8 +16,8 @@
 //! - targets are clamped to the fan's own minimum and maximum (never below, never 0);
 //! - a fan whose mode reads manual when anemo did not set it belongs to someone else: not taken;
 //! - when the hottest CPU or GPU sensor, smoothed over a few seconds, reaches [`GUARD_CELSIUS`],
-//!   or a single reading reaches [`GUARD_SPIKE_CELSIUS`], or none can be read (nor when the CPU's
-//!   all stopped reading, whatever the GPU's say: [`Snapshot::hottest`]), every fan anemo
+//!   or a single reading reaches [`GUARD_SPIKE_CELSIUS`], or none can be read (nor when none
+//!   of the CPU's does, whatever the GPU's say: [`Snapshot::hottest`]), every fan anemo
 //!   owns goes to its maximum and stays there until the user lowers it after it cools (with
 //!   [`BlindPolicy::Release`], when none can be read it goes back to the system instead);
 //! - the unlock is written only when the fan's mode reads 3, the firmware holding it; any other
@@ -75,6 +75,9 @@ pub const GUARD_HYSTERESIS: f64 = 5.0;
 pub const GUARD_EVERY: Duration = Duration::from_secs(1);
 /// Samples in a row with no CPU or GPU temperature before the guard acts ([`BlindPolicy`]).
 const BLIND_SAMPLES: u32 = 2;
+/// And how long since the first of them: at a short interval two samples are but a blink. Less
+/// than [`GUARD_EVERY`], so there the second sample still is enough, a little early too.
+const BLIND_FOR: Duration = Duration::from_millis(750);
 /// How fast a fan on a curve may slow down, rpm per second.
 pub const CURVE_EASE_RPM_PER_S: f64 = 50.0;
 /// A curve's target is written only when it moves at least this much, rpm.
@@ -284,6 +287,8 @@ pub struct Controller {
     blind_policy: BlindPolicy,
     /// Samples in a row without a CPU or GPU temperature.
     blind: u32,
+    /// When the first of those was.
+    blind_since: Instant,
     /// The hottest CPU or GPU sensor in the last sample, for the guard.
     hottest: Option<f64>,
     /// That, smoothed over time, for curves and the guard.
@@ -370,6 +375,7 @@ impl Controller {
             guard: None,
             blind_policy: BlindPolicy::default(),
             blind: 0,
+            blind_since: now,
             hottest,
             smoothed: hottest,
             smoothed_at: now,
@@ -848,11 +854,15 @@ impl Controller {
     fn guard<S: SmcIo>(&mut self, smc: &S, spike: Option<f64>) {
         let (raw, smoothed) = (self.hottest, self.smoothed);
         self.blind = if raw.is_some() { 0 } else { self.blind + 1 };
+        if self.blind <= 1 {
+            self.blind_since = self.now;
+        }
+        let blind_for = self.now.saturating_duration_since(self.blind_since);
         let spike = spike.filter(|r| *r >= GUARD_SPIKE_CELSIUS);
         let trip = match (raw, smoothed) {
             _ if spike.is_some() => spike.map(Guard::Hot),
             (Some(_), Some(s)) if s >= GUARD_CELSIUS => Some(Guard::Hot(s)),
-            (None, _) if self.blind >= BLIND_SAMPLES => Some(Guard::Blind),
+            (None, _) if self.blind >= BLIND_SAMPLES && blind_for >= BLIND_FOR => Some(Guard::Blind),
             _ => None,
         };
         if !self.owns_any() {

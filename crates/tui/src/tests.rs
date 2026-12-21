@@ -222,3 +222,23 @@ fn another_anemo_is_looked_for_only_while_a_fan_is_held_elsewhere() {
 fn the_daemon_without_root_ends_and_asks_for_nothing() {
     assert_eq!(format!("{:?}", super::daemon(false)), format!("{:?}", std::process::ExitCode::from(2)));
 }
+
+#[test]
+fn cpu_sensors_silent_for_a_moment_as_it_starts_are_let_pass() {
+    let cpu = ["Tp0a", "Tp0b", "Tp0c", "Te05", "Te0H"];
+    for comes_back in [true, false] {
+        let smc = Arc::new(FakeSmc::m3_pro());
+        smc.set_u8("FNum", 0);
+        cpu.iter().for_each(|k| smc.set_flt(k, -3.1));
+        let mut sampler = Sampler::discover(smc.clone()).unwrap();
+        let later = std::thread::spawn(move || {
+            std::thread::sleep(super::FIRST_AGAIN * 3 / 2);
+            if comes_back {
+                smc.set_flt("Tp0a", 60.0);
+            }
+        });
+        let (_, control, _) = start(&mut sampler, Ok(()), |_| panic!("no fans"));
+        later.join().unwrap();
+        assert_eq!(control.err(), if comes_back { None } else { Some(ReadOnly::NoGuard) });
+    }
+}

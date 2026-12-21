@@ -35,7 +35,7 @@ pub enum ReadOnly {
     View,
     /// This Mac has no fans, so it runs without root.
     NoFans,
-    /// No CPU or GPU temperature reads, so nothing could guard a held fan.
+    /// No CPU temperature reads (nor a GPU one, on a Mac without CPU sensors), so nothing could guard a held fan.
     NoGuard,
     /// Another anemo has the control lease.
     OtherAnemo,
@@ -48,7 +48,7 @@ impl ReadOnly {
         match self {
             ReadOnly::View => "read-only: started with --view · start anemo without it to control the fans",
             ReadOnly::NoFans => "read-only: this Mac has no fans to control",
-            ReadOnly::NoGuard => "read-only: no CPU or GPU temperature reads to guard a held fan with",
+            ReadOnly::NoGuard => "read-only: no CPU temperature reads to guard a held fan with",
             ReadOnly::OtherAnemo => "read-only: another anemo controls the fans · this one can once it ends",
             ReadOnly::NoLease => "read-only: /var/run/anemo cannot be used · quit to see why",
         }
@@ -855,7 +855,7 @@ pub fn control_error(e: ControlError) -> String {
         ControlError::Busy => "another program holds it".into(),
         ControlError::Timeout => "the firmware kept it".into(),
         ControlError::TakenBack => "the system kept taking it back".into(),
-        ControlError::Blind => "no CPU/GPU temperature".into(),
+        ControlError::Blind => "no CPU temperature reads".into(),
         ControlError::Refused(e) => format!("the SMC refused ({e})"),
     }
 }
