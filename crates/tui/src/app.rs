@@ -35,6 +35,10 @@ pub enum ReadOnly {
     NotRoot,
     /// No CPU or GPU temperature reads, so nothing could guard a held fan.
     NoGuard,
+    /// Another anemo has the control lease.
+    OtherAnemo,
+    /// The control lease cannot be taken (its folder or files; `main` says why).
+    NoLease,
 }
 
 impl ReadOnly {
@@ -42,6 +46,8 @@ impl ReadOnly {
         match self {
             ReadOnly::NotRoot => "read-only: start anemo with sudo to control the fans",
             ReadOnly::NoGuard => "read-only: no CPU or GPU temperature reads to guard a held fan with",
+            ReadOnly::OtherAnemo => "read-only: another anemo controls the fans · this one can once it ends",
+            ReadOnly::NoLease => "read-only: /var/run/anemo cannot be used · quit to see why",
         }
     }
 }
@@ -253,6 +259,14 @@ impl App {
                 }
             }
             Message::Control(control) => self.on_control(control),
+            Message::Refused(why) => self.notice = Some(why),
+            Message::ReadOnly(why) => {
+                // A notice from before may give the old reason.
+                if self.read_only() != Some(why) {
+                    self.notice = None;
+                }
+                self.control = Err(why);
+            }
             Message::Fans(fans) => {
                 if let Some(snapshot) = &mut self.snapshot {
                     snapshot.fans = fans;
@@ -265,6 +279,9 @@ impl App {
     /// say in full: why a fan was not held, and that a fan held at its minimum no longer
     /// speeds up with heat.
     fn on_control(&mut self, new: ControlStatus) {
+        if self.read_only().is_some_and(|why| why != ReadOnly::NotRoot) {
+            self.notice = Some("the other anemo ended: this one controls the fans now".into());
+        }
         if let Ok(old) = &self.control {
             for &(index, state) in &new.fans {
                 let was = old.fan(index);

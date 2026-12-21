@@ -33,7 +33,7 @@ use ratatui::widgets::{Block, BorderType, Paragraph};
 
 use anemo_core::control::{FanControl, GUARD_CELSIUS, GUARD_HYSTERESIS, Guard};
 
-use crate::app::{App, Page, elsewhere_words};
+use crate::app::{App, Page, ReadOnly, elsewhere_words};
 use crate::format;
 use crate::theme::Theme;
 
@@ -124,7 +124,11 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     } else if let Some(notice) = &app.notice {
         Line::styled(format!(" {notice}"), theme.manual())
     } else if let Some(fan) = app.held_elsewhere() {
-        Line::styled(format!(" {}", elsewhere_words(fan)), theme.manual())
+        let words = match app.read_only().filter(|why| *why == ReadOnly::OtherAnemo) {
+            Some(why) => format!(" {}{}", icons.read_only(), why.words()),
+            None => format!(" {}", elsewhere_words(fan)),
+        };
+        Line::styled(words, theme.manual())
     } else if let (Page::Curve, Some(problem)) = (app.page, &app.curves_problem) {
         Line::styled(format!(" {problem}"), theme.manual())
     } else if app.page == Page::Curve {

@@ -295,6 +295,10 @@ pub struct Controller {
     ftst_back: Option<Instant>,
     /// The recheck made `Ftst` anemo's again; writing it back then starts no new recheck.
     ftst_reclaimed: bool,
+    /// Keys a killed anemo left held that no slot stands for (its range does not read now, say).
+    left: Vec<Key>,
+    /// When handing those back was last tried.
+    left_last_try: Instant,
 }
 
 impl Controller {
@@ -302,6 +306,28 @@ impl Controller {
     /// range. `None` when no CPU or GPU temperature reads, since the guard could not watch.
     pub fn new<S: SmcIo>(smc: &S, snapshot: &Snapshot, now: Instant) -> Option<Controller> {
         hottest_guarded(snapshot)?;
+        Some(Controller::build(smc, snapshot, now))
+    }
+
+    /// The controller for when a killed anemo left the `stuck` keys held and
+    /// [`hand_back_everything`] could not hand them back: they are anemo's from the start, as
+    /// [`FanControl::NotBack`], so they are set to their maximum and retried like any other. It
+    /// needs no temperature: the fans are on their way back, and at their maximum meanwhile.
+    pub fn recovering<S: SmcIo>(smc: &S, snapshot: &Snapshot, now: Instant, stuck: &[Key]) -> Controller {
+        let mut control = Controller::build(smc, snapshot, now);
+        for &key in stuck {
+            if let Some(i) = control.slots.iter().position(|s| s.mode.0 == key) {
+                control.slots[i].state = control.not_back(smc, i);
+            } else if key == FTST && control.ftst.is_some() {
+                control.unlocked = true;
+            } else {
+                control.left.push(key);
+            }
+        }
+        control
+    }
+
+    fn build<S: SmcIo>(smc: &S, snapshot: &Snapshot, now: Instant) -> Controller {
         // A key of the type and size anemo writes, else none.
         let field = |index: u8, name: &str, ty: Key, size: u32| {
             let key = Key::fan(index, name)?;
@@ -336,7 +362,7 @@ impl Controller {
             .collect();
         let ftst = smc.key_info(FTST).ok().filter(|i| i.ty == value::UI8 && i.size == 1);
         let hottest = hottest_guarded(snapshot);
-        Some(Controller {
+        Controller {
             slots,
             ftst,
             unlocked: false,
@@ -350,7 +376,9 @@ impl Controller {
             now,
             ftst_back: None,
             ftst_reclaimed: false,
-        })
+            left: Vec::new(),
+            left_last_try: now,
+        }
     }
 
     /// The same controller, doing `policy` when no CPU or GPU sensor can be read.
@@ -361,9 +389,14 @@ impl Controller {
 
     pub fn status(&self) -> ControlStatus {
         ControlStatus {
-            fans: self.slots.iter().map(|s| (s.index, s.state)).collect(),
+            fans: self
+                .slots
+                .iter()
+                .map(|s| (s.index, s.state))
+                .chain(self.left.iter().filter_map(|k| Some((k.fan_index()?, FanControl::NotBack))))
+                .collect(),
             guard: self.guard,
-            unlock_not_back: self.unlocked && !self.owns_any(),
+            unlock_not_back: (self.unlocked && !self.owns_any()) || self.left.contains(&FTST),
         }
     }
 
@@ -371,6 +404,7 @@ impl Controller {
     /// [`step`](Self::step) every [`RETRY_EVERY`].
     pub fn busy(&self) -> bool {
         self.slots.iter().any(|s| matches!(s.state, FanControl::Taking { .. } | FanControl::NotBack))
+            || !self.left.is_empty()
             || (self.unlocked && !self.owns_any())
             || self.slots.iter().any(|s| s.rechecking(self.now))
             || self.ftst_rechecking(self.now)
@@ -385,7 +419,7 @@ impl Controller {
 
     /// Whether anemo owns any fan: the guard must look every [`GUARD_EVERY`].
     pub fn owns_any(&self) -> bool {
-        self.slots.iter().any(|s| s.state.owned())
+        !self.left.is_empty() || self.slots.iter().any(|s| s.state.owned())
     }
 
     pub fn request<S: SmcIo>(&mut self, smc: &S, request: Request, now: Instant) {
@@ -537,6 +571,10 @@ impl Controller {
                 _ => {}
             }
         }
+        if !self.left.is_empty() && now.saturating_duration_since(self.left_last_try) >= NOT_BACK_RETRY {
+            self.left_last_try = now;
+            self.left.retain(|key| matches!(hand_back_key(smc, *key, false), Some(Err(_))));
+        }
         if self.ftst_rechecking(now)
             && let Some(info) = self.ftst
             && read_u8(smc, (FTST, info)) == Ok(1)
@@ -565,6 +603,8 @@ impl Controller {
         for i in 0..self.slots.len() {
             ok &= self.release(smc, i, true);
         }
+        self.left.retain(|key| matches!(hand_back_key(smc, *key, true), Some(Err(_))));
+        ok &= self.left.is_empty();
         if !self.owns_any() {
             self.guard = None;
         }
@@ -877,18 +917,45 @@ fn hottest_guarded(snap: &Snapshot) -> Option<f64> {
 
 /// Hands every fan back to the system (mode 1 to 0), then `Ftst` to 0: for recovery after
 /// anemo was killed while holding fans. It asks the SMC for every fan key directly, without a
-/// sample. Each key and how it reads after, or why it did not come back.
+/// sample. Each key and how it reads after, or why it did not come back; a key the SMC would not
+/// tell about did not, only one it does not have is left out. A fan that did not come back is set
+/// to its maximum, as best it can: nothing may be there to speed it up with heat.
 pub fn hand_back_everything<S: SmcIo>(smc: &S) -> Vec<(Key, Result<u8, SmcError>)> {
-    let mut results = Vec::new();
-    for n in 0..10 {
-        let Some(key) = Key::fan(n, "Md") else { continue };
-        let Ok(info) = smc.key_info(key) else { continue };
-        results.push((key, hand_back(smc, (key, info), &[0, 3])));
+    let fans = (0..10).filter_map(|n| Key::fan(n, "Md"));
+    fans.chain([FTST]).filter_map(|key| Some((key, hand_back_key(smc, key, true)?))).collect()
+}
+
+/// Hands one fan's mode, or `Ftst`, back, trying for about 2 s or, without `wait`, once. A fan
+/// that does not come back is set to its maximum. `None` when the SMC does not have the key.
+fn hand_back_key<S: SmcIo>(smc: &S, key: Key, wait: bool) -> Option<Result<u8, SmcError>> {
+    let fine: &[u8] = if key == FTST { &[0] } else { &[0, 3] };
+    let result = match smc.key_info(key) {
+        Ok(info) if wait => hand_back(smc, (key, info), fine),
+        Ok(info) => hand_back_once(smc, (key, info), fine),
+        Err(e) if e.is_missing_key() => return None,
+        Err(e) => Err(e),
+    };
+    if result.is_err()
+        && let Some(fan) = key.fan_index()
+    {
+        to_max(smc, fan);
     }
-    if let Ok(info) = smc.key_info(FTST) {
-        results.push((FTST, hand_back(smc, (FTST, info), &[0])));
+    Some(result)
+}
+
+/// Sets the target of `fan` to its maximum, when both keys read as they should.
+fn to_max<S: SmcIo>(smc: &S, fan: u8) {
+    let field = |name: &str| {
+        let key = Key::fan(fan, name)?;
+        smc.key_info(key).ok().filter(|i| i.ty == value::FLT && i.size == 4).map(|info| (key, info))
+    };
+    if let (Some(target), Some(max)) = (field("Tg"), field("Mx"))
+        && let Ok(max) = read_f32(smc, max)
+        && max > 0.0
+        && max < MAX_PLAUSIBLE_RPM
+    {
+        let _ = write_f32(smc, target, max.floor());
     }
-    results
 }
 
 /// Writes 0 to a `ui8` key until it reads one of `fine` (read back, not trusted from the

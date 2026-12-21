@@ -702,6 +702,41 @@ fn recovery_hands_back_whatever_holds_the_fans() {
     assert_eq!(shown, [("F0Md".into(), Ok(0)), ("F1Md".into(), Ok(0)), ("Ftst".into(), Ok(0))]);
 }
 
+/// An SMC that will not tell about one key, though it has it.
+struct Silent(FakeSmc, Key);
+
+impl SmcIo for Silent {
+    fn key_count(&self) -> Result<u32, SmcError> {
+        self.0.key_count()
+    }
+
+    fn key_at(&self, index: u32) -> Result<Key, SmcError> {
+        self.0.key_at(index)
+    }
+
+    fn key_info(&self, key: Key) -> Result<KeyInfo, SmcError> {
+        if key == self.1 { Err(SmcError::Result(0x81)) } else { self.0.key_info(key) }
+    }
+
+    fn read_with(&self, key: Key, info: KeyInfo) -> Result<Vec<u8>, SmcError> {
+        self.0.read_with(key, info)
+    }
+
+    fn write_with(&self, key: Key, info: KeyInfo, bytes: &[u8]) -> Result<(), SmcError> {
+        self.0.write_with(key, info, bytes)
+    }
+}
+
+#[test]
+fn a_fan_the_smc_does_not_answer_for_does_not_count_as_back() {
+    for name in ["F1Md", "Ftst"] {
+        let key = Key::from_static(name);
+        let results = hand_back_everything(&Silent(FakeSmc::m3_pro(), key));
+        assert_eq!(results.len(), 3, "only keys the SMC does not have are left out");
+        assert!(results.contains(&(key, Err(SmcError::Result(0x81)))), "{results:?}");
+    }
+}
+
 #[test]
 fn a_refusal_from_a_fan_the_firmware_does_not_hold_is_not_answered_with_an_unlock() {
     let smc = FakeSmc::m3_pro();
@@ -1131,4 +1166,88 @@ fn a_curve_sent_while_the_guard_holds_keeps_the_fan_at_max() {
     assert!(r.control.status().guard.is_some());
     r.request(follow(1, Preset::Quiet), 2100);
     assert_eq!(r.fan(1), following(5777.0));
+}
+
+#[test]
+fn recovery_leaves_a_fan_that_will_not_go_back_at_its_maximum() {
+    let smc = FakeSmc::m3_pro();
+    for key in ["F0Md", "F1Md"] {
+        smc.set_u8(key, 1);
+    }
+    smc.set_flt("F0Tg", 1500.0);
+    smc.refuse("F0Md", 0x86);
+    let results = hand_back_everything(&smc);
+    assert!(results[0].1.is_err());
+    assert_eq!(smc.flt_of("F0Tg"), Some(5349.0));
+    assert_eq!(smc.flt_of("F1Tg"), Some(1458.0), "one that went back is left alone");
+}
+
+/// A controller for what a killed anemo left: the keys that would not go back.
+fn recovering(smc: &Arc<FakeSmc>, stuck: &[&'static str], now: Instant) -> Controller {
+    let snapshot = Sampler::discover(smc.clone()).unwrap().sample(now);
+    let stuck: Vec<Key> = stuck.iter().map(|k| Key::from_static(k)).collect();
+    Controller::recovering(smc, &snapshot, now, &stuck)
+}
+
+/// `key`, left stuck by a killed anemo, is tried until it goes back.
+fn tried_until_back(key: &'static str, unranged: bool) {
+    let now = Instant::now();
+    let at = |ms| now + Duration::from_millis(ms);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    // No temperature reads: that does not keep a fan from going back.
+    for sensor in ["Tp0a", "Tp0b", "Tp0c", "Te05", "Te0H", "Tg0U", "Tg0V"] {
+        smc.remove(sensor);
+    }
+    smc.set_u8(key, 1);
+    smc.refuse(key, 0x86);
+    if unranged {
+        smc.remove("F1Mn");
+    }
+    let mut control = recovering(&smc, &[key], now);
+    assert!(control.busy(), "{key}");
+    let status = control.status();
+    match key {
+        "Ftst" => assert!(status.unlock_not_back),
+        _ => {
+            let fan = if unranged { 1 } else { 0 };
+            assert_eq!(status.fan(fan), Some(FanControl::NotBack));
+            assert!(control.owns_any());
+        }
+    }
+    control.step(&smc, None, at(1000));
+    assert!(!control.release_all(&smc), "{key} is still not back");
+    smc.allow(key);
+    control.step(&smc, None, at(5000));
+    assert_eq!(smc.u8_of(key), Some(0), "{key}");
+    assert!(!control.owns_any() && !control.status().unlock_not_back, "{key}");
+    assert!(control.release_all(&smc));
+}
+
+#[test]
+fn a_fan_a_killed_anemo_left_stuck_is_tried_until_it_goes_back() {
+    tried_until_back("F0Md", false);
+}
+
+#[test]
+fn a_stuck_fan_that_cannot_be_controlled_is_handed_back_all_the_same() {
+    tried_until_back("F1Md", true);
+}
+
+#[test]
+fn an_unlock_a_killed_anemo_left_stuck_is_tried_until_it_goes_back() {
+    tried_until_back("Ftst", false);
+}
+
+#[test]
+fn another_apps_fan_is_left_alone_while_a_stuck_one_is_tried() {
+    let now = Instant::now();
+    let smc = Arc::new(FakeSmc::m3_pro());
+    smc.set_u8("F0Md", 1);
+    smc.refuse("F0Md", 0x86);
+    let mut control = recovering(&smc, &["F0Md"], now);
+    smc.set_u8("F1Md", 1);
+    for s in 1..5 {
+        control.step(&smc, None, now + Duration::from_secs(s));
+    }
+    assert_eq!(smc.u8_of("F1Md"), Some(1));
 }

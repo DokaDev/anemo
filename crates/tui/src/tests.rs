@@ -1,6 +1,15 @@
+use std::fs;
+use std::os::unix::fs::MetadataExt as _;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anemo_core::control::{FanControl, Request};
+use anemo_core::sample::Sampler;
+use anemo_core::smc::SmcError;
+use anemo_core::smc::fake::FakeSmc;
 use crossterm::Command;
 
-use super::{MouseOff, MouseOn, give_back_mouse};
+use super::{Lease, MouseOff, MouseOn, ReadOnly, Refused, give_back_mouse, restore_with, start};
 
 fn ansi(command: impl Command) -> String {
     let mut out = String::new();
@@ -24,4 +33,102 @@ fn giving_the_mouse_back_stops_every_report_anything_asked_for() {
     let mut written = Vec::new();
     give_back_mouse(&mut written).unwrap();
     assert_eq!(String::from_utf8(written).unwrap(), off);
+}
+
+/// A sampler on an M3 Pro whose fan 0 reads manual, as a killed anemo or another app leaves it.
+fn one_manual() -> Sampler<FakeSmc> {
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("F0Md", 1);
+    Sampler::discover(smc).unwrap()
+}
+
+#[test]
+fn without_root_no_lease_is_taken_and_nothing_written() {
+    let mut sampler = one_manual();
+    let (first, control, lease) = start(&mut sampler, false, |_| panic!("a lease was asked for without root"));
+    assert_eq!(first.fans.len(), 2);
+    assert_eq!(control.err(), Some(ReadOnly::NotRoot));
+    assert!(lease.is_none());
+    assert!(sampler.smc().writes().is_empty());
+}
+
+#[test]
+fn a_mac_without_fans_takes_no_lease() {
+    let smc = FakeSmc::new();
+    smc.set_u8("FNum", 0);
+    smc.set_flt("Tp0a", 50.0);
+    let mut sampler = Sampler::discover(smc).unwrap();
+    let (_, control, lease) = start(&mut sampler, true, |_| panic!("a lease was asked for without fans"));
+    assert!(control.is_ok(), "as before: not read-only, with no fan to control");
+    assert!(lease.is_none());
+}
+
+#[test]
+fn a_refused_lease_leaves_anemo_reading_only() {
+    let mut sampler = one_manual();
+    let (first, control, lease) = start(&mut sampler, true, |_| Err(Refused::Busy));
+    assert_eq!(first.fans.len(), 2, "it still reads");
+    assert_eq!(control.err(), Some(ReadOnly::OtherAnemo));
+    assert!(lease.is_none());
+    assert!(sampler.smc().writes().is_empty());
+}
+
+#[test]
+fn a_fan_a_killed_anemo_held_can_be_controlled_again() {
+    let root = std::env::temp_dir().join(format!("anemo-start-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir(&root).unwrap();
+    let owner = fs::metadata(&root).unwrap().uid();
+    let dir = root.join("anemo");
+    Lease::acquire(&dir, owner, None).unwrap().mark().unwrap();
+    let mut sampler = one_manual();
+    let (_, control, lease) = start(&mut sampler, true, |smc| Lease::take(smc, &dir, owner, None));
+    assert!(lease.is_some());
+    assert_eq!(sampler.smc().u8_of("F0Md"), Some(0));
+    let mut control = control.ok().unwrap();
+    control.request(sampler.smc(), Request::Hold { fan: 0, rpm: 2000.0 }, Instant::now());
+    assert_eq!(control.status().fan(0), Some(FanControl::Held { target: 2000.0 }), "not another app's");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn restore_hands_back_under_the_lease_and_removes_the_marker_only_once_all_are() {
+    let root = std::env::temp_dir().join(format!("anemo-restore-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir(&root).unwrap();
+    let owner = fs::metadata(&root).unwrap().uid();
+    let dir = root.join("anemo");
+    let marker = dir.join("owned");
+    let acquire = || Lease::acquire(&dir, owner, None);
+    let mut out = Vec::new();
+
+    // Another anemo has the lease: refused before the SMC is even opened.
+    let mut other = acquire().unwrap();
+    other.mark().unwrap();
+    let open = || -> Result<FakeSmc, SmcError> { panic!("the SMC was opened") };
+    assert_eq!(restore_with(acquire(), open, &mut out), 2);
+    assert!(out.is_empty() && marker.exists());
+    drop(other);
+
+    // A fan that will not go back: at its maximum, a failure, and the marker stays.
+    let smc = Arc::new(FakeSmc::m3_pro());
+    smc.set_u8("F0Md", 1);
+    smc.set_flt("F0Tg", 1500.0);
+    smc.refuse("F0Md", 0x86);
+    assert_eq!(restore_with(acquire(), || Ok(smc.clone()), &mut out), 1);
+    assert_eq!(smc.flt_of("F0Tg"), Some(5349.0));
+    assert!(String::from_utf8_lossy(&out).contains("F0Md did not come back"));
+    assert!(marker.exists());
+
+    smc.allow("F0Md");
+    assert_eq!(restore_with(acquire(), || Ok(smc.clone()), &mut out), 0);
+    assert_eq!(smc.u8_of("F0Md"), Some(0));
+    assert!(!marker.exists());
+
+    // Without a usable lease the fans still go back.
+    smc.set_u8("F0Md", 1);
+    let unusable = Err(Refused::Unusable(std::io::Error::other("no")));
+    assert_eq!(restore_with(unusable, || Ok(smc.clone()), &mut out), 0);
+    assert_eq!(smc.u8_of("F0Md"), Some(0));
+    fs::remove_dir_all(&root).unwrap();
 }

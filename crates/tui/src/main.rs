@@ -17,6 +17,7 @@ mod config;
 mod device;
 mod format;
 mod icons;
+mod lease;
 mod mode;
 mod slider;
 mod spin;
@@ -34,9 +35,9 @@ use std::process::ExitCode;
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
-use anemo_core::control::{self, Controller, Request};
-use anemo_core::sample::Sampler;
-use anemo_core::smc::{AppleSmc, SmcError};
+use anemo_core::control::{Controller, Request};
+use anemo_core::sample::{Sampler, Snapshot};
+use anemo_core::smc::{AppleSmc, SmcError, SmcIo};
 use anemo_core::system::{self, Machine};
 use crossterm::cursor::Show;
 use crossterm::event::{Event, EventStream, KeyEventKind};
@@ -53,6 +54,7 @@ use crate::app::{App, ReadOnly};
 use crate::cli::Parsed;
 use crate::device::{Command, Device, Message};
 use crate::icons::Icons;
+use crate::lease::{Lease, Refused, Taken};
 use crate::theme::{Depth, Theme};
 
 /// SIGCONT on macOS: the process was stopped and goes on, so the screen needs drawing again.
@@ -89,13 +91,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let now = Instant::now();
-    let first = sampler.sample(now);
-    let control = if system::is_root() {
-        Controller::new(sampler.smc(), &first, now).ok_or(ReadOnly::NoGuard)
-    } else {
-        Err(ReadOnly::NotRoot)
-    };
+    let root = system::is_root();
+    let boot = if root { system::boot_session() } else { None };
+    let take = move |smc: &AppleSmc| Lease::take(smc, Path::new(lease::DIR), lease::OWNER, boot.clone());
+    let (first, control, lease) = start(&mut sampler, root, &take);
+    let busy = matches!(control, Err(ReadOnly::OtherAnemo));
     let other_app = system::running(OTHER_FAN_APP) == Some(true);
     let mut app = App::new(Machine::detect(), opts.interval, Theme::new(Depth::detect()));
     app.icons = if opts.icons { Icons::NERD } else { Icons::NONE };
@@ -126,7 +126,10 @@ fn main() -> ExitCode {
 
     let (out, messages) = mpsc::channel(8);
     let (commands, inbox) = std_mpsc::channel();
-    let device = Device::new(sampler, control.ok());
+    let mut device = Device::new(sampler, control.ok(), lease);
+    if busy {
+        device = device.waiting(Box::new(take));
+    }
     for request in follow {
         let _ = commands.send(Command::Control(request));
     }
@@ -264,6 +267,51 @@ fn curves_write(path: &Path) -> ExitCode {
     }
 }
 
+/// The first reading, and control of the fans with its lease, or why anemo only reads. The lease
+/// comes first: the reading, and the controller made from it, then see the fans a killed anemo
+/// held as handed back, not as another app's. Without root, or without fans, `take` is not
+/// called: there is nothing to lock or to mark. What went wrong goes to stderr, which the
+/// full-screen view covers until anemo ends, and in short to the screen.
+fn start<S: SmcIo>(
+    sampler: &mut Sampler<S>,
+    root: bool,
+    take: impl FnOnce(&S) -> Result<Taken, Refused>,
+) -> (Snapshot, Result<Controller, ReadOnly>, Option<Lease>) {
+    let taken = if !root {
+        Err(ReadOnly::NotRoot)
+    } else if sampler.read_fans().is_empty() {
+        Ok(None)
+    } else {
+        match take(sampler.smc()) {
+            Ok(taken) => {
+                for (key, e) in &taken.stuck {
+                    say(format!("a killed anemo left {key} held, and it did not come back at once: {e}"));
+                }
+                Ok(Some(taken))
+            }
+            Err(Refused::Busy) => Err(ReadOnly::OtherAnemo),
+            Err(Refused::Unusable(e)) => {
+                say(format!("read-only, the control lease cannot be taken: {e}"));
+                Err(ReadOnly::NoLease)
+            }
+        }
+    };
+    // Only now: handing fans back can take seconds.
+    let now = Instant::now();
+    let first = sampler.sample(now);
+    let control = taken.and_then(|taken| {
+        match taken {
+            Some(taken) => taken.control(sampler.smc(), &first, now).map(|(control, lease)| (control, Some(lease))),
+            None => Controller::new(sampler.smc(), &first, now).map(|control| (control, None)),
+        }
+        .ok_or(ReadOnly::NoGuard)
+    });
+    match control {
+        Ok((control, lease)) => (first, Ok(control), lease),
+        Err(why) => (first, Err(why), None),
+    }
+}
+
 /// `--restore`: hands every fan back to the system, for when anemo was killed holding one.
 fn restore() -> ExitCode {
     if !system::is_root() {
@@ -275,15 +323,38 @@ fn restore() -> ExitCode {
         say(format!("another anemo runs (pid {others:?}) and would take its fans again: quit it first"));
         return ExitCode::from(2);
     }
-    let smc = match AppleSmc::open() {
+    let lease = Lease::acquire(Path::new(lease::DIR), lease::OWNER, system::boot_session());
+    ExitCode::from(restore_with(lease, AppleSmc::open, &mut io::stdout()))
+}
+
+/// Hands every fan back, unless another anemo has the lease, and removes the marker once all are.
+/// Each key goes to `out`. The exit code: 0 when all came back, 1 when not, 2 when refused.
+fn restore_with<S: SmcIo>(
+    lease: Result<Lease, Refused>,
+    open: impl FnOnce() -> Result<S, SmcError>,
+    out: &mut impl Write,
+) -> u8 {
+    let mut lease = match lease {
+        Ok(lease) => Some(lease),
+        Err(Refused::Busy) => {
+            say("another anemo controls the fans and would take them again: quit it first");
+            return 2;
+        }
+        // Handing the fans back matters more than the lease.
+        Err(Refused::Unusable(e)) => {
+            say(format!("going on without the control lease: {e}"));
+            None
+        }
+    };
+    let smc = match open() {
         Ok(smc) => smc,
         Err(e) => {
             say(describe(&e));
-            return ExitCode::FAILURE;
+            return 1;
         }
     };
     let mut all_back = true;
-    for (key, result) in control::hand_back_everything(&smc) {
+    for (key, result) in lease::recover(&smc) {
         let line = match result {
             Ok(v) => format!("{key} reads {v}: the system's"),
             Err(e) => {
@@ -291,14 +362,18 @@ fn restore() -> ExitCode {
                 format!("{key} did not come back: {e}")
             }
         };
-        let _ = writeln!(io::stdout(), "{line}");
+        let _ = writeln!(out, "{line}");
     }
-    if all_back {
-        ExitCode::SUCCESS
-    } else {
-        say("not everything came back; restarting the Mac resets the fans");
-        ExitCode::FAILURE
+    if !all_back {
+        say(
+            "not everything came back; a fan that did not was set to its maximum if it took it; restarting the Mac resets the fans",
+        );
+        return 1;
     }
+    if let Some(Err(e)) = lease.as_mut().map(Lease::clear) {
+        say(format!("the next sudo anemo hands the fans back once more: {e}"));
+    }
+    0
 }
 
 /// Runs the UI. Whether anemo owned a fan when it ended, so the caller can say it hands them back.

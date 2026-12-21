@@ -92,7 +92,15 @@ The SMC enforces nothing, so anemo does:
 - Every fan anemo holds goes back to the system when anemo ends: `q`, Ctrl-C, SIGTERM, SIGHUP,
   SIGQUIT, a closed terminal, a panic. anemo says when one did not come back, and a fan that
   will not go back stays on screen as `NOT BACK` while anemo keeps trying. Nothing can hand a
-  fan back after `kill -9`: then run `sudo anemo --restore` (a restart does too).
+  fan back at `kill -9` itself: the next `sudo anemo` does as it starts, or run
+  `sudo anemo --restore` (a restart does too). One that will not go back then is set to its
+  maximum, and `sudo anemo` keeps trying while it is open.
+- One anemo at a time controls the fans: a second `sudo anemo` only reads, says so, and can
+  control them once the first ends, however it ends. The one in control locks
+  `/var/run/anemo/control.lock`, and marks the fans as its own in `/var/run/anemo/owned` from
+  before it takes one until a few seconds after all are back. Without that mark a fan in manual
+  mode is another app's and left alone; with it the next anemo hands every fan back, also one
+  another app holds. Without sudo nothing is locked or written.
 
 ## Curves
 

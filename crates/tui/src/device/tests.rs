@@ -1,13 +1,57 @@
-use std::sync::Arc;
+use std::fs;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anemo_core::control::{Controller, FanControl, Request};
 use anemo_core::sample::Sampler;
 use anemo_core::smc::fake::FakeSmc;
+use anemo_core::smc::{Key, KeyInfo, SmcError};
 
 use super::*;
+use crate::lease::Refused;
+
+/// A lease in a temporary folder of its own, which goes when this is dropped.
+struct Place(PathBuf);
+
+impl Place {
+    fn new() -> Place {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("anemo-device-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        Place(dir)
+    }
+
+    fn take<S: SmcIo>(&self, smc: &S) -> Result<Lease, Refused> {
+        let owner = fs::metadata(&self.0).unwrap().uid();
+        Lease::take(smc, &self.0.join("anemo"), owner, Some("boot".into())).map(|taken| {
+            assert!(taken.stuck.is_empty());
+            taken.lease
+        })
+    }
+
+    /// What a device waits with for the lease in this place.
+    fn taker(&self) -> Take<Arc<FakeSmc>> {
+        let (dir, owner) = (self.0.join("anemo"), fs::metadata(&self.0).unwrap().uid());
+        Box::new(move |smc| Lease::take(smc, &dir, owner, Some("boot".into())))
+    }
+
+    fn marker(&self) -> PathBuf {
+        self.0.join("anemo").join("owned")
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 /// A device thread on a fake SMC, with control, reading every 50 ms.
 fn start(
@@ -17,10 +61,14 @@ fn start(
     let mut sampler = Sampler::discover(smc.clone()).unwrap();
     let now = Instant::now();
     let control = Controller::new(&*smc, &sampler.sample(now), now).unwrap();
-    let device = Device::new(sampler, Some(control));
+    let place = Place::new();
+    let device = Device::new(sampler, Some(control), Some(place.take(&*smc).unwrap()));
     let (commands, rx) = mpsc::channel();
     let (out, messages) = tokio::sync::mpsc::channel(64);
-    let handle = thread::spawn(move || device.run(Duration::from_millis(50), rx, out));
+    let handle = thread::spawn(move || {
+        let _place = place;
+        device.run(Duration::from_millis(50), rx, out)
+    });
     (smc, commands, messages, handle)
 }
 
@@ -78,7 +126,7 @@ fn the_ui_going_away_hands_the_fans_back_too() {
 fn a_full_channel_turns_lost_samples_into_missed_ones() {
     let smc = Arc::new(FakeSmc::m3_pro());
     let sampler = Sampler::discover(smc.clone()).unwrap();
-    let device = Device::new(sampler, None);
+    let device = Device::new(sampler, None, None);
     let (commands, rx) = mpsc::channel();
     let (out, mut messages) = tokio::sync::mpsc::channel(1);
     let handle = thread::spawn(move || device.run(Duration::from_millis(20), rx, out));
@@ -127,7 +175,8 @@ fn while_a_fan_is_held_the_guard_looks_every_second_whatever_the_interval() {
     let mut sampler = Sampler::discover(smc.clone()).unwrap();
     let now = Instant::now();
     let control = Controller::new(&*smc, &sampler.sample(now), now).unwrap();
-    let device = Device::new(sampler, Some(control));
+    let place = Place::new();
+    let device = Device::new(sampler, Some(control), Some(place.take(&*smc).unwrap()));
     let (commands, rx) = mpsc::channel();
     let (out, mut messages) = tokio::sync::mpsc::channel(64);
     let handle = thread::spawn(move || device.run(Duration::from_secs(10), rx, out));
@@ -147,4 +196,291 @@ fn sleep_shows_as_the_wall_clock_running_ahead() {
     assert!(!slept_between(s(3), s(3)), "a late thread moves both clocks");
     assert!(slept_between(s(1), s(60)));
     assert!(!slept_between(s(5), s(2)), "a clock set back is not a sleep");
+}
+
+/// What a kill at one moment leaves behind: the modes of both fans, `Ftst`, and the marker.
+#[derive(Clone, Debug, PartialEq)]
+struct Left {
+    modes: [Option<u8>; 3],
+    marker: bool,
+}
+
+/// An SMC that notes what a kill just before and just after each write would leave.
+struct Watched {
+    smc: FakeSmc,
+    marker: PathBuf,
+    left: Mutex<Vec<Left>>,
+}
+
+impl Watched {
+    fn note(&self) {
+        let modes = ["F0Md", "F1Md", "Ftst"].map(|key| self.smc.u8_of(key));
+        self.left.lock().unwrap().push(Left { modes, marker: self.marker.exists() });
+    }
+}
+
+impl SmcIo for Watched {
+    fn key_count(&self) -> Result<u32, SmcError> {
+        self.smc.key_count()
+    }
+
+    fn key_at(&self, index: u32) -> Result<Key, SmcError> {
+        self.smc.key_at(index)
+    }
+
+    fn key_info(&self, key: Key) -> Result<KeyInfo, SmcError> {
+        self.smc.key_info(key)
+    }
+
+    fn read_with(&self, key: Key, info: KeyInfo) -> Result<Vec<u8>, SmcError> {
+        self.smc.read_with(key, info)
+    }
+
+    fn write_with(&self, key: Key, info: KeyInfo, bytes: &[u8]) -> Result<(), SmcError> {
+        self.note();
+        let result = self.smc.write_with(key, info, bytes);
+        self.note();
+        result
+    }
+}
+
+#[test]
+fn a_kill_at_any_step_is_recovered_by_the_next_anemo() {
+    let place = Place::new();
+    let smc = FakeSmc::m3_pro();
+    smc.lock_manual(1);
+    let smc = Arc::new(Watched { smc, marker: place.marker(), left: Mutex::default() });
+    let lease = place.take(&smc).unwrap();
+    let mut sampler = Sampler::discover(smc.clone()).unwrap();
+    let now = Instant::now();
+    let control = Controller::new(&smc, &sampler.sample(now), now).unwrap();
+    // The lease is taken, no fan is: nothing is marked yet.
+    smc.note();
+    assert!(!place.marker().exists());
+    let (commands, rx) = mpsc::channel();
+    let (out, mut messages) = tokio::sync::mpsc::channel(64);
+    let device = Device::new(sampler, Some(control), Some(lease));
+    let handle = thread::spawn(move || device.run(Duration::from_millis(50), rx, out));
+    for fan in [0, 1] {
+        commands.send(Command::Control(Request::Hold { fan, rpm: 3000.0 })).unwrap();
+        wait_for(&mut messages, fan, FanControl::Held { target: 3000.0 });
+    }
+    commands.send(Command::Quit).unwrap();
+    assert!(handle.join().unwrap());
+    // Every fan is back and the marker is gone.
+    smc.note();
+
+    let mut left = smc.left.lock().unwrap().clone();
+    let (first, last) = (left[0].clone(), left[left.len() - 1].clone());
+    assert_eq!(first, Left { modes: [Some(3), Some(3), Some(0)], marker: false });
+    assert_eq!(last, first);
+    assert!(left[1..left.len() - 1].iter().all(|l| l.marker), "no write without the marker: {left:?}");
+    left.dedup();
+    for held in [[Some(1), Some(3), Some(1)], [Some(1); 3], [Some(0), Some(1), Some(1)], [Some(3), Some(3), Some(1)]] {
+        assert!(left.iter().any(|l| l.modes == held), "a kill with {held:?} is among them: {left:?}");
+    }
+    for l in left {
+        let next = Place::new();
+        if l.marker {
+            next.take(&FakeSmc::m3_pro()).unwrap().mark().unwrap();
+        }
+        let smc = FakeSmc::m3_pro();
+        for (key, mode) in ["F0Md", "F1Md", "Ftst"].iter().zip(l.modes) {
+            smc.set_u8(key, mode.unwrap());
+        }
+        let _lease = next.take(&smc).unwrap();
+        assert!([smc.u8_of("F0Md"), smc.u8_of("F1Md")].iter().all(|m| *m != Some(1)), "fans left held after {l:?}");
+        assert_eq!(smc.u8_of("Ftst"), Some(0), "after {l:?}");
+        assert!(!next.marker().exists());
+    }
+}
+
+/// A device on `smc` that ran the requests and quit. Whether all came back, and what it said.
+fn run_with(
+    smc: &Arc<FakeSmc>,
+    lease: Option<Lease>,
+    requests: impl IntoIterator<Item = Request>,
+) -> (bool, Vec<Message>) {
+    let mut sampler = Sampler::discover(smc.clone()).unwrap();
+    let now = Instant::now();
+    let control = Controller::new(smc, &sampler.sample(now), now).unwrap();
+    let (commands, rx) = mpsc::channel();
+    let (out, mut messages) = tokio::sync::mpsc::channel(64);
+    for request in requests {
+        commands.send(Command::Control(request)).unwrap();
+    }
+    commands.send(Command::Quit).unwrap();
+    let back = Device::new(sampler, Some(control), lease).run(Duration::from_secs(1), rx, out);
+    let mut said = Vec::new();
+    while let Ok(message) = messages.try_recv() {
+        said.push(message);
+    }
+    (back, said)
+}
+
+#[test]
+fn a_fan_that_does_not_go_back_as_anemo_ends_leaves_the_marker() {
+    let place = Place::new();
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let lease = place.take(&smc).unwrap();
+    let mut sampler = Sampler::discover(smc.clone()).unwrap();
+    let now = Instant::now();
+    let control = Controller::new(&smc, &sampler.sample(now), now).unwrap();
+    let (commands, rx) = mpsc::channel();
+    let (out, mut messages) = tokio::sync::mpsc::channel(64);
+    let device = Device::new(sampler, Some(control), Some(lease));
+    let handle = thread::spawn(move || device.run(Duration::from_millis(50), rx, out));
+    commands.send(Command::Control(Request::Hold { fan: 0, rpm: 2000.0 })).unwrap();
+    wait_for(&mut messages, 0, FanControl::Held { target: 2000.0 });
+    smc.refuse("F0Md", 0x86);
+    commands.send(Command::Quit).unwrap();
+    assert!(!handle.join().unwrap());
+    assert!(place.marker().exists(), "the next anemo tries again");
+    smc.allow("F0Md");
+    let _lease = place.take(&smc).unwrap();
+    assert_eq!(smc.u8_of("F0Md"), Some(0));
+    assert!(!place.marker().exists());
+}
+
+#[test]
+fn a_fan_that_cannot_be_marked_is_not_taken() {
+    let hold = || Request::Hold { fan: 0, rpm: 2000.0 };
+    let place = Place::new();
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let lease = place.take(&smc).unwrap();
+    // The marker cannot be written once its folder is gone.
+    fs::remove_dir_all(place.marker().parent().unwrap()).unwrap();
+    for lease in [Some(lease), None] {
+        let (back, said) = run_with(&smc, lease, [hold()]);
+        assert!(back);
+        assert!(smc.writes().is_empty(), "the SMC is not written");
+        assert!(matches!(&said[..], [Message::Refused(why)] if why.starts_with("fans left as they are: ")));
+    }
+}
+
+#[test]
+fn handing_back_needs_no_marker() {
+    let place = Place::new();
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let mut device = Device::new(
+        Sampler::discover(smc.clone()).unwrap(),
+        Controller::new(&smc, &Sampler::discover(smc.clone()).unwrap().sample(Instant::now()), Instant::now()),
+        Some(place.take(&smc).unwrap()),
+    );
+    device.mark_for(&Request::Release { fan: 0 }).unwrap();
+    device.mark_for(&Request::ReleaseAll).unwrap();
+    assert!(!place.marker().exists());
+    device.mark_for(&Request::StepAll { by: 100.0 }).unwrap();
+    assert!(place.marker().exists());
+}
+
+#[test]
+fn a_mac_without_fans_needs_no_lease() {
+    let smc = FakeSmc::new();
+    smc.set_u8("FNum", 0);
+    smc.set_flt("Tp0a", 50.0);
+    let smc = Arc::new(smc);
+    let (back, said) = run_with(&smc, None, [Request::HoldAll { rpm: 2000.0 }, Request::FixAll, Request::ReleaseAll]);
+    assert!(back);
+    assert!(smc.writes().is_empty());
+    assert!(!said.iter().any(|m| matches!(m, Message::Refused(_))), "nothing to refuse, as before");
+}
+
+/// The next message that `want` picks something from.
+fn next<T>(messages: &mut tokio::sync::mpsc::Receiver<Message>, want: impl Fn(Message) -> Option<T>) -> T {
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until {
+        if let Some(found) = want(messages.blocking_recv().expect("the device runs")) {
+            return found;
+        }
+    }
+    panic!("it never came");
+}
+
+fn status_of(message: Message) -> Option<ControlStatus> {
+    match message {
+        Message::Control(status) | Message::Sample { control: Some(status), .. } => Some(status),
+        _ => None,
+    }
+}
+
+/// Fan 0 at a slow speed as a killed anemo leaves it.
+fn left_slow() -> Arc<FakeSmc> {
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("F0Md", 1);
+    smc.set_flt("F0Tg", 1500.0);
+    Arc::new(smc)
+}
+
+#[test]
+fn a_second_anemo_takes_over_from_a_killed_one_and_keeps_at_a_stuck_fan() {
+    let place = Place::new();
+    let smc = left_slow();
+    smc.refuse("F0Md", 0x86);
+    let mut first = place.take(&FakeSmc::m3_pro()).unwrap();
+    first.mark().unwrap();
+    let device = Device::new(Sampler::discover(smc.clone()).unwrap(), None, None).waiting(place.taker());
+    let (commands, rx) = mpsc::channel();
+    let (out, mut messages) = tokio::sync::mpsc::channel(64);
+    let handle = thread::spawn(move || device.run(Duration::from_millis(50), rx, out));
+    let why = next(&mut messages, |m| if let Message::ReadOnly(why) = m { Some(why) } else { None });
+    assert_eq!(why, ReadOnly::OtherAnemo);
+    assert!(smc.writes().is_empty(), "the fans are the first one's");
+    // Killed: the lock goes, the marker stays.
+    drop(first);
+    let status = next(&mut messages, status_of);
+    assert_eq!(status.fan(0), Some(FanControl::NotBack), "on screen");
+    assert_eq!(smc.flt_of("F0Tg"), Some(5349.0), "fast, not slow");
+    assert!(place.marker().exists());
+    assert!(matches!(place.take(&*smc), Err(Refused::Busy)), "the lease is kept");
+    // It goes back at a later try, is watched, and the marker goes while anemo runs on.
+    smc.allow("F0Md");
+    next(&mut messages, |m| status_of(m).filter(|s| s.fan(0) == Some(FanControl::System)));
+    assert_eq!(smc.u8_of("F0Md"), Some(0));
+    thread::sleep(Duration::from_millis(500));
+    assert!(place.marker().exists(), "still watched");
+    next(&mut messages, |_| (!place.marker().exists()).then_some(()));
+    // Control is offered then, the marker first.
+    commands.send(Command::Control(Request::Hold { fan: 0, rpm: 3000.0 })).unwrap();
+    wait_for(&mut messages, 0, FanControl::Held { target: 3000.0 });
+    assert!(place.marker().exists());
+    commands.send(Command::Quit).unwrap();
+    assert!(handle.join().unwrap());
+    assert!(!place.marker().exists());
+}
+
+#[test]
+fn quitting_while_a_fan_is_stuck_leaves_the_marker() {
+    let place = Place::new();
+    let smc = left_slow();
+    smc.refuse("F0Md", 0x86);
+    place.take(&FakeSmc::m3_pro()).unwrap().mark().unwrap();
+    let mut sampler = Sampler::discover(smc.clone()).unwrap();
+    let taken = place.taker()(&smc).unwrap();
+    let now = Instant::now();
+    let (control, lease) = taken.control(&smc, &sampler.sample(now), now).unwrap();
+    let (commands, rx) = mpsc::channel();
+    let (out, _messages) = tokio::sync::mpsc::channel(64);
+    commands.send(Command::Quit).unwrap();
+    assert!(!Device::new(sampler, Some(control), Some(lease)).run(Duration::from_secs(1), rx, out));
+    assert!(place.marker().exists());
+    assert_eq!(smc.flt_of("F0Tg"), Some(5349.0));
+}
+
+#[test]
+fn the_lease_of_an_anemo_that_ended_is_taken_without_touching_the_fans() {
+    let place = Place::new();
+    // Another app's fan: no marker says otherwise.
+    let smc = left_slow();
+    let first = place.take(&FakeSmc::m3_pro()).unwrap();
+    let mut device = Device::new(Sampler::discover(smc.clone()).unwrap(), None, None).waiting(place.taker());
+    let (out, mut messages) = tokio::sync::mpsc::channel(64);
+    device.try_lease(&out);
+    assert!(device.control.is_none() && device.waiting.is_some());
+    drop(first);
+    device.try_lease(&out);
+    assert!(device.control.is_some() && device.lease.is_some() && device.waiting.is_none());
+    assert!(matches!(messages.try_recv(), Ok(Message::ReadOnly(ReadOnly::OtherAnemo))));
+    assert!(matches!(messages.try_recv(), Ok(Message::Control(_))));
+    assert!(smc.writes().is_empty());
 }

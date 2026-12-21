@@ -1,5 +1,5 @@
 //! Which Mac this is, for the header: its model identifier and chip; whether anemo runs as
-//! root (writes to the SMC need it); whether another fan app runs.
+//! root (writes to the SMC need it); whether another fan app runs; which boot this is.
 #![allow(unsafe_code)]
 
 use std::process::Command;
@@ -33,6 +33,11 @@ pub fn running(name: &str) -> Option<bool> {
         Some(1) => Some(false),
         _ => None,
     }
+}
+
+/// What names this boot of the Mac and no other (`kern.bootsessionuuid`).
+pub fn boot_session() -> Option<String> {
+    sysctl("kern.bootsessionuuid")
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

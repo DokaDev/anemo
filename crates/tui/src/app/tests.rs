@@ -457,3 +457,17 @@ fn setting_a_fan_by_hand_ends_following_it_as_anemo_starts() {
     key(&mut a, KeyCode::Char('A'));
     assert!(!a.curves.fan(1).follow);
 }
+
+#[test]
+fn a_reason_to_only_read_can_change_and_end() {
+    let mut a = app(Duration::from_secs(1));
+    a.set_control(Err(ReadOnly::OtherAnemo), false);
+    a.notice = Some("another anemo controls the fans".into());
+    a.on_message(Message::ReadOnly(ReadOnly::OtherAnemo));
+    assert!(a.notice.is_some(), "nothing changed");
+    a.on_message(Message::ReadOnly(ReadOnly::NoLease));
+    assert_eq!((a.read_only(), a.notice.as_deref()), (Some(ReadOnly::NoLease), None));
+    a.on_message(Message::Control(status(vec![(0, FanControl::System)])));
+    assert_eq!(a.read_only(), None);
+    assert!(a.notice.as_deref().is_some_and(|n| n.contains("this one controls the fans now")));
+}

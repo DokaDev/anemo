@@ -374,6 +374,23 @@ fn without_a_guard_the_read_only_reason_says_so() {
 }
 
 #[test]
+fn a_second_anemo_says_that_another_controls_the_fans() {
+    // With no fan held, and with one the other anemo holds, which reads manual here: then too,
+    // not the hint about a killed anemo.
+    for mode in [0, 1] {
+        let smc = FakeSmc::m3_pro();
+        smc.set_u8("F0Md", mode);
+        let mut app = app_from(smc, &[Duration::ZERO]);
+        app.icons = Icons::NERD;
+        app.set_control(Err(ReadOnly::OtherAnemo), false);
+        assert_shows(&draw(&app, 80, 45), &[ReadOnly::OtherAnemo.words()]);
+    }
+    let mut app = app();
+    app.set_control(Err(ReadOnly::NoLease), false);
+    assert_shows(&draw(&app, 80, 45), &[ReadOnly::NoLease.words()]);
+}
+
+#[test]
 fn on_80_columns_the_status_line_keeps_its_action() {
     let not_back = with_control(app(), vec![(0, FanControl::NotBack)], None);
     assert_shows(&draw(&not_back, 80, 24), &["sudo anemo --restore if it stays"]);

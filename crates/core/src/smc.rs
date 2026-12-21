@@ -50,6 +50,14 @@ impl Key {
         }
         Key::parse(&format!("F{n}{field}"))
     }
+
+    /// The fan whose field this key is: 0 for `F0Ac`.
+    pub(crate) fn fan_index(self) -> Option<u8> {
+        match self.bytes() {
+            [b'F', n @ b'0'..=b'9', _, _] => Some(n - b'0'),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for Key {

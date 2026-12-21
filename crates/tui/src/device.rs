@@ -3,6 +3,11 @@
 //! UI goes away, it hands every fan back and says whether all came back; when it panics, its
 //! drop hands them back.
 //!
+//! It holds the control lease (`lease`) as long as it lives: the marker is written before the
+//! first request that takes a fan, and removed only once every fan came back and stayed back.
+//! While another anemo has the lease it tries for it every [`LOCK_EVERY`], and controls the fans
+//! once it gets it, a killed anemo's handed back first, as when anemo starts.
+//!
 //! A tick it could not keep (the UI was busy, the process was stopped, the Mac slept) is
 //! skipped, never caught up with a burst, and counted as missed so the charts keep real time.
 //! `Instant` stops while the Mac sleeps, so the wall clock tells how many intervals passed, and
@@ -13,6 +18,7 @@
 #[cfg(test)]
 mod tests;
 
+use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
@@ -23,6 +29,15 @@ use anemo_core::sample::{Sampler, Snapshot};
 use anemo_core::smc::SmcIo;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::TrySendError;
+
+use crate::app::ReadOnly;
+use crate::lease::{Lease, Refused, Taken};
+
+/// How often anemo tries for the lease another anemo has.
+const LOCK_EVERY: Duration = Duration::from_secs(1);
+
+/// Tries to take the lease.
+pub type Take<S> = Box<dyn Fn(&S) -> Result<Taken, Refused> + Send>;
 
 /// What the UI asks of the device thread.
 pub enum Command {
@@ -39,17 +54,31 @@ pub enum Message {
     Control(ControlStatus),
     /// The fans read again right after a request, to show its effect before the next sample.
     Fans(Vec<FanReading>),
+    /// A request was not carried out, and why.
+    Refused(String),
+    /// anemo still only reads, now for this reason.
+    ReadOnly(ReadOnly),
 }
 
 pub struct Device<S: SmcIo> {
     sampler: Sampler<S>,
     /// `None` when anemo may not control fans: it only reads.
     control: Option<Controller>,
+    /// Without it no fan is taken: `None` when anemo only reads, or the Mac has no fans.
+    lease: Option<Lease>,
+    /// How to take the lease, while another anemo has it.
+    waiting: Option<Take<S>>,
 }
 
 impl<S: SmcIo> Device<S> {
-    pub fn new(sampler: Sampler<S>, control: Option<Controller>) -> Device<S> {
-        Device { sampler, control }
+    pub fn new(sampler: Sampler<S>, control: Option<Controller>, lease: Option<Lease>) -> Device<S> {
+        Device { sampler, control, lease, waiting: None }
+    }
+
+    /// The same device, trying for the lease another anemo has with `take`.
+    pub fn waiting(mut self, take: Take<S>) -> Device<S> {
+        self.waiting = Some(take);
+        self
     }
 
     /// Runs until told to quit or the UI goes away, then hands every fan back, after a panic
@@ -66,12 +95,16 @@ impl<S: SmcIo> Device<S> {
     fn serve(&mut self, interval: Duration, commands: &Receiver<Command>, out: &Sender<Message>) {
         let mut next = Instant::now() + interval;
         let mut next_guard = Instant::now() + GUARD_EVERY;
+        let mut next_lock = Instant::now() + LOCK_EVERY;
         let mut last_sample_wall = SystemTime::now();
         let mut clocks = Clocks::now();
         let mut dropped = 0;
         loop {
             let owns = self.control.as_ref().is_some_and(Controller::owns_any);
             let busy = self.control.as_ref().is_some_and(Controller::busy);
+            if !owns && !busy {
+                self.unmark();
+            }
             let guard_between = owns && interval > GUARD_EVERY;
             let now = Instant::now();
             // A reading that is due comes before the next command, so a run of slow requests
@@ -82,8 +115,15 @@ impl<S: SmcIo> Device<S> {
                 if busy {
                     wait = wait.min(RETRY_EVERY);
                 }
+                if self.waiting.is_some() {
+                    wait = wait.min(next_lock.saturating_duration_since(now));
+                }
                 match commands.recv_timeout(wait) {
                     Ok(Command::Control(request)) => {
+                        if let Err(e) = self.mark_for(&request) {
+                            let _ = out.try_send(Message::Refused(format!("fans left as they are: {e}")));
+                            continue;
+                        }
                         if let Some(control) = &mut self.control {
                             control.request(self.sampler.smc(), request, Instant::now());
                             // When the channel is full, the next sample carries the change.
@@ -123,6 +163,11 @@ impl<S: SmcIo> Device<S> {
                 }
                 continue;
             }
+            if self.waiting.is_some() && now >= next_lock {
+                self.try_lease(out);
+                next_lock = Instant::now() + LOCK_EVERY;
+                continue;
+            }
             let Some(control) = &mut self.control else { continue };
             let before = control.status();
             if guard_between && now >= next_guard {
@@ -142,12 +187,67 @@ impl<S: SmcIo> Device<S> {
         }
     }
 
-    /// Hands every fan back. Whether all came back.
-    fn hand_back(&mut self) -> bool {
-        match &mut self.control {
-            Some(control) => control.release_all(self.sampler.smc()),
-            None => true,
+    /// Tries for the lease another anemo has, and with it takes up control: the lease, a killed
+    /// anemo's fans handed back, a reading, the controller, in the order of a start. No fan is
+    /// taken for it: that is the user's to ask.
+    fn try_lease(&mut self, out: &Sender<Message>) {
+        let Some(take) = &self.waiting else { return };
+        // A message lost to a full channel comes again: with the next try, or the next sample.
+        let taken = match take(self.sampler.smc()) {
+            Ok(taken) => taken,
+            Err(Refused::Busy) => {
+                let _ = out.try_send(Message::ReadOnly(ReadOnly::OtherAnemo));
+                return;
+            }
+            Err(Refused::Unusable(e)) => {
+                let _ = out.try_send(Message::ReadOnly(ReadOnly::NoLease));
+                let _ = out.try_send(Message::Refused(format!("the control lease cannot be taken: {e}")));
+                return;
+            }
+        };
+        let now = Instant::now();
+        let snapshot = self.sampler.sample(now);
+        let Some((control, lease)) = taken.control(self.sampler.smc(), &snapshot, now) else {
+            let _ = out.try_send(Message::ReadOnly(ReadOnly::NoGuard));
+            return;
+        };
+        let _ = out.try_send(Message::Control(control.status()));
+        self.control = Some(control);
+        self.lease = Some(lease);
+        self.waiting = None;
+    }
+
+    /// Removes the marker, when there is one, while anemo has no fan and none it handed back is
+    /// still watched: a fan that turns manual from here on is another app's, and stays so if
+    /// anemo is killed. One that will not go is tried again.
+    fn unmark(&mut self) {
+        if let Some(lease) = self.lease.as_mut().filter(|l| l.marked()) {
+            let _ = lease.clear();
         }
+    }
+
+    /// Marks the fans as anemo's before a request that may take one: a kill from here on is
+    /// recovered by the next anemo. When it cannot be marked, the request must not be carried out.
+    fn mark_for(&mut self, request: &Request) -> io::Result<()> {
+        let Some(control) = &self.control else { return Ok(()) };
+        if matches!(request, Request::Release { .. } | Request::ReleaseAll) || control.status().fans.is_empty() {
+            return Ok(());
+        }
+        match &mut self.lease {
+            Some(lease) => lease.mark().map_err(|e| io::Error::new(e.kind(), format!("cannot mark them as held: {e}"))),
+            None => Err(io::Error::other("anemo has no control lease")),
+        }
+    }
+
+    /// Hands every fan back, and removes the marker once all are. Whether all came back.
+    fn hand_back(&mut self) -> bool {
+        let Some(control) = &mut self.control else { return true };
+        let back = control.release_all(self.sampler.smc());
+        if back && let Some(lease) = &mut self.lease {
+            // A marker that stays only has the next anemo hand the fans back once more.
+            let _ = lease.clear();
+        }
+        back
     }
 }
 
