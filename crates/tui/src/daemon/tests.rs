@@ -695,6 +695,7 @@ fn a_fan_that_did_not_read_while_another_was_stuck_is_not_forgotten() {
     smc.refuse("F0Md", 0x86);
     smc.remove("F1Ac");
     let mut freed = false;
+    let mut there = None;
     let (code, log) = s.run_as(
         as_shipped(&s.0),
         true,
@@ -706,7 +707,12 @@ fn a_fan_that_did_not_read_while_another_was_stuck_is_not_forgotten() {
                 freed = true;
             }
             // Gone through anew: both are there, and wait their minute.
-            freed && log.contains("fan 1: with the Mac")
+            if freed && log.contains("fan 1: with the Mac") {
+                let there = *there.get_or_insert_with(Instant::now);
+                // Long enough to have been asked for and taken.
+                return there.elapsed() > Duration::from_millis(2500);
+            }
+            false
         },
     );
     assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
