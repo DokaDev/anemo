@@ -528,6 +528,18 @@ fn a_fan_the_firmware_never_lets_go_of_is_handed_back() {
 }
 
 #[test]
+fn a_resting_fan_that_reads_manual_again_just_after_it_was_handed_back_is_handed_back_again() {
+    let mut r = rig(FakeSmc::m3_pro());
+    r.request(hold(0, 2000.0), 0);
+    r.request(Request::Release { fan: 0 }, 10);
+    // The system rests it, and anemo's earlier write lands after all.
+    r.smc.set_flt("F0Tg", 0.0);
+    r.smc.set_u8("F0Md", 1);
+    r.step(110);
+    assert_eq!((r.smc.u8_of("F0Md"), r.fan(0)), (Some(0), FanControl::System));
+}
+
+#[test]
 fn without_root_nothing_is_written() {
     let smc = FakeSmc::m3_pro();
     smc.read_only();

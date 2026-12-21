@@ -252,13 +252,14 @@ impl Slot {
         self.handed_back.is_some_and(|t| now.saturating_duration_since(t) < RECHECK_FOR)
     }
 
-    /// It reads manual at the last target anemo wrote, or at its minimum (where the system puts
-    /// the target once a fan is handed back): anemo's own mode write showing late, not another
-    /// program, which sets a target of its own.
+    /// It reads manual at the last target anemo wrote, or where the system puts the target of a fan
+    /// that was handed back, its minimum or, when the fan rests, 0: anemo's own mode write showing
+    /// late, not another program, which sets a target of its own.
     fn late_write<S: SmcIo>(&self, smc: &S) -> bool {
         let at = |t: f64, rpm: f64| (t - rpm).abs() < 1.0;
         read_u8(smc, self.mode) == Ok(1)
-            && read_f32(smc, self.target).is_ok_and(|t| at(t, self.min) || self.written.is_some_and(|w| at(t, w)))
+            && read_f32(smc, self.target)
+                .is_ok_and(|t| at(t, 0.0) || at(t, self.min) || self.written.is_some_and(|w| at(t, w)))
     }
 
     fn clamp(&self, rpm: f64) -> f64 {
