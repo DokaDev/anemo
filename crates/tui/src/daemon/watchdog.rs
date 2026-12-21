@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use anemo_core::smc::{Key, KeyInfo, SmcError, SmcIo};
 
-use crate::lease;
+use crate::lease::{self, Lease, Refused};
 
 /// How often the thread looks, and how many looks in a row must find nothing moved.
 pub const LOOK_EVERY: Duration = Duration::from_secs(2);
@@ -47,6 +47,8 @@ pub struct Pulse {
     calling: AtomicBool,
     /// A session runs, which makes calls all the time.
     session: AtomicBool,
+    /// This process has the control lease.
+    leased: AtomicBool,
     /// No write goes through any more.
     closed: AtomicBool,
 }
@@ -66,6 +68,17 @@ impl Pulse {
         self.session.store(runs, Ordering::SeqCst);
     }
 
+    /// Says that this process has the lease, until what this returns is dropped.
+    pub fn lease(self: &Arc<Pulse>) -> Leased {
+        self.leased.store(true, Ordering::SeqCst);
+        Leased(self.clone())
+    }
+
+    #[cfg(test)]
+    pub fn has_lease(&self) -> bool {
+        self.leased.load(Ordering::SeqCst)
+    }
+
     #[cfg(test)]
     pub fn in_session(&self) -> bool {
         self.session.load(Ordering::SeqCst)
@@ -74,6 +87,15 @@ impl Pulse {
     /// Lets no write through from here on.
     fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+    }
+}
+
+/// While this lives, the process has the lease.
+pub struct Leased(Arc<Pulse>);
+
+impl Drop for Leased {
+    fn drop(&mut self) {
+        self.0.leased.store(false, Ordering::SeqCst);
     }
 }
 
@@ -87,12 +109,14 @@ pub struct Link<S, O> {
     say: fn(&str),
     /// Since when no read got through to the SMC.
     failing: Cell<Option<Instant>>,
+    /// It was said that the connection was opened anew, and no read got through since.
+    said: Cell<bool>,
 }
 
 impl<S: SmcIo, O: Fn() -> Result<S, SmcError>> Link<S, O> {
     pub fn open(open: O, pulse: Arc<Pulse>, reopen_after: Duration, say: fn(&str)) -> Result<Link<S, O>, SmcError> {
         let smc = RefCell::new(pulse.around(&open)?);
-        Ok(Link { smc, open, pulse, reopen_after, say, failing: Cell::new(None) })
+        Ok(Link { smc, open, pulse, reopen_after, say, failing: Cell::new(None), said: Cell::new(false) })
     }
 
     fn read<T>(&self, call: impl FnOnce(&S) -> Result<T, SmcError>) -> Result<T, SmcError> {
@@ -100,6 +124,7 @@ impl<S: SmcIo, O: Fn() -> Result<S, SmcError>> Link<S, O> {
         // An answer of the SMC's own, a refusal too, came through the connection.
         if !matches!(result, Err(SmcError::Kern(_))) {
             self.failing.set(None);
+            self.said.set(false);
         } else if self.failing.get().is_none() {
             self.failing.set(Some(Instant::now()));
         } else if self.failing.get().is_some_and(|since| since.elapsed() >= self.reopen_after) {
@@ -108,7 +133,9 @@ impl<S: SmcIo, O: Fn() -> Result<S, SmcError>> Link<S, O> {
             self.pulse.around(|| {
                 if let Ok(smc) = (self.open)() {
                     self.smc.replace(smc);
-                    (self.say)("the connection to the SMC failed: opened anew");
+                    if !self.said.replace(true) {
+                        (self.say)("the connection to the SMC failed: opened anew");
+                    }
                 }
             });
         }
@@ -173,30 +200,79 @@ pub fn watch(pulse: Arc<Pulse>, every: Duration, stuck: impl FnOnce() + Send + '
     thread::Builder::new().name("watchdog".into()).spawn(watching).map(drop)
 }
 
+/// How a rescue went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rescue {
+    /// No anemo had a fan.
+    NoneHeld,
+    /// Another anemo has the lease, and the fans are its own.
+    Others,
+    /// The lease's folder is not safe to use.
+    NoLease,
+    Back,
+    NotBack,
+    /// The SMC did not answer the new connection either, or not in time.
+    Silent,
+}
+
+impl Rescue {
+    pub fn words(self) -> &'static str {
+        match self {
+            Rescue::NoneHeld => "it hung, with no fan held: ending, to be started anew",
+            Rescue::Others => "it hung, while another anemo has the fans: ending, to be started anew",
+            Rescue::NoLease => "it hung, and the control lease cannot be taken: ending, to be started anew",
+            Rescue::Back => "it hung, and every fan was handed back: ending, to be started anew",
+            Rescue::NotBack => "it hung, and not every fan went back: ending, to be started anew and try on",
+            Rescue::Silent => "it hung, and the SMC does not answer: ending, to be started anew and try on",
+        }
+    }
+}
+
 /// Hands the fans back in place of the side that is stuck, whose writes are stopped first: over a
-/// connection of its own, on a thread of its own, since that can get stuck as well. Without a
-/// marker no fan is anemo's, and none is touched. The marker stays.
+/// connection of its own, on a thread of its own, since that can get stuck as well. Only with the
+/// lease, the stuck side's or else one got without waiting, and only when there is a marker: else
+/// the fans are another anemo's, or another app's. The marker stays. Nothing is said before it is
+/// done, since that can get stuck too.
 pub fn rescue<S: SmcIo>(
     pulse: &Pulse,
-    lease_dir: &Path,
+    (dir, owner, boot): (&Path, u32, Option<String>),
     open: impl FnOnce() -> Result<S, SmcError> + Send + 'static,
     within: Duration,
-    say: fn(&str),
-) {
+) -> Rescue {
     pulse.close();
-    if !lease_dir.join(lease::MARKER).exists() {
-        say("stuck, with no fan held: ending, to be started anew");
-        return;
+    let _lease = if pulse.leased.load(Ordering::SeqCst) {
+        None
+    } else {
+        match Lease::acquire(dir, owner, boot) {
+            Ok(lease) => Some(lease),
+            Err(Refused::Busy) => return Rescue::Others,
+            Err(Refused::Unusable(_)) => return Rescue::NoLease,
+        }
+    };
+    if !dir.join(lease::MARKER).exists() {
+        return Rescue::NoneHeld;
     }
-    say("stuck while it may hold fans: handing them back over a new connection");
     let (done, wait) = mpsc::channel();
     let hand_back = move || {
         let _ = done.send(open().map(|smc| lease::recover(&smc).iter().all(|(_, result)| result.is_ok())));
     };
     let started = thread::Builder::new().name("rescue".into()).spawn(hand_back);
-    say(match started.map(|_| wait.recv_timeout(within)) {
-        Ok(Ok(Ok(true))) => "every fan is back: ending, to be started anew",
-        Ok(Ok(Ok(false))) => "not every fan went back: ending, to be started anew and try on",
-        _ => "the SMC does not answer: ending, to be started anew and try on",
+    match started.map(|_| wait.recv_timeout(within)) {
+        Ok(Ok(Ok(true))) => Rescue::Back,
+        Ok(Ok(Ok(false))) => Rescue::NotBack,
+        _ => Rescue::Silent,
+    }
+}
+
+/// Does `last`, for as long as `within` at most: what may get stuck and may not keep the process
+/// from ending.
+pub fn at_most(within: Duration, last: impl FnOnce() + Send + 'static) {
+    let (done, wait) = mpsc::channel();
+    let spawned = thread::Builder::new().name("last words".into()).spawn(move || {
+        last();
+        let _ = done.send(());
     });
+    if spawned.is_ok() {
+        let _ = wait.recv_timeout(within);
+    }
 }
