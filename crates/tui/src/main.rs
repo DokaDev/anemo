@@ -68,6 +68,10 @@ const SIGCONT: i32 = 19;
 const SIGTSTP: i32 = 18;
 /// The fan app anemo would fight over the fans with.
 const OTHER_FAN_APP: &str = "Macs Fan Control";
+/// How many times the sensors are read for the first reading while no CPU sensor reads, and how
+/// long between.
+const FIRST_TRIES: u32 = 5;
+const FIRST_AGAIN: Duration = Duration::from_millis(250);
 /// How often anemo looks whether another anemo runs, while a fan is held elsewhere.
 const OTHER_ANEMO_EVERY: Duration = Duration::from_secs(3);
 
@@ -386,8 +390,7 @@ fn start<S: SmcIo>(
         }
     };
     // Only now: handing fans back can take seconds.
-    let now = Instant::now();
-    let first = sampler.sample(now);
+    let (now, first) = first_reading(sampler);
     let control = taken.and_then(|taken| {
         match taken {
             Some(taken) => taken.control(sampler.smc(), &first, now).map(|(control, lease)| (control, Some(lease))),
@@ -398,6 +401,21 @@ fn start<S: SmcIo>(
     match control {
         Ok((control, lease)) => (first, Ok(control), lease),
         Err(why) => (first, Err(why), None),
+    }
+}
+
+/// The first reading, and when. CPU sensors that are silent for a moment are let pass, as they are
+/// later on: else anemo would only read until it is started again.
+fn first_reading<S: SmcIo>(sampler: &mut Sampler<S>) -> (Instant, Snapshot) {
+    let mut tries = 1;
+    loop {
+        let now = Instant::now();
+        let first = sampler.sample(now);
+        if !first.cpu_lost || tries == FIRST_TRIES {
+            return (now, first);
+        }
+        tries += 1;
+        std::thread::sleep(FIRST_AGAIN);
     }
 }
 

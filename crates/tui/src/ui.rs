@@ -111,7 +111,7 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     } else if let Some(guard) = control.and_then(|c| c.guard) {
         let why = match guard {
             Guard::Hot(c) => format!("{} reached", format::celsius(c)),
-            Guard::Blind => "no CPU/GPU temperature".into(),
+            Guard::Blind => "no CPU temperature reads".into(),
         };
         let below = format::celsius(GUARD_CELSIUS - GUARD_HYSTERESIS);
         Line::styled(
