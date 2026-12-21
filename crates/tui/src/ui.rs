@@ -103,11 +103,14 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     let icons = app.icons;
     let line = if let Some(fan) = not_back {
         Line::styled(
-            format!(" {}fan {fan} did not go back · anemo --restore if it stays", icons.alert()),
+            format!(" {}fan {fan} did not go back · {} if it stays", icons.alert(), if_it_stays(app)),
             theme.error(),
         )
     } else if control.is_some_and(|c| c.unlock_not_back) {
-        Line::styled(format!(" {}Ftst did not go back · anemo --restore if it stays", icons.alert()), theme.error())
+        Line::styled(
+            format!(" {}Ftst did not go back · {} if it stays", icons.alert(), if_it_stays(app)),
+            theme.error(),
+        )
     } else if let Some(guard) = control.and_then(|c| c.guard) {
         let why = match guard {
             Guard::Hot(c) => format!("{} reached", format::celsius(c)),
@@ -123,7 +126,7 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     } else if let Some(fan) = app.held_elsewhere() {
         let words = match app.read_only().filter(|why| *why == ReadOnly::OtherAnemo) {
             Some(why) => format!(" {}{}", icons.read_only(), why.words()),
-            None => format!(" {}", elsewhere_words(fan, app.other_anemo, app.read_only().is_none())),
+            None => format!(" {}", elsewhere_words(fan, app.other_anemo.as_ref(), app.read_only().is_none())),
         };
         Line::styled(words, theme.manual())
     } else if let (Page::Curve, Some(problem)) = (app.page, &app.curves_problem) {
@@ -146,6 +149,11 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
         Line::from(spans)
     };
     frame.render_widget(Paragraph::new(line), area);
+}
+
+/// What helps when anemo cannot hand a fan back.
+fn if_it_stays(app: &App) -> &'static str {
+    if app.daemon { "restart the Mac" } else { "anemo --restore" }
 }
 
 fn page_label(page: Page) -> &'static str {

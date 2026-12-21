@@ -77,8 +77,8 @@ pub enum Want {
     Control,
     /// The screen alone (`--view`).
     View,
-    /// `--restore`.
-    Restore,
+    /// What needs root, fans or not: `--restore`, or a change to the daemon.
+    Root,
 }
 
 /// How it goes about it.

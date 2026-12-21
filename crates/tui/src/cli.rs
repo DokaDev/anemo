@@ -21,6 +21,35 @@ password. sudo anemo does the same. A Mac without fans is not asked.
   -h, --help     this text
   -V, --version  the version";
 
+pub const DAEMON_USAGE: &str = "anemo daemon: has fans follow their curves with no anemo open
+
+usage: anemo daemon install
+       anemo daemon status
+       anemo daemon apply
+       anemo daemon uninstall
+
+It follows the curves you have fans follow in anemo, from the start of the Mac on. While anemo is
+open it steps aside, and goes on when anemo ends. A fan set to Mac or to a speed there is the
+Mac's afterwards. To pause it, set every fan to Mac (A).
+
+  install    install it, or put this version in place of the one installed
+  status     whether it is installed and runs, and what it does; needs no password
+  apply      have it follow the curves in your file, all of them, as they are now
+  uninstall  hand the fans back, and take away all of it; your own file stays as it is";
+
+/// What is asked of, or about, the daemon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Daemon {
+    /// Be it: launchd does this, with its own log.
+    Run {
+        log: bool,
+    },
+    Install,
+    Uninstall,
+    Apply,
+    Status,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Opts {
     pub interval: Duration,
@@ -35,8 +64,8 @@ pub enum Parsed {
     Run(Opts),
     /// Hand every fan back and exit.
     Restore,
-    /// Follow root's curves without a screen, for launchd. Not in the usage: nothing installs it yet.
-    Daemon,
+    /// `anemo daemon …`.
+    Daemon(Daemon),
     /// Internal, for anemo run with sudo: print the curves file, as the user who ran it.
     CurvesRead(std::path::PathBuf),
     /// Internal: write the curves file from stdin, as the user who ran it.
@@ -52,9 +81,16 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Parsed {
     let mut restore = false;
     let mut args = args.into_iter().peekable();
     if args.next_if(|arg| arg == "daemon").is_some() {
-        return match (args.next().as_deref(), args.next()) {
-            (Some("run"), None) => Parsed::Daemon,
-            _ => Parsed::Fail("it is anemo daemon run, and nothing after it".into()),
+        let words: Vec<String> = args.collect();
+        return match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            ["install"] => Parsed::Daemon(Daemon::Install),
+            ["uninstall"] => Parsed::Daemon(Daemon::Uninstall),
+            ["apply"] => Parsed::Daemon(Daemon::Apply),
+            ["status"] => Parsed::Daemon(Daemon::Status),
+            ["run"] => Parsed::Daemon(Daemon::Run { log: false }),
+            ["run", "--log"] => Parsed::Daemon(Daemon::Run { log: true }),
+            [] | ["-h" | "--help"] => Parsed::Exit(DAEMON_USAGE.into()),
+            _ => Parsed::Fail("anemo daemon does not know that: anemo daemon --help".into()),
         };
     }
     while let Some(arg) = args.next() {

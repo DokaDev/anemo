@@ -80,10 +80,22 @@ fn a_view_does_not_restore() {
 }
 
 #[test]
-fn the_daemon_is_two_words_alone_and_not_in_the_usage() {
-    assert_eq!(parse_str(&["daemon", "run"]), Parsed::Daemon);
-    for args in [&["daemon"][..], &["daemon", "stop"], &["daemon", "run", "--view"], &["--view", "daemon", "run"]] {
-        assert!(matches!(parse_str(args), Parsed::Fail(_)), "{args:?}");
+fn the_daemon_has_commands_of_its_own_which_the_usage_does_not_tell_of_yet() {
+    for (words, daemon) in [
+        (&["run"][..], Daemon::Run { log: false }),
+        (&["run", "--log"], Daemon::Run { log: true }),
+        (&["install"], Daemon::Install),
+        (&["uninstall"], Daemon::Uninstall),
+        (&["apply"], Daemon::Apply),
+        (&["status"], Daemon::Status),
+    ] {
+        assert_eq!(parse_str(&[&["daemon"], words].concat()), Parsed::Daemon(daemon));
+        assert!(matches!(parse_str(&[&["daemon"], words, &["more"]].concat()), Parsed::Fail(_)), "{words:?}");
+        assert!(matches!(parse_str(&[&["--view", "daemon"], words].concat()), Parsed::Fail(_)), "{words:?}");
     }
+    for help in [&["daemon"][..], &["daemon", "--help"], &["daemon", "-h"]] {
+        assert_eq!(parse_str(help), Parsed::Exit(DAEMON_USAGE.into()));
+    }
+    assert!(matches!(parse_str(&["daemon", "stop"]), Parsed::Fail(_)));
     assert!(!USAGE.contains("daemon"));
 }

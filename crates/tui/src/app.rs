@@ -124,9 +124,12 @@ pub struct App {
     pub curves_problem: Option<String>,
     /// Why the control lease could not be taken while anemo ran: said as it ends.
     pub no_lease: Option<String>,
-    /// Whether another anemo runs that may hold a fan, when that is known. Asked while a fan is
+    /// Who else runs that may hold a fan, when that is known. Asked while a fan is
     /// held elsewhere.
-    pub other_anemo: Option<bool>,
+    pub other_anemo: Option<Other>,
+    /// A daemon is installed: what does not go back is tried on by it too, once anemo ends, and
+    /// `--restore` is refused while it runs.
+    pub daemon: bool,
     /// The hottest CPU or GPU sensor smoothed as curves read it, for the curve page.
     smoothed: Option<f64>,
     /// How far each fan's drawing has turned.
@@ -182,6 +185,7 @@ impl App {
             curves_problem: None,
             no_lease: None,
             other_anemo: None,
+            daemon: false,
             smoothed: None,
             spin: Spin::default(),
             spin_area: Cell::new(None),
@@ -756,12 +760,13 @@ impl App {
         }
         match request {
             Request::Release { fan } if self.is_held_elsewhere(fan) => {
-                self.notice = Some(elsewhere_words(fan, self.other_anemo, self.read_only().is_none()));
+                self.notice = Some(elsewhere_words(fan, self.other_anemo.as_ref(), self.read_only().is_none()));
                 return None;
             }
             Request::ReleaseAll | Request::HoldAll { .. } | Request::StepAll { .. } | Request::FixAll => {
-                self.notice =
-                    self.held_elsewhere().map(|fan| elsewhere_words(fan, self.other_anemo, self.read_only().is_none()));
+                self.notice = self
+                    .held_elsewhere()
+                    .map(|fan| elsewhere_words(fan, self.other_anemo.as_ref(), self.read_only().is_none()));
             }
             _ => {}
         }
@@ -847,15 +852,27 @@ pub fn control_error(e: ControlError) -> String {
     }
 }
 
+/// Who else runs that may hold a fan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Other {
+    /// The daemon, which has these fans.
+    Daemon(Vec<u8>),
+    /// Another anemo with a screen.
+    Anemo,
+    Nobody,
+}
+
 /// What to say about a fan that reads manual though this anemo does not hold it. Who does cannot
-/// be read; whether another anemo runs can (`other`), and only when none does is handing the fan
-/// back advice. While this one controls the fans (`in_control`) it has the lock, so another that
-/// runs only waits for it, unless it is 0.2.0, which knows no lock.
-pub fn elsewhere_words(fan: u8, other: Option<bool>, in_control: bool) -> String {
+/// be read; who else runs can (`other`), and only when nobody does is handing the fan back advice.
+/// While this one controls the fans (`in_control`) it has the lock, so another that runs only
+/// waits for it, unless it is 0.2.0, which knows no lock.
+pub fn elsewhere_words(fan: u8, other: Option<&Other>, in_control: bool) -> String {
     let who = match other {
-        Some(true) if in_control => " · by another app, or anemo 0.2.0 if it runs",
-        Some(true) => " · another anemo runs and may hold it",
-        Some(false) => " · killed anemo? anemo --restore",
+        Some(Other::Daemon(has)) if has.contains(&fan) => " · the anemo daemon has it follow its curve",
+        Some(Other::Daemon(_)) => " · by another app: the anemo daemon leaves it",
+        Some(Other::Anemo) if in_control => " · by another app, or anemo 0.2.0 if it runs",
+        Some(Other::Anemo) => " · another anemo runs and may hold it",
+        Some(Other::Nobody) => " · killed anemo? anemo --restore",
         None => ": by another app or anemo",
     };
     format!("fan {fan} held elsewhere{who}")

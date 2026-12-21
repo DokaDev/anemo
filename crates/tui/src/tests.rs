@@ -11,9 +11,10 @@ use crossterm::Command;
 
 use super::elevate::{Screen, Step, step};
 use super::{
-    App, Lease, MouseOff, MouseOn, OTHER_ANEMO_EVERY, Others, Parsed, ReadOnly, Refused, allowed, config,
+    App, Lease, MouseOff, MouseOn, OTHER_ANEMO_EVERY, Other, Others, Parsed, ReadOnly, Refused, allowed, config,
     give_back_mouse, in_the_way, restore_with, start, started,
 };
+use super::{daemon, fans_for_a_daemon, other_version, who_else};
 
 fn ansi(command: impl Command) -> String {
     let mut out = String::new();
@@ -198,29 +199,29 @@ fn another_anemo_is_looked_for_only_while_a_fan_is_held_elsewhere() {
     let now = Instant::now();
     let mut app = App::new(Default::default(), OTHER_ANEMO_EVERY, super::Theme::new(Screen::default().depth()));
     let mut others = Others::new();
-    let never = || -> Option<bool> { panic!("it was asked") };
-    app.other_anemo = Some(true);
+    let never = || -> Option<Other> { panic!("it was asked") };
+    app.other_anemo = Some(Other::Anemo);
     app.on_snapshot(Sampler::discover(FakeSmc::m3_pro()).unwrap().sample(now), 0);
     others.look(&mut app, now, never);
     assert!(!others.asking);
     assert_eq!(app.other_anemo, None, "what was known of the last one is forgotten");
     // Held elsewhere: asked once, and anew after a while.
     app.on_snapshot(one_manual().sample(now), 0);
-    others.look(&mut app, now, || Some(true));
+    others.look(&mut app, now, || Some(Other::Anemo));
     assert!(others.asking);
-    assert_eq!(others.answers.blocking_recv(), Some(Some(true)));
+    assert_eq!(others.answers.blocking_recv(), Some(Some(Other::Anemo)));
     others.look(&mut app, now + OTHER_ANEMO_EVERY, never);
     assert_eq!(others.asked_at, Some(now), "one at a time");
     others.asking = false;
     others.look(&mut app, now + OTHER_ANEMO_EVERY / 2, never);
     assert!(!others.asking, "too soon");
-    others.look(&mut app, now + OTHER_ANEMO_EVERY, || Some(false));
-    assert_eq!(others.answers.blocking_recv(), Some(Some(false)));
+    others.look(&mut app, now + OTHER_ANEMO_EVERY, || Some(Other::Nobody));
+    assert_eq!(others.answers.blocking_recv(), Some(Some(Other::Nobody)));
 }
 
 #[test]
 fn the_daemon_without_root_ends_and_asks_for_nothing() {
-    assert_eq!(format!("{:?}", super::daemon(false)), format!("{:?}", std::process::ExitCode::from(2)));
+    assert_eq!(format!("{:?}", super::daemon(false, false)), format!("{:?}", std::process::ExitCode::from(2)));
 }
 
 #[test]
@@ -249,4 +250,40 @@ fn restore_leaves_a_running_daemon_and_any_other_anemo_to_it() {
     assert!(in_the_way(false, &[12]).unwrap().contains("another anemo runs as root (pid [12])"));
     let daemon = in_the_way(true, &[12]).unwrap();
     assert!(daemon.contains("the anemo daemon runs") && daemon.contains("set it to Mac"));
+}
+
+#[test]
+fn who_else_runs_goes_by_the_processes_and_by_what_the_daemon_says() {
+    let told = |state: &str, how: &[&str]| daemon::Status {
+        version: "1.0.0".into(),
+        pid: 7,
+        state: state.into(),
+        hot: false,
+        fans: how.iter().enumerate().map(|(i, how)| (i.to_string(), how.to_string())).collect(),
+    };
+    let follows =
+        told("running", &["following its curve", "with the Mac: it needs root", "held elsewhere, left alone"]);
+    assert_eq!(who_else(Some(follows.clone()), Some(vec![7])), Some(Other::Daemon(vec![0])));
+    assert_eq!(who_else(Some(follows), Some(vec![7, 9])), Some(Other::Daemon(vec![0])), "another waits for it");
+    assert_eq!(who_else(Some(told("idle", &[])), Some(vec![7])), Some(Other::Daemon(vec![])));
+    assert_eq!(who_else(Some(told("aside", &[])), Some(vec![7, 9])), Some(Other::Anemo), "it is aside for that one");
+    assert_eq!(who_else(None, Some(vec![9])), Some(Other::Anemo));
+    assert_eq!(who_else(None, Some(vec![])), Some(Other::Nobody));
+    assert_eq!(who_else(None, None), None);
+}
+
+#[test]
+fn a_daemon_of_another_version_is_told_of_with_what_to_run() {
+    assert_eq!(other_version(None, "2.0.0"), None);
+    assert_eq!(other_version(Some(Some("2.0.0".into())), "2.0.0"), None);
+    for installed in [Some("1.0.0".into()), Some("3.0.0".into()), None] {
+        assert!(other_version(Some(installed), "2.0.0").unwrap().contains("anemo daemon install"));
+    }
+}
+
+#[test]
+fn a_mac_without_fans_gets_no_daemon() {
+    assert!(matches!(fans_for_a_daemon(Ok(0)), Err((why, 2)) if why.contains("no fans")));
+    assert_eq!(fans_for_a_daemon(Ok(2)), Ok(()));
+    assert!(matches!(fans_for_a_daemon(Err(SmcError::NoService)), Err((_, 1))));
 }

@@ -14,10 +14,10 @@ fn a_user_is_asked_once_for_what_needs_root() {
     assert_eq!(step(Want::Control, false, false, true, true), Step::Ask);
     // Recovery does not hang on the fans being counted.
     for fans in [true, false] {
-        assert_eq!(step(Want::Restore, false, false, fans, true), Step::Ask);
+        assert_eq!(step(Want::Root, false, false, fans, true), Step::Ask);
     }
     for [root, asked, fans, terminal] in every() {
-        for want in [Want::Control, Want::View, Want::Restore] {
+        for want in [Want::Control, Want::View, Want::Root] {
             let ask = step(want, root, asked, fans, terminal) == Step::Ask;
             assert!(!ask || (!root && !asked && terminal && want != Want::View), "{want:?}");
         }
@@ -27,7 +27,7 @@ fn a_user_is_asked_once_for_what_needs_root() {
 #[test]
 fn root_is_never_asked_for() {
     for [_, asked, fans, terminal] in every() {
-        for want in [Want::Control, Want::Restore] {
+        for want in [Want::Control, Want::Root] {
             assert_eq!(step(want, true, asked, fans, terminal), Step::Go);
         }
     }
@@ -49,7 +49,7 @@ fn a_mac_without_fans_opens_without_asking() {
 
 #[test]
 fn where_asking_cannot_work_it_says_so() {
-    for want in [Want::Control, Want::Restore] {
+    for want in [Want::Control, Want::Root] {
         assert_eq!(step(want, false, false, true, false), Step::NoTerminal);
         for terminal in [true, false] {
             assert_eq!(step(want, false, true, true, terminal), Step::StillNotRoot, "no loop");

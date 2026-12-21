@@ -124,7 +124,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             Span::styled(format!(" held at {} rpm", format::rpm(target)), theme.manual()),
             Span::styled(" · Enter follows", theme.dim()),
         ]),
-        (None, Some(FanControl::NotBack)) => Line::styled(" NOT BACK: anemo --restore", theme.error()),
+        (None, Some(FanControl::NotBack)) => {
+            Line::styled(format!(" NOT BACK: {}", super::if_it_stays(app)), theme.error())
+        }
         (None, Some(FanControl::Failed(e))) => Line::styled(format!(" not held: {}", control_error(e)), theme.error()),
         (None, Some(FanControl::System)) => Line::styled(" not following · Enter follows it", theme.dim()),
         (None, None) => Line::styled(" anemo cannot control this fan", theme.dim()),

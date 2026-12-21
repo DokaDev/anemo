@@ -22,15 +22,18 @@
 mod tests;
 
 pub mod aside;
+pub mod install;
+mod logfile;
 mod refollow;
 mod watchdog;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write as _};
+use std::panic;
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
-use std::sync::{Arc, mpsc as std_mpsc};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -39,7 +42,7 @@ use anemo_core::curve::Curve;
 use anemo_core::fan::FanMode;
 use anemo_core::sample::{Sampler, Snapshot, fan_count};
 use anemo_core::smc::{SmcError, SmcIo};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
@@ -47,8 +50,9 @@ use crate::app::control_error;
 use crate::config;
 use crate::device::{Command, Device, Message};
 use crate::lease::{self, Lease, Refused, Taken};
-use crate::system_curves::Place;
+use crate::system_curves::{self, Place};
 use aside::{Ask, Server};
+use logfile::LogFile;
 use refollow::{FIRST, LONGEST, Refollow};
 use watchdog::{Leased, Link, Pulse, Rescue};
 
@@ -148,9 +152,30 @@ where
     run(&setup, open, &mut Log::new(log_line), stop).await
 }
 
-/// One line on stderr, which launchd keeps in a file, with the time. A closed one is ignored.
+/// The log's own file, when launchd started the daemon.
+static LOG: OnceLock<Mutex<LogFile>> = OnceLock::new();
+
+/// Has the log written to its file from now on, panics too. Until then, and without one, it goes to
+/// stderr.
+pub fn log_to_file() {
+    match LogFile::open(Path::new(logfile::LOG)) {
+        Ok(file) => {
+            let _ = LOG.set(Mutex::new(file));
+        }
+        Err(e) => log_line(&format!("no log in {}: {e}", logfile::LOG)),
+    }
+    panic::set_hook(Box::new(|info| log_line(&info.to_string().replace('\n', " · "))));
+}
+
+/// One line of the log, with the time. A closed stderr is ignored.
 fn log_line(text: &str) {
-    let _ = writeln!(io::stderr(), "{} anemo daemon: {text}", utc(unix_now()));
+    let line = format!("{} anemo daemon: {text}", utc(unix_now()));
+    match LOG.get() {
+        Some(log) => log.lock().unwrap_or_else(PoisonError::into_inner).line(&line),
+        None => {
+            let _ = writeln!(io::stderr(), "{line}");
+        }
+    }
 }
 
 fn unix_now() -> u64 {
@@ -748,26 +773,47 @@ impl Told {
 /// How a fan runs, without its speed, which changes all the time.
 fn words(state: FanControl, manual: bool) -> String {
     match state {
-        state if manual && !state.owned() => "held elsewhere, left alone".into(),
-        FanControl::System | FanControl::Failed(ControlError::Busy) => "with the Mac".into(),
+        state if manual && !state.owned() => ELSEWHERE.into(),
+        FanControl::System | FanControl::Failed(ControlError::Busy) => WITH_THE_MAC.into(),
         FanControl::Taking { .. } => "being taken".into(),
         FanControl::Held { .. } | FanControl::Following { .. } => "following its curve".into(),
         FanControl::NotBack => "did not go back: set to its maximum, tried again every second".into(),
-        FanControl::Failed(e) => format!("with the Mac: {}", control_error(e)),
+        FanControl::Failed(e) => format!("{WITH_THE_MAC}: {}", control_error(e)),
     }
 }
 
-/// `status.toml`.
-#[derive(Serialize)]
-struct StatusFile<'a> {
-    version: &'a str,
-    pid: u32,
+/// `status.toml`: what the daemon does, for anyone to read.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Status {
+    pub version: String,
+    pub pid: u32,
     /// `running`; `idle`: nothing to follow; or `aside`, for an anemo with a screen.
-    state: &'a str,
+    pub state: String,
     /// A CPU or GPU sensor is too hot, and every followed fan at its maximum.
-    hot: bool,
-    fans: BTreeMap<String, &'a str>,
+    pub hot: bool,
+    /// How each fan runs, in words.
+    pub fans: BTreeMap<String, String>,
 }
+
+impl Status {
+    /// What the daemon says, when it is one of the `alive` processes: a killed one left its file.
+    pub fn read(dir: &Path, owner: u32, alive: &[u32]) -> Option<Status> {
+        let meta = fs::symlink_metadata(dir).ok()?;
+        lease::check(dir, meta.is_dir(), &meta, owner).ok()?;
+        let text = system_curves::read_trusted(&dir.join(STATUS), owner).ok()??;
+        toml::from_str::<Status>(&text).ok().filter(|status| alive.contains(&status.pid))
+    }
+
+    /// The fans it has, or is taking or handing back.
+    pub fn has(&self) -> Vec<u8> {
+        let its = |how: &str| how != ELSEWHERE && !how.starts_with(WITH_THE_MAC);
+        self.fans.iter().filter(|(_, how)| its(how)).filter_map(|(fan, _)| fan.parse().ok()).collect()
+    }
+}
+
+const STATUS: &str = "status.toml";
+const ELSEWHERE: &str = "held elsewhere, left alone";
+const WITH_THE_MAC: &str = "with the Mac";
 
 /// The daemon's own files, in the lease's folder, which the lease has checked by then.
 struct Files {
@@ -783,7 +829,7 @@ struct Files {
 impl Files {
     fn new(dir: &Path) -> Files {
         Files {
-            status: dir.join("status.toml"),
+            status: dir.join(STATUS),
             starts: dir.join("starts"),
             hangs: dir.join("hangs"),
             said: false,
@@ -792,11 +838,11 @@ impl Files {
     }
 
     fn status(&mut self, state: &str, told: Option<&Told>, log: &mut Log<'_>) {
-        let fans = told.map(|t| t.fans.iter().map(|(i, words)| (i.to_string(), words.as_str())).collect());
-        let file = StatusFile {
-            version: env!("CARGO_PKG_VERSION"),
+        let fans = told.map(|t| t.fans.iter().map(|(i, words)| (i.to_string(), words.clone())).collect());
+        let file = Status {
+            version: env!("CARGO_PKG_VERSION").into(),
             pid: std::process::id(),
-            state,
+            state: state.into(),
             hot: told.is_some_and(|t| t.hot),
             fans: fans.unwrap_or_default(),
         };

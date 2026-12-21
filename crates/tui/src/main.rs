@@ -41,7 +41,7 @@ use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
 use anemo_core::control::Controller;
-use anemo_core::sample::{Sampler, Snapshot};
+use anemo_core::sample::{Sampler, Snapshot, fan_count};
 use anemo_core::smc::{AppleSmc, SmcError, SmcIo};
 use anemo_core::system::{self, Machine};
 use crossterm::cursor::Show;
@@ -55,9 +55,10 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio::time::{self, MissedTickBehavior};
 
-use crate::app::{App, ReadOnly};
-use crate::cli::Parsed;
+use crate::app::{App, Other, ReadOnly};
+use crate::cli::{Daemon, Parsed};
 use crate::daemon::aside::{self, Link};
+use crate::daemon::install::{self, Launchctl, Places};
 use crate::device::{Command, Device, Message};
 use crate::edits::{CurveFiles, Edits, saved_curves};
 use crate::elevate::{Screen, Step, Want};
@@ -86,12 +87,26 @@ fn main() -> ExitCode {
     let opts = match parsed {
         Parsed::Run(opts) => opts,
         Parsed::Restore => {
-            return match step(Want::Restore, true) {
+            return match step(Want::Root, true) {
                 Step::Go => restore(),
                 step => ask_or_say(step, "handing the fans back", &args),
             };
         }
-        Parsed::Daemon => return daemon(system::is_root()),
+        Parsed::Daemon(Daemon::Run { log }) => return daemon(system::is_root(), log),
+        Parsed::Daemon(Daemon::Status) => return daemon_status(),
+        Parsed::Daemon(what) => {
+            // Before any password: root would not find a fan either.
+            if what == Daemon::Install
+                && let Err((why, code)) = fans_for_a_daemon(AppleSmc::open().and_then(|smc| fan_count(&smc)))
+            {
+                say(why);
+                return ExitCode::from(code);
+            }
+            return match step(Want::Root, true) {
+                Step::Go => change_daemon(what, curves.as_deref()),
+                step => ask_or_say(step, "changing the anemo daemon", &args),
+            };
+        }
         Parsed::CurvesRead(path) => return curves_read(&path),
         Parsed::CurvesWrite(path) => return curves_write(&path),
         Parsed::Exit(text) => {
@@ -151,6 +166,10 @@ fn main() -> ExitCode {
     let files = CurveFiles { own: curves.as_deref(), daemon: &place };
     let edits = Edits::open(&mut app, files);
     app.on_snapshot(first, 0);
+    let installed = Places::system().installed(&Launchctl);
+    app.daemon = installed.is_some();
+    app.notice = app.notice.take().or(other_version(installed, env!("CARGO_PKG_VERSION")));
+    let has_daemon = app.daemon;
     // In control, the fans whose curve is followed as anemo starts.
     let follow = if control.is_ok() { saved_curves(&app) } else { Vec::new() };
 
@@ -196,7 +215,11 @@ fn main() -> ExitCode {
     drop(commands);
     let all_back = matches!(thread.join(), Ok(true));
     if !all_back {
-        say("not every fan went back to the system: run `anemo --restore`, or restart the Mac");
+        say(if has_daemon {
+            "not every fan went back to the system: the anemo daemon tries on; restart the Mac if one stays"
+        } else {
+            "not every fan went back to the system: run `anemo --restore`, or restart the Mac"
+        });
     }
     // Now the daemon goes on.
     link.end();
@@ -436,13 +459,16 @@ fn first_reading<S: SmcIo>(sampler: &mut Sampler<S>) -> (Instant, Snapshot) {
 
 /// `anemo daemon run`. It never asks for root: launchd starts it with it, and there is nobody to
 /// ask.
-fn daemon(root: bool) -> ExitCode {
+fn daemon(root: bool, log: bool) -> ExitCode {
     if !root {
         say("the daemon controls the fans, which needs root, and it does not ask for it");
         return ExitCode::from(2);
     }
     // Its output is a log, not a screen to put right.
     let _ = panic::take_hook();
+    if log {
+        daemon::log_to_file();
+    }
     match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(runtime) => ExitCode::from(
             runtime.block_on(daemon::serve(daemon::Setup::system(system::boot_session()), AppleSmc::open)),
@@ -464,6 +490,93 @@ fn in_the_way(daemon: bool, others: &[u32]) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Whether this Mac has fans for a daemon; else why not, and the exit status.
+fn fans_for_a_daemon(count: Result<u8, SmcError>) -> Result<(), (String, u8)> {
+    match count {
+        Ok(0) => Err(("this Mac has no fans: there is nothing for a daemon to do".into(), 2)),
+        Ok(_) => Ok(()),
+        Err(e) => Err((describe(&e), 1)),
+    }
+}
+
+/// `anemo daemon install`, `uninstall` and `apply`, as root. `own` is the curves file of the user
+/// who asks for it.
+fn change_daemon(what: Daemon, own: Option<&Path>) -> ExitCode {
+    let mut tell = |line: String| {
+        let _ = writeln!(io::stdout(), "{line}");
+    };
+    let places = Places::system();
+    // Read as that user. One that does not read is not passed over: its curves would be missed.
+    let own = || own.map_or(Ok(None), config::load_saved);
+    let done = match what {
+        Daemon::Install => own().and_then(|own| {
+            let anemo = std::env::current_exe().map_err(|e| e.to_string())?;
+            let this = (anemo.as_path(), env!("CARGO_PKG_VERSION"));
+            install::install(&places, &Launchctl, this, &own.unwrap_or_default(), &mut tell)
+        }),
+        Daemon::Apply => own().and_then(|own| {
+            let own = own.ok_or("you have no curves saved yet: draw one in anemo")?;
+            install::apply(&places, &own, ASIDE_WITHIN, &mut tell)
+        }),
+        _ => {
+            let wrong = install::uninstall(&places, &Launchctl, system::boot_session(), AppleSmc::open, &mut tell);
+            if wrong.is_empty() { Ok(()) } else { Err(wrong.join("\nanemo: ")) }
+        }
+    };
+    match done {
+        Ok(()) => {
+            if what == Daemon::Uninstall {
+                tell("the anemo daemon is uninstalled".into());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            say(why);
+            say("not all of it was done: it can be run again; anemo daemon status says how things are");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `anemo daemon status`, as anyone. The exit status is 0 when it runs, 1 when it does not.
+fn daemon_status() -> ExitCode {
+    let places = Places::system();
+    let alive = system::root_others_named("anemo").unwrap_or_default();
+    let told = daemon::Status::read(&places.lease_dir, lease::OWNER, &alive);
+    let (words, runs) = install::status(&places, &Launchctl, env!("CARGO_PKG_VERSION"), told);
+    for line in words {
+        let _ = writeln!(io::stdout(), "{line}");
+    }
+    ExitCode::from(u8::from(!runs))
+}
+
+/// Who else runs that may hold a fan: by the processes that run as root, and by what the daemon
+/// says of itself.
+fn who_else(told: Option<daemon::Status>, alive: Option<Vec<u32>>) -> Option<Other> {
+    let alive = alive?;
+    Some(match told {
+        Some(told) if !told.has().is_empty() || alive == [told.pid] => Other::Daemon(told.has()),
+        _ if alive.is_empty() => Other::Nobody,
+        _ => Other::Anemo,
+    })
+}
+
+fn look_who_else() -> Option<Other> {
+    let alive = system::root_others_named("anemo");
+    let told = daemon::Status::read(Path::new(lease::DIR), lease::OWNER, alive.as_deref().unwrap_or_default());
+    who_else(told, alive)
+}
+
+/// What to say as anemo opens when the daemon is of another version: both go on working together.
+fn other_version(installed: Option<Option<String>>, this: &str) -> Option<String> {
+    let installed = installed?;
+    if installed.as_deref() == Some(this) {
+        return None;
+    }
+    let installed = installed.unwrap_or_else(|| "of an unknown version".into());
+    Some(format!("the daemon is anemo {installed}, this is {this} · {} has it run this one", install::INSTALL))
 }
 
 /// `--restore`: hands every fan back to the system, for when anemo was killed holding one.
@@ -579,8 +692,8 @@ fn open_terminal() -> io::Result<DefaultTerminal> {
 /// Looks whether another anemo runs that may hold a fan. It goes by the processes: the lock says
 /// so only to whoever tries to take it, which a view must not, and an older anemo has none.
 struct Others {
-    answer: mpsc::Sender<Option<bool>>,
-    answers: mpsc::Receiver<Option<bool>>,
+    answer: mpsc::Sender<Option<Other>>,
+    answers: mpsc::Receiver<Option<Other>>,
     asking: bool,
     asked_at: Option<Instant>,
 }
@@ -593,7 +706,7 @@ impl Others {
 
     /// Asks anew every [`OTHER_ANEMO_EVERY`] while a fan is held elsewhere, on a thread of its
     /// own: neither the screen nor the guard waits for it.
-    fn look(&mut self, app: &mut App, now: Instant, ask: impl FnOnce() -> Option<bool> + Send + 'static) {
+    fn look(&mut self, app: &mut App, now: Instant, ask: impl FnOnce() -> Option<Other> + Send + 'static) {
         if app.held_elsewhere().is_none() {
             app.other_anemo = None;
             return;
@@ -640,7 +753,7 @@ async fn event_loop(
     let mut others = Others::new();
     let result = loop {
         edits.hand_on(app, files, Instant::now());
-        others.look(app, Instant::now(), || system::root_others_named("anemo").map(|pids| !pids.is_empty()));
+        others.look(app, Instant::now(), look_who_else);
         app.advance_spin(Instant::now());
         if let Err(e) = terminal.draw(|frame| ui::render(frame, app)) {
             break Err(e);
