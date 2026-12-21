@@ -2,6 +2,8 @@
 //! of the core goes through. [`AppleSmc`] is the real one, over IOKit; `fake::FakeSmc`
 //! (feature `test-util`) is a scripted one for tests.
 
+// A demo build has a stand-in that cannot be opened: see `anemo-tui`, feature `demo`.
+#[cfg_attr(feature = "demo", path = "smc/no_apple.rs")]
 mod apple;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fake;
@@ -31,10 +33,12 @@ impl Key {
     }
 
     /// The key whose code the SMC gives as a number.
+    #[cfg_attr(feature = "demo", allow(dead_code))]
     pub(crate) const fn from_code(code: u32) -> Key {
         Key(code)
     }
 
+    #[cfg_attr(feature = "demo", allow(dead_code))]
     pub(crate) const fn code(self) -> u32 {
         self.0
     }

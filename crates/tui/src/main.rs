@@ -8,6 +8,9 @@
 //! aborts, and an abort hands nothing back. So the terminal is restored without printing, and
 //! the rest is written to stderr ignoring a closed one.
 
+// A demo build never starts the real anemo, which is then dead code.
+#![cfg_attr(feature = "demo", allow(dead_code))]
+
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 compile_error!("anemo runs on Apple Silicon Macs only");
 
@@ -15,6 +18,8 @@ mod app;
 mod cli;
 mod config;
 mod daemon;
+#[cfg(feature = "demo")]
+mod demo;
 mod device;
 mod edits;
 mod elevate;
@@ -79,6 +84,14 @@ const OTHER_ANEMO_EVERY: Duration = Duration::from_secs(3);
 
 fn main() -> ExitCode {
     install_panic_hook();
+    #[cfg(feature = "demo")]
+    let start = demo::main;
+    #[cfg(not(feature = "demo"))]
+    let start = anemo;
+    start()
+}
+
+fn anemo() -> ExitCode {
     let Started { asked, args, parsed, curves, screen } = started(std::env::args_os().skip(1).collect());
     let step = |want, fans| elevate::step(want, system::is_root(), asked, fans, io::stdin().is_terminal());
     let opts = match parsed {
@@ -790,10 +803,17 @@ async fn event_loop(
     let mut others = Others::new();
     let result = loop {
         edits.hand_on(app, files, Instant::now());
-        others.look(app, Instant::now(), look_who_else);
+        // A simulated Mac runs no other anemo, and the processes of this one say nothing about it.
+        let who_else: fn() -> Option<Other> = if cfg!(feature = "demo") { || None } else { look_who_else };
+        others.look(app, Instant::now(), who_else);
         app.advance_spin(Instant::now());
         app.watch_unlock(Instant::now());
-        if let Err(e) = terminal.draw(|frame| ui::render(frame, app)) {
+        let drawn = terminal.draw(|frame| {
+            ui::render(frame, app);
+            #[cfg(feature = "demo")]
+            demo::stamp(frame.buffer_mut());
+        });
+        if let Err(e) = drawn {
             break Err(e);
         }
         tokio::select! {

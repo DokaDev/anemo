@@ -40,8 +40,8 @@ impl Place {
         Place { top: "/".into(), dir: "/Library/Application Support/anemo".into(), owner: 0 }
     }
 
-    /// One below `top`, for a test: what is above `top` is not checked.
-    #[cfg(test)]
+    /// One below `top`, for a test or the demo: what is above `top` is not checked.
+    #[cfg(any(test, feature = "demo"))]
     pub fn below(top: &Path, owner: u32) -> Place {
         Place { top: top.into(), dir: top.join("Support").join("anemo"), owner }
     }

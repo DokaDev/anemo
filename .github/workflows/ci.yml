@@ -31,6 +31,17 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # anemo on a simulated Mac (feature `demo`), which is never shipped.
+      - run: cargo clippy -p anemo-tui --all-targets --features demo --locked -- -D warnings
+      - run: cargo test -p anemo-tui --features demo --locked --bins
+      # So that the release's check cannot pass for want of anything to find.
+      - name: The demo build is told apart
+        run: |
+          cargo build --locked -p anemo-tui --features demo
+          if bash .github/scripts/no-demo.sh target/debug/anemo; then
+            echo "the check of the release does not see a demo build" >&2
+            exit 1
+          fi
 
   # The workflows (with the shell of their steps) and the scripts they run.
   actionlint:

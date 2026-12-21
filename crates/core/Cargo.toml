@@ -12,6 +12,9 @@ publish.workspace = true
 [features]
 # smc::fake::FakeSmc, a scripted SMC for the tests of this crate and of the TUI.
 test-util = []
+# No real SMC: `AppleSmc` cannot be opened and nothing reaches IOKit. For the demo build of
+# anemo, which is never shipped.
+demo = ["test-util"]
 
 [lints]
 workspace = true
