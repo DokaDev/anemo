@@ -17,11 +17,15 @@ const GUARDED_KEYS: [&str; 7] = ["Tp0a", "Tp0b", "Tp0c", "Te05", "Te0H", "Tg0U",
 
 /// A rig whose CPU and GPU sensors all read `celsius` from the start.
 fn rig_at(celsius: f32) -> Rig {
+    rig(smc_at(celsius))
+}
+
+fn smc_at(celsius: f32) -> FakeSmc {
     let smc = FakeSmc::m3_pro();
     for k in GUARDED_KEYS {
         smc.set_flt(k, celsius);
     }
-    rig(smc)
+    smc
 }
 
 fn rig(smc: FakeSmc) -> Rig {
@@ -882,6 +886,134 @@ fn a_blind_guard_turns_hot_when_the_sensors_read_warm_again_and_lets_go_when_coo
     r.smc.set_flt("Tp0a", 60.0);
     tick_until_guard_lets_go(&mut r, 3000);
     assert_eq!(r.fan(0), held(5349.0));
+}
+
+/// `rig`, handing the fans back when no CPU or GPU sensor reads.
+fn rig_releasing(smc: FakeSmc) -> Rig {
+    let mut r = rig(smc);
+    r.control = r.control.with_blind(BlindPolicy::Release);
+    r
+}
+
+/// No CPU or GPU sensor reads a temperature any more.
+fn blind(r: &Rig) {
+    for k in GUARDED_KEYS {
+        r.smc.set_flt(k, -3.1);
+    }
+}
+
+const BLIND: FanControl = FanControl::Failed(ControlError::Blind);
+
+#[test]
+fn a_blind_guard_that_releases_hands_every_fan_back_and_the_unlock() {
+    let smc = FakeSmc::m3_pro();
+    smc.lock_manual(0);
+    let mut r = rig_releasing(smc);
+    r.request(on_ramp(0), 0);
+    r.request(hold(1, 2000.0), 0);
+    r.step(100);
+    assert!(matches!(r.fan(0), FanControl::Following { .. }), "{:?}", r.fan(0));
+    assert_eq!((r.fan(1), r.smc.u8_of("Ftst")), (held(2000.0), Some(1)));
+    blind(&r);
+    r.tick(1000);
+    assert!(r.fan(0).owned() && r.fan(1).owned(), "one blind sample is let pass");
+    let before = r.written().len();
+    r.tick(2000);
+    assert_eq!((r.fan(0), r.fan(1)), (BLIND, BLIND));
+    assert_eq!(r.control.status().guard, Some(Guard::Blind));
+    assert_eq!(r.written()[before..], ["F0Md=0", "F1Md=0", "Ftst=0"], "and no fan sent to its maximum first");
+    assert!(!r.control.owns_any());
+    r.tick(3000);
+    assert_eq!(r.control.status().guard, None, "nothing held, nothing to do");
+    assert_eq!(r.fan(0), BLIND, "still says why");
+}
+
+#[test]
+fn a_fan_being_taken_when_the_sensors_go_is_handed_back() {
+    let smc = FakeSmc::m3_pro();
+    smc.lock_manual(1000);
+    let mut r = rig_releasing(smc);
+    r.request(hold(0, 2000.0), 0);
+    blind(&r);
+    r.tick(1000);
+    assert!(matches!(r.fan(0), FanControl::Taking { .. }), "{:?}", r.fan(0));
+    r.tick(2000);
+    assert_eq!(r.fan(0), BLIND);
+    assert_eq!(r.smc.u8_of("Ftst"), Some(0));
+    r.step(2100);
+    assert_eq!(r.fan(0), BLIND, "not tried again");
+}
+
+#[test]
+fn a_blind_hand_back_ends_at_0_when_writes_land_late() {
+    let smc = FakeSmc::m3_pro();
+    smc.lag_writes("F0Md", 3);
+    smc.lag_writes("F1Md", 3);
+    let mut r = rig_releasing(smc);
+    r.request(on_ramp(0), 0);
+    r.request(on_ramp(1), 0);
+    blind(&r);
+    r.tick(1000);
+    r.tick(2000);
+    r.smc.land_writes();
+    assert_eq!((r.smc.u8_of("F0Md"), r.smc.u8_of("F1Md")), (Some(0), Some(0)));
+    assert_eq!((r.fan(0), r.fan(1)), (BLIND, BLIND));
+}
+
+#[test]
+fn a_fan_that_will_not_go_back_when_blind_is_left_fast_and_retried() {
+    let mut r = rig_releasing(FakeSmc::m3_pro());
+    r.request(hold(0, 1400.0), 0);
+    r.smc.refuse("F0Md", 0x86);
+    blind(&r);
+    r.tick(1000);
+    r.tick(2000);
+    assert_eq!(r.fan(0), FanControl::NotBack);
+    assert_eq!(r.smc.flt_of("F0Tg"), Some(5349.0));
+    let quick = Instant::now();
+    r.tick(3000);
+    assert!(quick.elapsed() < Duration::from_millis(500), "one quick try a sample from then on");
+    r.smc.allow("F0Md");
+    r.tick(4000);
+    assert_eq!((r.fan(0), r.smc.u8_of("F0Md")), (FanControl::System, Some(0)));
+}
+
+#[test]
+fn a_guard_that_releases_when_blind_still_sends_a_hot_fan_to_its_max() {
+    let mut r = rig_releasing(FakeSmc::m3_pro());
+    r.request(hold(0, 1400.0), 0);
+    r.smc.set_flt("Tp0b", 101.0);
+    r.tick(1000);
+    assert_eq!(r.fan(0), held(5349.0));
+    assert_eq!(r.control.status().guard, Some(Guard::Hot(101.0)));
+    blind(&r);
+    r.tick(2000);
+    assert_eq!(r.fan(0), held(5349.0), "one blind sample changes nothing");
+    r.tick(3000);
+    assert_eq!(r.fan(0), BLIND);
+}
+
+#[test]
+fn after_a_blind_hand_back_a_fan_can_follow_again_once_the_sensors_read() {
+    let mut r = rig_releasing(smc_at(60.0));
+    r.request(on_ramp(0), 0);
+    blind(&r);
+    r.tick(1000);
+    r.tick(2000);
+    assert_eq!(r.fan(0), BLIND);
+    r.request(on_ramp(0), 2500);
+    r.tick(3000);
+    assert_eq!((r.fan(0), r.smc.u8_of("F0Md")), (BLIND, Some(0)), "still blind: back at the next sample");
+    for k in GUARDED_KEYS {
+        r.smc.set_flt(k, 60.0);
+    }
+    r.tick(4000);
+    assert_eq!(r.fan(0), BLIND, "the controller does not take it again by itself");
+    r.request(on_ramp(0), 4500);
+    r.tick(5000);
+    r.tick(6000);
+    assert_eq!(r.fan(0), following(ramp_rpm(60.0)));
+    assert_eq!(r.control.status().guard, None);
 }
 
 /// A curve from a minimum at 45 °C to the maximum at 90 °C.

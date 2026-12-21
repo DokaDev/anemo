@@ -17,7 +17,8 @@
 //! - a fan whose mode reads manual when anemo did not set it belongs to someone else: not taken;
 //! - when the hottest CPU or GPU sensor, smoothed over a few seconds, reaches [`GUARD_CELSIUS`],
 //!   or a single reading reaches [`GUARD_SPIKE_CELSIUS`], or none can be read, every fan anemo
-//!   owns goes to its maximum and stays there until the user lowers it after it cools;
+//!   owns goes to its maximum and stays there until the user lowers it after it cools (with
+//!   [`BlindPolicy::Release`], when none can be read it goes back to the system instead);
 //! - the unlock is written only when the fan's mode reads 3, the firmware holding it; any other
 //!   refusal is not answered with a write to `Ftst`;
 //! - a mode key must be a one-byte `ui8 ` and a target a four-byte `flt `, else the fan is left
@@ -71,7 +72,7 @@ pub const GUARD_SPIKE_CELSIUS: f64 = 100.0;
 pub const GUARD_HYSTERESIS: f64 = 5.0;
 /// How often the guard must look while anemo holds a fan, whatever the sampling interval.
 pub const GUARD_EVERY: Duration = Duration::from_secs(1);
-/// Samples in a row with no CPU or GPU temperature before the guard acts as if it were hot.
+/// Samples in a row with no CPU or GPU temperature before the guard acts ([`BlindPolicy`]).
 const BLIND_SAMPLES: u32 = 2;
 /// How fast a fan on a curve may slow down, rpm per second.
 pub const CURVE_EASE_RPM_PER_S: f64 = 50.0;
@@ -131,6 +132,8 @@ pub enum ControlError {
     Timeout,
     /// The system took the fan back more than [`MAX_RETAKES`] times.
     TakenBack,
+    /// No CPU or GPU sensor could be read, and [`BlindPolicy::Release`] handed the fan back.
+    Blind,
     /// The SMC refused a write.
     Refused(SmcError),
 }
@@ -141,7 +144,18 @@ impl From<SmcError> for ControlError {
     }
 }
 
-/// Why the guard holds every fan at its maximum.
+/// What the guard does with the fans anemo owns when no CPU or GPU sensor can be read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlindPolicy {
+    /// Sends them to their maximum, as if it were hot: someone is there to lower them.
+    #[default]
+    Max,
+    /// Hands them back to the system: no one may be there.
+    Release,
+}
+
+/// Why the guard acts: it holds every fan at its maximum, or has just handed them back
+/// ([`BlindPolicy::Release`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Guard {
     /// A CPU or GPU sensor reached [`GUARD_CELSIUS`]; this is the hottest it read.
@@ -183,7 +197,7 @@ pub enum Request {
 pub struct ControlStatus {
     /// Each controllable fan by index.
     pub fans: Vec<(u8, FanControl)>,
-    /// Why every held fan is at its maximum, while the guard acts.
+    /// Why every held fan is at its maximum, or was just handed back, while the guard acts.
     pub guard: Option<Guard>,
     /// anemo set `Ftst` and could not write it back yet: it keeps trying.
     pub unlock_not_back: bool,
@@ -267,6 +281,7 @@ pub struct Controller {
     /// When writing `Ftst` back was last tried.
     ftst_last_try: Option<Instant>,
     guard: Option<Guard>,
+    blind_policy: BlindPolicy,
     /// Samples in a row without a CPU or GPU temperature.
     blind: u32,
     /// The hottest CPU or GPU sensor in the last sample, for the guard.
@@ -327,6 +342,7 @@ impl Controller {
             unlocked: false,
             ftst_last_try: None,
             guard: None,
+            blind_policy: BlindPolicy::default(),
             blind: 0,
             hottest,
             smoothed: hottest,
@@ -335,6 +351,12 @@ impl Controller {
             ftst_back: None,
             ftst_reclaimed: false,
         })
+    }
+
+    /// The same controller, doing `policy` when no CPU or GPU sensor can be read.
+    pub fn with_blind(mut self, policy: BlindPolicy) -> Controller {
+        self.blind_policy = policy;
+        self
     }
 
     pub fn status(&self) -> ControlStatus {
@@ -776,8 +798,9 @@ impl Controller {
     /// The guard: every fan anemo owns goes to its maximum while the smoothed hottest CPU or GPU
     /// sensor is at [`GUARD_CELSIUS`], a single reading at [`GUARD_SPIKE_CELSIUS`], or none
     /// reads; it lets go once the smoothed hottest is [`GUARD_HYSTERESIS`] below. The fans stay
-    /// where they are then: curves ease down, held fans wait for the user. Reads the sample
-    /// `step` took in.
+    /// where they are then: curves ease down, held fans wait for the user. With
+    /// [`BlindPolicy::Release`], when none reads the fans go back to the system instead. Reads
+    /// the sample `step` took in.
     fn guard<S: SmcIo>(&mut self, smc: &S) {
         let (raw, smoothed) = (self.hottest, self.smoothed);
         self.blind = if raw.is_some() { 0 } else { self.blind + 1 };
@@ -793,9 +816,14 @@ impl Controller {
         }
         if let Some(trip) = trip {
             self.guard = Some(trip);
+            let hand_back = trip == Guard::Blind && self.blind_policy == BlindPolicy::Release;
             for i in 0..self.slots.len() {
                 let max = self.slots[i].max.floor();
                 match self.slots[i].state {
+                    // A fan that did not go back is `step`'s to retry, at its maximum meanwhile.
+                    FanControl::Held { .. } | FanControl::Following { .. } | FanControl::Taking { .. } if hand_back => {
+                        self.give_up(smc, i, ControlError::Blind)
+                    }
                     FanControl::Held { target } | FanControl::Following { target } if target < max => {
                         self.hold_at(smc, i, max)
                     }

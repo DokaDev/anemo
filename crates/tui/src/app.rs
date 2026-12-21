@@ -822,6 +822,7 @@ pub fn control_error(e: ControlError) -> String {
         ControlError::Busy => "another program holds it".into(),
         ControlError::Timeout => "the firmware kept it".into(),
         ControlError::TakenBack => "the system kept taking it back".into(),
+        ControlError::Blind => "no CPU/GPU temperature".into(),
         ControlError::Refused(e) => format!("the SMC refused ({e})"),
     }
 }
