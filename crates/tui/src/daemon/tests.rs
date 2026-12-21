@@ -536,6 +536,8 @@ fn a_panic_of_the_device_thread_hands_the_fans_back_and_has_it_started_anew() {
 const CHILD: &str = "ANEMO_TEST_DAEMON_IN";
 /// Set to have its SMC hang once both fans follow.
 const HANGS: &str = "ANEMO_TEST_DAEMON_HANGS";
+/// Set to have it told to end as it opens the SMC, before anything else.
+const ENDS: &str = "ANEMO_TEST_DAEMON_ENDS";
 
 /// Not a test of itself: the daemon as it is served, on a fake SMC, for the tests that need a
 /// process. It ends with 40 more than its status, so nothing else is taken for it.
@@ -558,7 +560,11 @@ fn the_daemon_in_a_process() {
         // The watchdog's own connection, any after the first, does not hang.
         let opened = Arc::new(AtomicBool::new(false));
         move || {
-            let gate = if opened.swap(true, Ordering::SeqCst) { Arc::default() } else { reads.clone() };
+            let again = opened.swap(true, Ordering::SeqCst);
+            if !again && std::env::var_os(ENDS).is_some() {
+                signal(std::process::id(), "TERM");
+            }
+            let gate = if again { Arc::default() } else { reads.clone() };
             Ok(Hanging { smc: smc.clone(), writes: Arc::default(), reads: gate })
         }
     };
@@ -583,15 +589,23 @@ impl Drop for Child {
     }
 }
 
+fn signal(pid: u32, name: &str) {
+    let done = Process::new("/bin/kill").args([format!("-{name}"), pid.to_string()]).status();
+    assert!(done.unwrap().success());
+}
+
 impl Child {
-    /// The daemon in `s`, both fans following.
-    fn start(s: &Scratch, hangs: bool) -> Child {
+    /// The daemon in `s`, with `what` set for it.
+    fn spawn(s: &Scratch, what: Option<&str>) -> Child {
         let mut process = Process::new(std::env::current_exe().unwrap());
         process.args(["--exact", "daemon::tests::the_daemon_in_a_process", "--nocapture"]).env(CHILD, &s.0);
-        if hangs {
-            process.env(HANGS, "1");
-        }
-        let child = Child(process.stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap());
+        process.envs(what.map(|what| (what, "1")));
+        Child(process.stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap())
+    }
+
+    /// The daemon in `s`, both fans following.
+    fn start(s: &Scratch, hangs: bool) -> Child {
+        let child = Child::spawn(s, hangs.then_some(HANGS));
         let until = Instant::now() + Duration::from_secs(20);
         while !follows(&s.0) {
             assert!(Instant::now() < until, "it does not follow");
@@ -601,8 +615,7 @@ impl Child {
     }
 
     fn signal(&self, name: &str) {
-        let done = Process::new("/bin/kill").args([format!("-{name}"), self.0.id().to_string()]).status();
-        assert!(done.unwrap().success());
+        signal(self.0.id(), name);
     }
 
     /// Waits for its end: its exit status, and its log.
@@ -633,6 +646,14 @@ fn every_signal_that_ends_it_hands_the_fans_back() {
         assert!(log.contains(&format!("Z anemo daemon: SIG{signal}: handing the fans back")), "{log}");
         assert!(!s.run_dir("owned").exists() && !s.run_dir("status.toml").exists());
     }
+}
+
+#[test]
+fn a_signal_that_comes_before_it_took_any_fan_ends_it_well_too() {
+    let s = Scratch::following("early", &[0, 1]);
+    let (code, log) = Child::spawn(&s, Some(ENDS)).end();
+    assert_eq!(code, Some(40), "{log}");
+    assert!(log.contains("SIGTERM: ") && !s.run_dir("owned").exists(), "{log}");
 }
 
 #[test]

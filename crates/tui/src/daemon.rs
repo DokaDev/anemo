@@ -124,7 +124,7 @@ where
         return 1;
     };
     // Taken and ignored, so a stop cannot freeze a followed fan and its guard.
-    let _stop = signal(SignalKind::from_raw(crate::SIGTSTP));
+    let _stop = signal(SignalKind::from_raw(crate::signals::SIGTSTP));
     let stop = async {
         tokio::select! {
             _ = terminate.recv() => "SIGTERM",

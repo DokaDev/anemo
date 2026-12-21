@@ -1,18 +1,23 @@
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command as Process, Stdio};
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use anemo_core::control::{FanControl, Request};
+use anemo_core::control::{Controller, FanControl, Request};
 use anemo_core::sample::Sampler;
-use anemo_core::smc::SmcError;
 use anemo_core::smc::fake::FakeSmc;
+use anemo_core::smc::{Key, KeyInfo, SmcError, SmcIo};
 use crossterm::Command;
 
+use super::device::{self, Device, Message};
 use super::elevate::{Screen, Step, step};
+use super::signals::Told;
 use super::{
     App, Lease, MouseOff, MouseOn, OTHER_ANEMO_EVERY, Other, Others, Parsed, ReadOnly, Refused, allowed, config,
-    give_back_mouse, in_the_way, restore_with, start, started,
+    give_back_mouse, in_the_way, lease, restore_whole, restore_with, signals, start, started,
 };
 use super::{daemon, fans_for_a_daemon, other_version, who_else};
 
@@ -286,4 +291,105 @@ fn a_mac_without_fans_gets_no_daemon() {
     assert!(matches!(fans_for_a_daemon(Ok(0)), Err((why, 2)) if why.contains("no fans")));
     assert_eq!(fans_for_a_daemon(Ok(2)), Ok(()));
     assert!(matches!(fans_for_a_daemon(Err(SmcError::NoService)), Err((_, 1))));
+}
+
+/// An SMC that has this process sent a signal as it is first written to, and goes on once that is
+/// under way.
+struct Signalled {
+    smc: Arc<FakeSmc>,
+    signal: String,
+    sent: AtomicBool,
+}
+
+impl SmcIo for Signalled {
+    fn key_count(&self) -> Result<u32, SmcError> {
+        self.smc.key_count()
+    }
+
+    fn key_at(&self, index: u32) -> Result<Key, SmcError> {
+        self.smc.key_at(index)
+    }
+
+    fn key_info(&self, key: Key) -> Result<KeyInfo, SmcError> {
+        self.smc.key_info(key)
+    }
+
+    fn read_with(&self, key: Key, info: KeyInfo) -> Result<Vec<u8>, SmcError> {
+        self.smc.read_with(key, info)
+    }
+
+    fn write_with(&self, key: Key, info: KeyInfo, bytes: &[u8]) -> Result<(), SmcError> {
+        let written = self.smc.write_with(key, info, bytes);
+        if !self.sent.swap(true, Ordering::SeqCst) {
+            let id = std::process::id().to_string();
+            assert!(Process::new("/bin/kill").args([&format!("-{}", self.signal), &id]).status().unwrap().success());
+        }
+        written
+    }
+}
+
+/// Set for a process of its own: what it is to do, the signal, and the folder for its lease.
+const CHILD: &str = "ANEMO_TEST_SIGNALLED";
+
+/// Not a test of itself: an anemo that is sent a signal by its first write to the SMC, for the test
+/// that needs a process. It ends with 40 when every fan went back.
+#[test]
+fn an_anemo_signalled_by_its_first_write() {
+    let Some(told) = std::env::var_os(CHILD) else { return };
+    let told: Vec<String> = told.into_string().unwrap().split(' ').map(str::to_owned).collect();
+    let [what, signal, dir] = &told[..] else { panic!("{told:?}") };
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let signalled = Signalled { smc: smc.clone(), signal: signal.clone(), sent: AtomicBool::new(false) };
+    let dir = Path::new(dir);
+    let owner = fs::metadata(dir).unwrap().uid();
+    let lease = Lease::acquire(&dir.join("run"), owner, None);
+    if what == "restore" {
+        for key in ["F0Md", "F1Md", "Ftst"] {
+            smc.set_u8(key, 1);
+        }
+        assert_eq!(restore_whole(lease, || Ok(signalled), &mut Vec::new()), 0);
+    } else {
+        let mut sampler = Sampler::discover(signalled).unwrap();
+        let now = Instant::now();
+        let first = sampler.sample(now);
+        let control = Controller::new(sampler.smc(), &first, now).unwrap();
+        let device = Device::new(sampler, Some(control), Some(lease.unwrap()));
+        let (commands, inbox) = std::sync::mpsc::channel();
+        let (out, mut messages) = tokio::sync::mpsc::channel(64);
+        commands.send(device::Command::Control(Request::Hold { fan: 0, rpm: 2000.0 })).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (mut signals, thread) = signals::before(&runtime, || {
+            let thread = std::thread::spawn(move || device.run(Duration::from_secs(1), inbox, out));
+            // The fan is held, and the signal under way, before anything else is done.
+            while !matches!(messages.blocking_recv(), Some(Message::Control(_))) {}
+            Ok(thread)
+        })
+        .unwrap();
+        assert_eq!(smc.u8_of("F0Md"), Some(1));
+        let next = async { tokio::time::timeout(Duration::from_secs(10), signals.next()).await };
+        assert_eq!(runtime.block_on(next).expect("it is acted on, though it came before"), Told::End);
+        commands.send(device::Command::Quit).unwrap();
+        assert!(thread.join().unwrap());
+    }
+    assert_eq!(["F0Md", "F1Md", "Ftst"].map(|key| smc.u8_of(key)), [Some(0); 3]);
+    assert!(!dir.join("run").join(lease::MARKER).exists());
+    std::process::exit(40);
+}
+
+#[test]
+fn a_signal_that_comes_with_the_first_write_ends_it_with_every_fan_back() {
+    for (what, signal) in [("run", "TERM"), ("run", "HUP"), ("run", "INT"), ("run", "QUIT"), ("restore", "INT")] {
+        let dir: PathBuf = std::env::temp_dir().join(format!("anemo-signal-{}-{what}-{signal}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let child = Process::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::an_anemo_signalled_by_its_first_write", "--nocapture"])
+            .env(CHILD, format!("{what} {signal} {}", dir.display()))
+            .stdout(Stdio::null())
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&child.stderr);
+        assert_eq!(child.status.code(), Some(40), "{what}, SIG{signal}: {:?} {log}", child.status);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
