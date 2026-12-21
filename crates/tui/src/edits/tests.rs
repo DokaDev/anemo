@@ -490,3 +490,25 @@ fn a_view_says_that_the_daemon_goes_by_its_own_curves() {
     r.with(Edits::save);
     assert!(r.app.notice.is_none());
 }
+
+#[test]
+fn an_off_pressed_while_waiting_gets_to_the_daemon_though_its_file_did_not_read_on_taking_over() {
+    let mut r = Rig::new("moment").waiting();
+    // Off, on the curve page: it asks for nothing yet.
+    r.key(KeyCode::Char('c'));
+    assert!(!r.key(KeyCode::Char('a')));
+    let folder = r.root.join("Support/anemo");
+    let chmod = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+    chmod(0o777);
+    assert!(r.take_over(SOON).is_empty(), "nothing is followed on a guess");
+    assert!(r.app.notice.as_deref().is_some_and(|n| n.contains("the daemon's curves cannot be read")));
+    assert!(follow(&r.app.curves).is_empty(), "the screen stays as it was");
+    let now = Instant::now();
+    r.hand_on(now);
+    assert!(r.with(|edits, app, files| edits.last(app, files)).is_err(), "were it to end now, it would say so");
+    chmod(0o755);
+    assert_eq!(follow(&r.daemons()), [0]);
+    r.hand_on(now + AGAIN);
+    assert!(follow(&r.daemons()).is_empty());
+    assert_eq!(r.with(|edits, app, files| edits.last(app, files)), Ok(()));
+}
