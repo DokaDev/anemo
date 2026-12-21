@@ -278,7 +278,7 @@ fn when_no_temperature_reads_any_more_the_fans_go_back_to_the_mac() {
                 }
                 blind = true;
             }
-            blind && log.matches("no CPU/GPU temperature").count() == 2 && modes(&smc) == BACK
+            blind && log.matches("with the Mac: no ").count() == 2 && modes(&smc) == BACK
         },
     );
     assert_eq!(code, 0, "{log}");
