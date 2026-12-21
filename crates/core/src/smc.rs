@@ -86,6 +86,9 @@ pub struct KeyInfo {
 /// The SMC result byte for a key that does not exist.
 pub(crate) const RESULT_NO_KEY: u8 = 0x84;
 
+/// The SMC result byte for a mode write to a fan that the system keeps to itself just then.
+pub(crate) const RESULT_LOCKED: u8 = 0x82;
+
 /// `kIOReturnNotPrivileged`: a write from a process without root.
 pub(crate) const KERN_NOT_PRIVILEGED: i32 = 0xe000_02c1_u32 as i32;
 
@@ -112,6 +115,11 @@ pub enum SmcError {
 impl SmcError {
     pub(crate) fn is_missing_key(&self) -> bool {
         matches!(self, SmcError::Result(RESULT_NO_KEY))
+    }
+
+    /// A mode write refused because the system keeps the fan to itself.
+    pub(crate) fn is_locked(&self) -> bool {
+        matches!(self, SmcError::Result(RESULT_LOCKED))
     }
 
     /// A write refused because the process is not root.

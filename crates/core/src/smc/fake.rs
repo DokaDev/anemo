@@ -4,10 +4,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 
-use super::{KERN_NOT_PRIVILEGED, Key, KeyInfo, RESULT_NO_KEY, SmcError, SmcIo};
-
-/// The result byte the firmware gives a mode write while it holds the fans itself.
-pub const RESULT_LOCKED: u8 = 0x82;
+use super::{KERN_NOT_PRIVILEGED, Key, KeyInfo, RESULT_LOCKED, RESULT_NO_KEY, SmcError, SmcIo};
 
 #[derive(Default)]
 pub struct FakeSmc {
@@ -24,6 +21,8 @@ struct State {
     /// many more of them have been tried.
     locked: Option<u32>,
     tries_since_unlock: u32,
+    /// Once `Ftst` is 0 again the fans read 0, and refuse, until [`FakeSmc::reclaim`].
+    reclaims_late: bool,
     /// Writes to these keys fail with this result byte.
     refused: BTreeMap<Key, u8>,
     /// Writes to these keys land only after this many more reads of the key: until then reads
@@ -92,6 +91,18 @@ impl FakeSmc {
         let mut state = self.state();
         state.locked = Some(tries);
         state.hold_automatic_fans();
+    }
+
+    /// After [`lock_manual`](Self::lock_manual): from now on writing `Ftst` back to 0 leaves the
+    /// fans reading 0, though mode writes are refused, until [`reclaim`](Self::reclaim). The real
+    /// system takes seconds to take its fans back.
+    pub fn reclaim_late(&self) {
+        self.state().reclaims_late = true;
+    }
+
+    /// The system has its fans back: every one in automatic mode reads 3.
+    pub fn reclaim(&self) {
+        self.state().hold_automatic_fans();
     }
 
     /// From now on writes to `name` fail with `result`.
@@ -252,7 +263,7 @@ impl State {
             self.tries_since_unlock = 0;
         }
         self.keys.insert(key, (ty, bytes.to_vec()));
-        if ftst && bytes == [0] && self.locked.is_some() {
+        if ftst && bytes == [0] && self.locked.is_some() && !self.reclaims_late {
             self.hold_automatic_fans();
         }
     }

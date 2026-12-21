@@ -87,6 +87,8 @@ The SMC enforces nothing, so anemo does:
   another program takes at a target of its own is left to it.
 - A fan whose mode reads manual when anemo did not set it is held elsewhere, most likely by
   another app, and is not taken. Quit other fan apps (Macs Fan Control, Stats' fan control) first.
+- macOS needs a few seconds to have a fan again after it was handed back, and refuses it until
+  then. A fan asked for meanwhile is waited for (`taking…`), for 10 seconds at most.
 - When the hottest CPU or GPU sensor, averaged over a few seconds, reaches 95 °C, or one
   reading reaches 100 °C, or there is no temperature, every fan anemo holds goes to its
   maximum, and no lower target is taken until the average is below 90 °C. Cooling only goes up;

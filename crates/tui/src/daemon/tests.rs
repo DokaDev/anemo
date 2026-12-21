@@ -142,6 +142,28 @@ fn it_follows_the_curves_and_hands_the_fans_back_as_it_ends() {
 }
 
 #[test]
+fn fans_an_anemo_handed_back_just_now_are_taken_once_the_system_has_them_again() {
+    let s = Scratch::following("just-back", &[0, 1]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    smc.lock_manual(0);
+    smc.reclaim_late();
+    for key in ["F0Md", "F1Md"] {
+        smc.set_u8(key, 0);
+    }
+    let (code, log) = s.run(
+        || Ok(smc.clone()),
+        |log| {
+            if log.matches("being taken").count() == 2 {
+                smc.reclaim();
+            }
+            log.matches("following its curve").count() == 2
+        },
+    );
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+    assert!(!log.contains("refused"), "no fan is left for a minute: {log}");
+}
+
+#[test]
 fn only_a_curve_that_is_to_be_followed_is() {
     let s = Scratch::following("one", &[1]);
     let smc = Arc::new(FakeSmc::m3_pro());
