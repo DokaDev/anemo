@@ -2,6 +2,9 @@ name: Advisories
 
 # An advisory is published whether or not anemo changes: ci.yml sees it only with the next push,
 # so the dependencies are looked at every week too.
+#
+# GitHub switches a schedule off after 60 days without activity in a public repository; switch it
+# on again on the Actions page. The check of every pull request (ci.yml) covers the rest.
 on:
   schedule:
     - cron: '23 4 * * 1'
