@@ -2,7 +2,8 @@
 //!
 //! It takes the control lease as any anemo does, so only one writes the SMC: while another has
 //! it, the daemon waits. A killed anemo's fans, its own of last time among them, are handed back
-//! first. With nothing to follow it lets the lease go and sits idle. It controls the fans with
+//! first. With nothing to follow it lets the lease go and sits idle, but for an anemo killed
+//! meanwhile, whose fans it hands back. It controls the fans with
 //! the same device thread as the screen, with two differences: when no temperature reads, the
 //! fans go back to the Mac rather than to their maximum, and a fan that stopped following is
 //! asked for again later (`refollow`).
@@ -16,7 +17,7 @@ mod tests;
 
 mod refollow;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -48,6 +49,10 @@ compile_error!("anemo must be built with panic = \"unwind\"");
 
 /// How often it tries for the lease another anemo has.
 const LOCK_EVERY: Duration = Duration::from_secs(5);
+/// How often it tries again while a killed anemo's fans may be held, and looks for such while idle.
+const SOON: Duration = Duration::from_secs(3);
+/// How many times it tries that soon to read a fan it is to follow.
+const UNREAD_TRIES: u32 = 5;
 /// This many starts that did not end well, within [`CRASH_WINDOW`], and it stops following.
 const MAX_CRASHES: usize = 5;
 /// Seconds.
@@ -63,6 +68,8 @@ pub struct Setup {
     pub lock_every: Duration,
     /// How long before it first tries again when it could not start.
     pub retry_first: Duration,
+    /// How long when that cannot wait, and how often it looks for a killed anemo while idle.
+    pub soon: Duration,
     /// How often it reads the sensors.
     pub interval: Duration,
 }
@@ -76,6 +83,7 @@ impl Setup {
             curves: Place::system(),
             lock_every: LOCK_EVERY,
             retry_first: FIRST,
+            soon: SOON,
             interval: GUARD_EVERY,
         }
     }
@@ -130,19 +138,31 @@ fn utc(secs: u64) -> String {
 struct Log<'a> {
     write: Box<dyn FnMut(&str) + 'a>,
     last: String,
+    /// While set, what was said since is not said again.
+    hushed: Option<BTreeSet<String>>,
 }
 
 impl<'a> Log<'a> {
     fn new(write: impl FnMut(&str) + 'a) -> Log<'a> {
-        Log { write: Box::new(write), last: String::new() }
+        Log { write: Box::new(write), last: String::new(), hushed: None }
     }
 
     fn say(&mut self, text: impl Into<String>) {
         let text = text.into();
-        if text != self.last {
+        let again = self.hushed.as_mut().is_some_and(|said| !said.insert(text.clone()));
+        if text != self.last && !again {
             (self.write)(&text);
             self.last = text;
         }
+    }
+
+    /// What follows may come every few seconds: each line of it is said once.
+    fn hush(&mut self) {
+        self.hushed.get_or_insert_default();
+    }
+
+    fn unhush(&mut self) {
+        self.hushed = None;
     }
 }
 
@@ -152,8 +172,36 @@ enum End {
     Over { back: bool },
     /// It cannot go on: launchd is to start it anew.
     Broken(&'static str),
-    /// It could not start, and why: tried again later.
-    Retry(String),
+    /// It could not start, and why: tried again, soon or ever later.
+    Retry { why: String, soon: bool },
+    /// Gone through anew at once.
+    Again,
+}
+
+impl End {
+    fn later(why: impl Into<String>) -> End {
+        End::Retry { why: why.into(), soon: false }
+    }
+}
+
+/// What one go leaves for the next.
+#[derive(Default)]
+struct Past {
+    /// It found nothing to follow and idled: from then on it only hands back what others leave.
+    idled: bool,
+    /// How many times a fan it is to follow did not read.
+    unread: u32,
+}
+
+/// Whether a killed anemo left its mark: there is one, and nobody has the lock. The lock is only
+/// tried for when there is a mark, which a starting anemo makes after it has the lock, so this is
+/// never in its way.
+fn left_behind(setup: &Setup) -> bool {
+    marked(setup) && !matches!(Lease::acquire(&setup.lease_dir, setup.owner, setup.boot.clone()), Err(Refused::Busy))
+}
+
+fn marked(setup: &Setup) -> bool {
+    setup.lease_dir.join(lease::MARKER).exists()
 }
 
 type Stop<'a, F> = Pin<&'a mut F>;
@@ -172,17 +220,31 @@ async fn run<S: SmcIo + Send + 'static>(
     let mut stop = pin!(stop);
     let mut files = Files::new(&setup.lease_dir);
     let mut wait = setup.retry_first;
+    let mut past = Past::default();
     log.say(format!("{} started, pid {}", env!("CARGO_PKG_VERSION"), std::process::id()));
     let end = loop {
-        match go(setup, &open, log, &mut files, &mut stop).await {
-            End::Retry(why) => {
-                log.say(format!("{why}: no curve is followed, trying again in {} s", wait.as_secs()));
-                if let Some(signal) = stops_within(&mut stop, wait).await {
-                    log.say(format!("{signal}: ending"));
-                    // What a killed anemo left may not have been handed back yet.
-                    break End::Over { back: !setup.lease_dir.join(lease::MARKER).exists() };
+        match go(setup, &open, log, &mut files, &mut past, &mut stop).await {
+            End::Again => {
+                log.unhush();
+                wait = setup.retry_first;
+            }
+            End::Retry { why, soon } => {
+                // A fan may be held with nobody at it: that does not wait ever longer.
+                let soon = soon || marked(setup);
+                let pause = if soon {
+                    log.hush();
+                    log.say(format!("{why}: no curve is followed, trying again every {} s", setup.soon.as_secs()));
+                    setup.soon
+                } else {
+                    log.unhush();
+                    log.say(format!("{why}: no curve is followed, trying again in {} s", wait.as_secs()));
+                    let pause = wait;
+                    wait = (wait * 2).min(LONGEST);
+                    pause
+                };
+                if let Some(end) = watch(setup, log, &mut stop, Some(pause)).await {
+                    break end;
                 }
-                wait = (wait * 2).min(LONGEST);
             }
             end => break end,
         }
@@ -202,20 +264,23 @@ async fn go<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
     open: &impl Fn() -> Result<S, SmcError>,
     log: &mut Log<'_>,
     files: &mut Files,
+    past: &mut Past,
     stop: &mut Stop<'_, F>,
 ) -> End {
     let smc = match open() {
         Ok(smc) => smc,
-        Err(e) => return End::Retry(crate::describe(&e)),
+        Err(e) => return End::later(crate::describe(&e)),
     };
-    match fan_count(&smc) {
-        Ok(0) => {
-            log.say("this Mac has no fans: nothing to do");
+    let none = "this Mac has no fans: nothing to do";
+    let count = match fan_count(&smc) {
+        // With a mark there were some: it is looked into below.
+        Ok(0) if !marked(setup) => {
+            log.say(none);
             return End::Over { back: true };
         }
-        Ok(_) => {}
-        Err(e) => return End::Retry(crate::describe(&e)),
-    }
+        Ok(count) => count,
+        Err(e) => return End::later(crate::describe(&e)),
+    };
     let taken = match lease(setup, &smc, log, stop).await {
         Ok(taken) => taken,
         Err(end) => return end,
@@ -228,37 +293,67 @@ async fn go<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
         log.say(format!("{signal}: ending"));
         return End::Over { back: taken.stuck.is_empty() };
     }
+    let stuck = !taken.stuck.is_empty();
+    if count == 0 && !stuck {
+        log.say(none);
+        return End::Over { back: true };
+    }
 
-    let mut wanted = wanted(setup, log);
+    let mut wanted = if past.idled { Vec::new() } else { wanted(setup, log) };
     if !wanted.is_empty() && files.crashing(unix_now(), log) {
         log.say("it ended badly too often lately: no curve is followed until it is started anew");
         wanted.clear();
     }
-    if wanted.is_empty() && taken.stuck.is_empty() {
+    if wanted.is_empty() && !stuck {
         files.status("idle", None, log);
         drop(taken);
-        return idle(log, stop).await;
+        return idle(setup, log, past, stop).await;
     }
     let mut sampler = match Sampler::discover(smc) {
         Ok(sampler) => sampler,
-        Err(e) => return End::Retry(crate::describe(&e)),
+        Err(e) => return End::later(crate::describe(&e)),
     };
     let now = Instant::now();
     let snapshot = sampler.sample(now);
     // What is stuck is handed back whether a temperature reads or not.
     let Some((control, lease)) = taken.control(sampler.smc(), &snapshot, now) else {
-        return End::Retry("no CPU or GPU temperature reads".into());
+        return End::later("no CPU or GPU temperature reads");
     };
     let controllable = control.status();
+    let mut unread = Vec::new();
     wanted.retain(|(fan, _)| {
         let known = controllable.fan(*fan).is_some();
-        if !known {
-            log.say(format!("fan {fan} cannot be controlled: its curve is not followed"));
+        if !known && *fan < count {
+            unread.push(fan.to_string());
+        } else if !known {
+            log.say(format!("this Mac has no fan {fan}: its curve is not followed"));
         }
         known
     });
+    // A fan the Mac says it has did not read, or not all of it. The others are not kept waiting
+    // for long; without any, there is nothing better to do.
+    if !unread.is_empty() && !stuck {
+        let fans = unread.join(" and ");
+        past.unread += 1;
+        let soon = past.unread <= UNREAD_TRIES;
+        if soon || wanted.is_empty() {
+            return End::Retry { why: format!("fan {fans} did not read"), soon };
+        }
+        log.say(format!("fan {fans} did not read: only the others follow, until it is started anew"));
+    }
+    if wanted.is_empty() && !stuck {
+        files.status("idle", None, log);
+        drop(lease);
+        return idle(setup, log, past, stop).await;
+    }
     let device = Device::new(sampler, Some(control.with_blind(BlindPolicy::Release)), Some(lease));
-    follow(device, setup.interval, wanted, log, files, stop).await
+    log.unhush();
+    match follow(device, setup.interval, wanted, log, files, stop).await {
+        // What was stuck is back.
+        None if unread.is_empty() => idle(setup, log, past, stop).await,
+        None => End::Again,
+        Some(end) => end,
+    }
 }
 
 /// Takes the lease, waiting for as long as another anemo has it, and hands back what a killed one
@@ -274,7 +369,7 @@ async fn lease<S: SmcIo, F: Future<Output = &'static str>>(
         let found = || log.say("a killed anemo left its mark: handing the fans back first");
         match Lease::take(smc, &setup.lease_dir, setup.owner, setup.boot.clone(), found) {
             Ok(taken) => return Ok(taken),
-            Err(Refused::Unusable(e)) => return Err(End::Retry(format!("the control lease cannot be taken: {e}"))),
+            Err(Refused::Unusable(e)) => return Err(End::later(format!("the control lease cannot be taken: {e}"))),
             Err(Refused::Busy) if !waiting => {
                 waiting = true;
                 log.say("another anemo controls the fans: waiting until it ends");
@@ -283,7 +378,7 @@ async fn lease<S: SmcIo, F: Future<Output = &'static str>>(
         }
         if let Some(signal) = stops_within(stop, setup.lock_every).await {
             log.say(format!("{signal}: ending"));
-            return Err(End::Over { back: true });
+            return Err(End::Over { back: !left_behind(setup) });
         }
     }
 }
@@ -309,11 +404,38 @@ fn wanted(setup: &Setup, log: &mut Log<'_>) -> Vec<(u8, Curve)> {
     wanted
 }
 
-/// Nothing to follow, and no lease held: only the signal is waited for.
-async fn idle<F: Future<Output = &'static str>>(log: &mut Log<'_>, stop: &mut Stop<'_, F>) -> End {
-    let signal = stop.as_mut().await;
-    log.say(format!("{signal}: ending"));
-    End::Over { back: true }
+/// Nothing to follow, and no lease held: the signal is waited for, and a killed anemo's mark
+/// looked for, whose fans nobody else may hand back.
+async fn idle<F: Future<Output = &'static str>>(
+    setup: &Setup,
+    log: &mut Log<'_>,
+    past: &mut Past,
+    stop: &mut Stop<'_, F>,
+) -> End {
+    past.idled = true;
+    log.say("idle");
+    watch(setup, log, stop, None).await.unwrap_or(End::Again)
+}
+
+/// Waits for the signal, whose end this is then, for as long as `pause` when there is one; or
+/// until a killed anemo's mark is found, which cuts that short.
+async fn watch<F: Future<Output = &'static str>>(
+    setup: &Setup,
+    log: &mut Log<'_>,
+    stop: &mut Stop<'_, F>,
+    pause: Option<Duration>,
+) -> Option<End> {
+    let began = tokio::time::Instant::now();
+    loop {
+        let left = pause.map_or(setup.soon, |pause| pause.saturating_sub(began.elapsed()));
+        if let Some(signal) = stops_within(stop, left.min(setup.soon)).await {
+            log.say(format!("{signal}: ending"));
+            return Some(End::Over { back: !left_behind(setup) });
+        }
+        if pause.is_some_and(|pause| began.elapsed() >= pause) || left_behind(setup) {
+            return None;
+        }
+    }
 }
 
 /// The device thread. However this goes, a panic too, the thread is told to hand the fans back
@@ -347,6 +469,8 @@ impl Drop for Running {
     }
 }
 
+/// Has the fans follow until told to end. `None` once there is nothing to follow and nothing stuck
+/// any more.
 async fn follow<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
     device: Device<S>,
     interval: Duration,
@@ -354,26 +478,26 @@ async fn follow<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
     log: &mut Log<'_>,
     files: &mut Files,
     stop: &mut Stop<'_, F>,
-) -> End {
+) -> Option<End> {
     let nothing = wanted.is_empty();
     let mut refollow = Refollow::new(wanted, Instant::now());
     let mut told = Told::default();
     let (mut running, mut messages) = match Running::start(device, interval) {
         Ok(started) => started,
-        Err(e) => return End::Retry(format!("cannot start the device thread: {e}")),
+        Err(e) => return Some(End::later(format!("cannot start the device thread: {e}"))),
     };
     loop {
         let message = tokio::select! {
             signal = stop.as_mut() => {
                 log.say(format!("{signal}: handing the fans back"));
-                return End::Over { back: running.end() };
+                return Some(End::Over { back: running.end() });
             }
             message = messages.recv() => message,
         };
         match message {
             None => {
                 running.end();
-                return End::Broken("the device thread stopped: ending, to be started anew");
+                return Some(End::Broken("the device thread stopped: ending, to be started anew"));
             }
             Some(Message::Sample { snapshot, control: Some(status), .. }) => {
                 if told.news(&status, &snapshot, log) {
@@ -381,10 +505,7 @@ async fn follow<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
                 }
                 if nothing && !told.stuck {
                     files.status("idle", None, log);
-                    if !running.end() {
-                        return End::Over { back: false };
-                    }
-                    return idle(log, stop).await;
+                    return if running.end() { None } else { Some(End::Over { back: false }) };
                 }
                 for request in refollow.due(&status, &snapshot, Instant::now()) {
                     let _ = running.commands.send(Command::Control(request));

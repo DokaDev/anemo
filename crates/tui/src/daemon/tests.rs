@@ -48,6 +48,17 @@ impl Scratch {
     fn run<S: SmcIo + Send + 'static>(
         &self,
         open: impl Fn() -> Result<S, SmcError>,
+        done: impl FnMut(&str) -> bool,
+    ) -> (u8, String) {
+        self.run_as(setup(&self.0), false, open, done)
+    }
+
+    /// The same as set up, and with `skips`, on a clock that skips to whatever is waited for next.
+    fn run_as<S: SmcIo + Send + 'static>(
+        &self,
+        setup: Setup,
+        skips: bool,
+        open: impl Fn() -> Result<S, SmcError>,
         mut done: impl FnMut(&str) -> bool,
     ) -> (u8, String) {
         let said = RefCell::new(String::new());
@@ -60,12 +71,12 @@ impl Scratch {
             let until = Instant::now() + Duration::from_secs(20);
             while !done(&said.borrow()) {
                 assert!(Instant::now() < until, "it never came: {}", said.borrow());
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::time::sleep(if skips { Duration::from_millis(500) } else { Duration::from_millis(5) }).await;
             }
             "SIGTERM"
         };
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let status = runtime.block_on(run(&setup(&self.0), open, &mut log, stop));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(skips).build().unwrap();
+        let status = runtime.block_on(run(&setup, open, &mut log, stop));
         drop(log);
         (status, said.into_inner())
     }
@@ -86,6 +97,7 @@ fn setup(top: &Path) -> Setup {
         curves: Place::below(top, owner),
         lock_every: Duration::from_millis(20),
         retry_first: Duration::from_millis(20),
+        soon: Duration::from_millis(20),
         interval: Duration::from_millis(20),
     }
 }
@@ -477,4 +489,201 @@ fn the_log_says_a_line_once_in_a_row_and_when() {
     ] {
         assert_eq!(utc(secs), date);
     }
+}
+
+/// As the daemon is set up on a Mac, but in the scratch folder.
+fn as_shipped(top: &Path) -> Setup {
+    let test = setup(top);
+    Setup { lease_dir: test.lease_dir, owner: test.owner, curves: test.curves, ..Setup::system(test.boot) }
+}
+
+#[test]
+fn while_a_killed_anemos_fans_may_be_held_it_tries_every_few_seconds() {
+    let s = Scratch::following("soon", &[0, 1]);
+    let smc = killed(&s);
+    let opens = std::cell::Cell::new(0);
+    let began = std::cell::Cell::new(None);
+    let open = || {
+        began.set(began.get().or_else(|| Some(tokio::time::Instant::now())));
+        opens.set(opens.get() + 1);
+        // Failing in two ways by turns.
+        match opens.get() {
+            n if n > 100 => Ok(smc.clone()),
+            n if n % 2 == 0 => Err(SmcError::NoService),
+            _ => Err(SmcError::Open(1)),
+        }
+    };
+    let mut took = None;
+    let (code, log) = s.run_as(as_shipped(&s.0), true, open, |log| {
+        if opens.get() > 100 && took.is_none() {
+            took = began.get().map(|began: tokio::time::Instant| began.elapsed());
+        }
+        log.contains("fan 0: following")
+    });
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+    let took = took.unwrap();
+    assert!(took >= SOON * 100 && took < SOON * 102, "a hundred tries in {took:?}");
+    assert_eq!(log.matches("trying again").count(), 2, "each said once: {log}");
+}
+
+#[test]
+fn with_no_fan_held_it_tries_ever_later() {
+    let s = Scratch::following("later", &[0, 1]);
+    let times = RefCell::new(Vec::new());
+    let open = || -> Result<Arc<FakeSmc>, SmcError> {
+        times.borrow_mut().push(tokio::time::Instant::now());
+        Err(SmcError::NoService)
+    };
+    let (code, log) = s.run_as(as_shipped(&s.0), true, open, |_| times.borrow().len() == 8);
+    assert_eq!(code, 0);
+    let waits: Vec<u64> = times.borrow().windows(2).map(|t| (t[1] - t[0]).as_secs()).collect();
+    assert_eq!(waits, [60, 120, 240, 480, 960, 1800, 1800]);
+    assert!(log.contains("trying again in 60 s") && log.contains("trying again in 1800 s"));
+}
+
+#[test]
+fn a_mark_is_looked_into_even_when_no_fan_is_counted() {
+    let s = Scratch::following("uncounted", &[0]);
+    let smc = killed(&s);
+    smc.set_u8("FNum", 0);
+    let (code, log) = s.run(|| Ok(smc.clone()), |_| false);
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+    assert!(!s.run_dir("owned").exists() && log.contains("no fans"));
+}
+
+#[test]
+fn a_fan_that_does_not_read_as_it_starts_is_tried_again() {
+    for (name, missing) in [("unread-1", &["F0Ac"][..]), ("unread-2", &["F0Ac", "F1Ac"]), ("unread-3", &["F0Mx"])] {
+        let s = Scratch::following(name, &[0, 1]);
+        let smc = Arc::new(FakeSmc::m3_pro());
+        for key in missing {
+            smc.remove(key);
+        }
+        let opens = std::cell::Cell::new(0);
+        let open = || {
+            opens.set(opens.get() + 1);
+            if opens.get() == 3 {
+                missing.iter().for_each(|key| smc.set_flt(key, 5000.0));
+            }
+            Ok(smc.clone())
+        };
+        let (code, log) = s.run(open, |log| log.matches("following its curve").count() == 2);
+        assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+        assert!(log.contains("fan 0") && log.contains("did not read"), "{log}");
+    }
+}
+
+#[test]
+fn a_fan_that_never_reads_does_not_keep_the_other_waiting_and_alone_is_tried_ever_later() {
+    let s = Scratch::following("never", &[0, 1]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    smc.remove("F0Ac");
+    let (code, log) = s.run(|| Ok(smc.clone()), |log| log.contains("fan 1: following"));
+    assert_eq!(code, 0);
+    assert!(log.contains("fan 0 did not read: only the others follow"), "{log}");
+    s.write(&[0], true);
+    let (code, log) =
+        s.run_as(as_shipped(&s.0), true, || Ok(smc.clone()), |log| log.contains("trying again in 1800 s"));
+    assert_eq!(code, 0);
+    assert!(!log.contains("idle"), "{log}");
+}
+
+#[test]
+fn a_fan_this_mac_does_not_have_is_not_waited_for() {
+    let s = Scratch::following("seventh", &[7]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let (code, log) = s.run(|| Ok(smc.clone()), |log| log.contains("idle") && s.acquire().is_ok());
+    assert_eq!(code, 0);
+    assert!(log.contains("this Mac has no fan 7"), "{log}");
+}
+
+#[test]
+fn while_idle_it_hands_back_what_an_anemo_killed_meanwhile_held_and_idles_on() {
+    let s = Scratch::new("meanwhile");
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let mut app = None;
+    let mut since = Instant::now();
+    let mut killed = false;
+    let (code, log) = s.run(
+        || Ok(smc.clone()),
+        |log| {
+            if app.is_none() && !killed && log.contains("idle") {
+                // An anemo with a screen starts: the lease is free. It holds both fans.
+                let mut lease = s.acquire().unwrap();
+                lease.mark().unwrap();
+                smc.set_u8("F0Md", 1);
+                smc.set_u8("F1Md", 1);
+                app = Some(lease);
+                since = Instant::now();
+                // Curves written since are not followed: it was idle.
+                s.write(&[0, 1], true);
+            } else if app.is_some() && since.elapsed() > Duration::from_millis(300) {
+                assert!(smc.writes().is_empty(), "a live one is left alone");
+                app = None;
+                killed = true;
+            }
+            killed && log.matches("\nidle\n").count() == 2 && s.acquire().is_ok()
+        },
+    );
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+    assert!(!s.run_dir("owned").exists() && log.contains("left its mark") && !log.contains("following its"), "{log}");
+}
+
+#[test]
+fn without_a_mark_the_lock_is_not_even_tried_for() {
+    let s = Scratch::new("no-mark");
+    assert!(!left_behind(&setup(&s.0)));
+    assert!(!s.0.join("run").exists());
+    let mut app = s.acquire().unwrap();
+    app.mark().unwrap();
+    assert!(!left_behind(&setup(&s.0)), "a live anemo's");
+    drop(app);
+    assert!(left_behind(&setup(&s.0)));
+    assert!(s.acquire().is_ok(), "and the lock is let go at once");
+}
+
+#[test]
+fn told_to_end_while_a_mark_is_left_it_does_not_end_well() {
+    let s = Scratch::new("left");
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let setup = Setup { soon: Duration::from_secs(60), ..setup(&s.0) };
+    let (code, _) = s.run_as(
+        setup,
+        false,
+        || Ok(smc.clone()),
+        |log| {
+            let idles = log.contains("\nidle\n");
+            if idles {
+                s.acquire().unwrap().mark().unwrap();
+            }
+            idles
+        },
+    );
+    assert_eq!(code, 1, "launchd starts it again, and it hands the fans back");
+}
+
+#[test]
+fn an_anemo_killed_during_a_long_wait_is_not_left_until_it_is_over() {
+    let s = Scratch::following("long", &[0, 1]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let opens = std::cell::Cell::new(0);
+    let left = std::cell::Cell::new(None);
+    let open = || {
+        opens.set(opens.get() + 1);
+        if opens.get() <= 6 { Err(SmcError::NoService) } else { Ok(smc.clone()) }
+    };
+    let mut took = None;
+    let (code, log) = s.run_as(as_shipped(&s.0), true, open, |log| {
+        if log.contains("trying again in 1800 s") && left.get().is_none() {
+            s.acquire().unwrap().mark().unwrap();
+            smc.set_u8("F0Md", 1);
+            left.set(Some(tokio::time::Instant::now()));
+        }
+        if opens.get() > 6 && took.is_none() {
+            took = left.get().map(|left: tokio::time::Instant| left.elapsed());
+        }
+        log.contains("fan 0: following")
+    });
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+    assert!(took.is_some_and(|took| took <= SOON * 2), "{took:?}");
 }
