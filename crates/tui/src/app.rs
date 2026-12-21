@@ -254,7 +254,7 @@ impl App {
     fn stays(&self, index: u8) -> Option<String> {
         if let Some(other) = self.along_with(index) {
             return Some(format!(
-                "fan {index} goes with fan {other}: the Mac runs every fan or none · give fan {other} back too"
+                "fan {index} goes with fan {other}: the Mac runs none until fan {other} is given back too"
             ));
         }
         let fan = self.snapshot.as_ref()?.fans.iter().find(|f| f.index == index)?;
@@ -352,13 +352,15 @@ impl App {
                     _ => {}
                 }
             }
+            // It may come long after the other was taken: as it cools, the Mac wants its fans at rest.
             // One whose curve is followed is about to be asked for itself, or was refused before.
             let news = |(fan, _): &&(u8, u8)| old.with(*fan).is_none() && !self.curves.fan(*fan).follow;
             if let Some((fan, other)) = new.along.iter().find(news)
                 && self.notice.is_none()
             {
-                self.notice =
-                    Some(format!("fan {fan} goes along with fan {other} on its curve: the Mac runs every fan or none"));
+                self.notice = Some(format!(
+                    "to hold fan {other} the Mac must now let go of all fans: fan {fan} follows its curve"
+                ));
             }
         }
         self.control = Ok(new);

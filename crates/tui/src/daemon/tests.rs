@@ -164,7 +164,7 @@ fn fans_an_anemo_handed_back_just_now_are_taken_once_the_system_has_them_again()
     assert!(!log.contains("refused"), "no fan is left for a minute: {log}");
 }
 
-/// A Mac that runs every fan or none, with only fan 0's curve to be followed: the other's is `other`.
+/// A Mac whose fans the firmware holds, with only fan 0's curve to be followed: the other's is `other`.
 fn one_followed(name: &str, other: Preset) -> (Scratch, Arc<FakeSmc>) {
     let s = Scratch::new(name);
     let mut curves = Curves::default();

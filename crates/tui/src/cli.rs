@@ -13,8 +13,8 @@ usage: anemo [--view] [--interval SECONDS] [--no-icons]
 Controlling the fans needs root: anemo runs itself through sudo, which asks for your
 password. sudo anemo does the same. A Mac without fans is not asked.
 
-Some Macs run all their fans or none. There the other fans follow their own curves
-while you hold one, and go back to the Mac with it.
+To hold one fan some Macs must let go of all of them, an M3 Pro while its fans rest.
+Then the others follow their own curves, and go back to the Mac with that one.
 
   --view         only read, with no password (not with --restore)
   --interval S   seconds between reads (default 1, from 0.25 to 10)
@@ -33,8 +33,8 @@ usage: anemo daemon install
 
 It follows the curves you have fans follow in anemo, from the start of the Mac on. While anemo is
 open it steps aside, and goes on when anemo ends. A fan set to Mac or to a speed there is the
-Mac's afterwards; but some Macs run all their fans or none, and there it goes along with the
-others on its own curve. To pause it, set every fan to Mac (A).
+Mac's afterwards; but when the Mac must let go of all fans for one that follows, it goes along
+on its own curve. To pause it, set every fan to Mac (A).
 
   install    install it, or put this version in place of the one installed
   status     whether it is installed and runs, and what it does; needs no password

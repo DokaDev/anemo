@@ -1466,7 +1466,7 @@ fn each_fan_shows_mac_fixed_and_curve_with_the_one_it_runs_in_lit() {
     assert!(row.contains("→ 2,000"), "{row}");
 }
 
-/// Fan 0 held on a Mac that runs every fan or none, and fan 1 so; the fans read as they would.
+/// Fan 0 held on a Mac that runs none therefore, and fan 1 so; the fans read as they would.
 fn first_held(fan0: FanControl, fan1: FanControl) -> App {
     let smc = FakeSmc::m3_pro();
     smc.set_u8("Ftst", 1);
@@ -1507,10 +1507,16 @@ fn a_fan_that_goes_along_says_with_which_and_is_not_the_macs() {
             assert_ne!(word_on(&buffer, &app, FAN1, Mode::Mac).1.bg, badge.bg);
             assert!(!modes_line(&app, FAN0, width).contains("with"), "the one asked for");
         }
+        // Refused, it is only being taken for up to 15 s, now and again: that comes first.
         let mut taking = first_held(HELD, FanControl::Taking { target: 1500.0 });
         taking.icons = icons;
-        assert!(modes_line(&taking, FAN1, 140).contains("· with fan 0"));
+        for width in [140, 80] {
+            let line = modes_line(&taking, FAN1, width);
+            assert!(line.ends_with("taking…"), "{width}: {line}");
+        }
     }
+    let taking = first_held(HELD, FanControl::Taking { target: 1500.0 });
+    assert!(modes_line(&taking, FAN1, 140).contains("w/ fan 0 taking…"), "with room for both");
 }
 
 #[test]
@@ -1584,7 +1590,7 @@ fn the_mouse_on_mac_explains_a_fan_that_goes_along_and_curve_asks_for_it() {
     draw(&app, 140, 45);
     assert_eq!(click(&mut app, FAN1, Mode::Mac), Some(Request::Release { fan: 1 }));
     draw(&app, 140, 45);
-    assert_shows(&draw(&app, 80, 45), &["fan 1 goes with fan 0: the Mac runs every fan or none · give fan 0 back too"]);
+    assert_shows(&draw(&app, 80, 45), &["fan 1 goes with fan 0: the Mac runs none until fan 0 is given back too"]);
     assert!(!app.curves.fan(1).follow);
     assert!(matches!(click(&mut app, FAN1, Mode::Curve), Some(Request::Follow { fan: 1, .. })));
     // The line of all of them: on a curve, but one of them only along with the other.

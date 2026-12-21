@@ -52,10 +52,14 @@ Each fan runs one of three ways, shown under its bar with the one it runs in lit
 - **Curve**: anemo has it follow the curve you draw on the curve page, and does so again as it
   starts.
 
-On some Macs, the M3 Pro among them, macOS runs every fan or none. There the other fans go along
-with one you set to Fixed or Curve: each follows its own curve, Balanced if you drew none, and says
-`Curve · with fan 0`. They go back to the Mac when that one does; until then, setting one of them to
-Mac changes nothing. None of this is saved: set such a fan to Fixed or Curve to have it so for itself.
+While the firmware holds the fans itself, as on an M3 Pro when it is cool and they rest, the Mac must
+let go of all of them for anemo to hold one. Then the other fans go along with the one you set to
+Fixed or Curve: each follows its own curve, Balanced if you drew none, and says `Curve · with fan 0`.
+On a warm M3 Pro, whose fans macOS has running, one can be held alone and the other stays the Mac's,
+until it cools and macOS wants them at rest: then anemo takes the fan again, which takes some ten
+seconds, and the other goes along from there on. They go back to the Mac when the one you set does;
+until then, setting one of them to Mac changes nothing. None of this is saved: set such a fan to Fixed
+or Curve to have it so for itself.
 
 Click a word with the mouse (pressed and let go on it), or press space to go round them
 (not with `--view`). A fan another app holds, or
@@ -69,7 +73,7 @@ another anemo, says `held elsewhere` instead. The line below the fans, All, does
 | `space` | overview: Mac, Fixed or Curve, in turn |
 | `+` `-`, `PgUp` `PgDn` | Fixed, 100 or 500 rpm faster or slower |
 | `x` | Fixed at its maximum |
-| `a`, `A` | Mac for it (see above where macOS runs every fan or none), or for every fan |
+| `a`, `A` | Mac for it (unless it goes along with another, see above), or for every fan |
 | `m` | mouse on or off (on at start; off, the terminal selects text) |
 | mouse | overview: drag a fan's bar to hold it where the pointer is (a press alone does nothing); All's bar moves them together. The wheel scrolls as the arrow keys do, except on the curve page |
 | `c` | the selected fan's curve |
@@ -100,8 +104,8 @@ The SMC enforces nothing, so anemo does:
   held fans stay at max after that for you to lower, and followed curves ease back down. When
   none of the Mac's CPU sensors reads, anemo counts that as no temperature, even if the GPU's
   do. While there is no temperature, no fan is newly taken.
-- On Macs whose firmware holds the fans itself, such as the M3 Pro, holding one means unlocking them
-  all, and macOS then runs none: a fan nobody holds stays at its minimum. So anemo holds the others
+- Where the firmware holds the fans itself (see above), holding one means unlocking them all, and
+  macOS then runs none: a fan nobody holds stays at its minimum. So anemo holds the others
   along with it, and hands them all back together. One it cannot get says `at its minimum`; it is
   tried again, later each time, and at once when it gets as hot as above. Another app's is left
   alone until that lets go of it.

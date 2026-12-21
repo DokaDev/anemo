@@ -148,13 +148,14 @@ fn fan_lines(
         _ => None,
     };
     let range = fan.min.zip(fan.max).map(|(min, max)| format!(" · {}–{}", format::rpm(min), format::rpm(max)));
-    let room = width.saturating_sub(second.iter().map(Span::width).sum());
+    let going = matches!(shown, Shown::Going(_)).then(|| taking(theme).0.chars().count());
+    let room = width.saturating_sub(second.iter().map(Span::width).sum::<usize>() + going.unwrap_or_default());
     if let Some((words, style)) = beside(fan, shown, app)
         && let Some(words) = words.into_iter().find(|w| w.chars().count() <= room)
     {
         second.push(Span::styled(words, style));
     }
-    after_words(&mut second, width, matches!(shown, Shown::Going(_)), failure, target, range, theme);
+    after_words(&mut second, width, going.is_some(), failure, target, range, theme);
     ([Line::from(first), Line::from(second)], words)
 }
 
