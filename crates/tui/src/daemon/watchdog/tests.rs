@@ -168,7 +168,7 @@ fn held() -> Arc<FakeSmc> {
 /// A rescue over a connection to `smc`.
 fn rescued(pulse: &Pulse, dir: &Path, smc: &Arc<FakeSmc>) -> Rescue {
     let smc = smc.clone();
-    rescue(pulse, (dir, owner(dir), None), move || Ok(smc), RESCUE_WITHIN)
+    rescue(pulse, (dir, owner(dir), None), move || Ok(smc), RESCUE_WITHIN).0
 }
 
 #[test]
@@ -194,11 +194,14 @@ fn a_rescue_without_the_lease_leaves_the_fans_of_the_anemo_that_has_it() {
     assert_eq!((smc.u8_of("F0Md"), smc.u8_of("F1Md")), (Some(0), Some(0)));
     assert!(dir.join(lease::MARKER).exists(), "for a write that lands late");
     // The stuck side has it: this process's own lock is not in the way.
-    let (smc, _own, leased) = (held(), acquire(&dir).unwrap(), pulse.lease());
+    let (smc, own) = (held(), acquire(&dir).unwrap());
+    let leased = pulse.lease(&own).unwrap();
     assert_eq!(rescued(&pulse, &dir, &smc), Rescue::Back);
     assert_eq!(smc.u8_of("F0Md"), Some(0));
-    drop(leased);
-    assert_eq!(rescued(&pulse, &dir, &held()), Rescue::Others, "until it is let go");
+    drop((leased, own));
+    let own = acquire(&dir).unwrap();
+    drop(pulse.lease(&own).unwrap());
+    assert_eq!(rescued(&pulse, &dir, &held()), Rescue::Others, "only for as long as it is known to");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -230,7 +233,7 @@ fn a_rescue_that_gets_stuck_itself_is_given_up() {
     let theirs = dir.clone();
     thread::spawn(move || {
         let place = (theirs.as_path(), owner(&theirs), None);
-        let _ = done.send(rescue(&Pulse::default(), place, open, Duration::from_millis(100)));
+        let _ = done.send(rescue(&Pulse::default(), place, open, Duration::from_millis(100)).0);
     });
     assert_eq!(wait.recv_timeout(Duration::from_secs(5)), Ok(Rescue::Silent));
     gate.set(false);
@@ -265,4 +268,25 @@ fn a_connection_that_fails_again_and_again_is_said_once() {
         assert!(link.key_count().is_err());
     }
     assert_eq!(SAID.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn the_lock_is_kept_after_the_rescue_whoever_had_it() {
+    for own in [false, true] {
+        let dir = lease_dir(if own { "kept-own" } else { "kept" }, true);
+        let pulse = Arc::new(Pulse::default());
+        let had = own.then(|| {
+            let lease = acquire(&dir).unwrap();
+            (pulse.lease(&lease).unwrap(), lease)
+        });
+        let theirs = held();
+        let (rescue, lock) = rescue(&pulse, (&dir, owner(&dir), None), move || Ok(theirs), RESCUE_WITHIN);
+        assert_eq!(rescue, Rescue::Back);
+        // The stuck side gets on, and lets go of all it has.
+        drop(had);
+        assert!(matches!(acquire(&dir), Err(Refused::Busy)), "no other anemo gets it yet");
+        drop(lock);
+        assert!(acquire(&dir).is_ok(), "only once the process is gone");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

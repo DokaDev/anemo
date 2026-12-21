@@ -30,7 +30,7 @@ impl Place {
 
     fn take<S: SmcIo>(&self, smc: &S) -> Result<Lease, Refused> {
         let owner = fs::metadata(&self.0).unwrap().uid();
-        Lease::take(smc, &self.0.join("anemo"), owner, Some("boot".into()), || {}).map(|taken| {
+        Lease::take(smc, &self.0.join("anemo"), owner, Some("boot".into()), |_| {}).map(|taken| {
             assert!(taken.stuck.is_empty());
             taken.lease
         })
@@ -39,7 +39,7 @@ impl Place {
     /// What a device waits with for the lease in this place.
     fn taker(&self) -> Take<Arc<FakeSmc>> {
         let (dir, owner) = (self.0.join("anemo"), fs::metadata(&self.0).unwrap().uid());
-        Box::new(move |smc| Lease::take(smc, &dir, owner, Some("boot".into()), || {}))
+        Box::new(move |smc| Lease::take(smc, &dir, owner, Some("boot".into()), |_| {}))
     }
 
     fn marker(&self) -> PathBuf {

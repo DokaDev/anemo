@@ -87,16 +87,21 @@ fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
-/// Reads the file. A missing file is the defaults; a file that cannot be read, or a curve that
-/// breaks the rules, is an error in words, and the caller goes on with the defaults.
+/// Reads the file, as [`load_saved`] does. A missing one is the defaults.
 pub fn load(path: &Path) -> Result<Curves, String> {
+    load_saved(path).map(Option::unwrap_or_default)
+}
+
+/// Reads the file, `None` when there is none. A file that cannot be read, or a curve that
+/// breaks the rules, is an error in words, and the caller goes on with the defaults.
+pub fn load_saved(path: &Path) -> Result<Option<Curves>, String> {
     let text = match invoking_user() {
         Some(user) => std::env::current_exe().map_err(|e| e.to_string()).and_then(|anemo| user.read(&anemo, path)),
         None => read_file(path).map_err(|e| e.to_string()),
     };
     match text {
-        Ok(Some(text)) => parse(&text).map_err(|why| format!("{}: {why}", path.display())),
-        Ok(None) => Ok(Curves::default()),
+        Ok(Some(text)) => parse(&text).map(Some).map_err(|why| format!("{}: {why}", path.display())),
+        Ok(None) => Ok(None),
         Err(e) => Err(format!("cannot read {}: {e}", path.display())),
     }
 }

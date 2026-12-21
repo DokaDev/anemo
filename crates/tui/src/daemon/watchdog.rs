@@ -18,10 +18,12 @@
 mod tests;
 
 use std::cell::{Cell, RefCell};
+use std::fs::File;
+use std::io;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -47,8 +49,8 @@ pub struct Pulse {
     calling: AtomicBool,
     /// A session runs, which makes calls all the time.
     session: AtomicBool,
-    /// This process has the control lease.
-    leased: AtomicBool,
+    /// The lock of the control lease, while this process has it.
+    leased: Mutex<Option<File>>,
     /// No write goes through any more.
     closed: AtomicBool,
 }
@@ -69,14 +71,18 @@ impl Pulse {
     }
 
     /// Says that this process has the lease, until what this returns is dropped.
-    pub fn lease(self: &Arc<Pulse>) -> Leased {
-        self.leased.store(true, Ordering::SeqCst);
-        Leased(self.clone())
+    pub fn lease(self: &Arc<Pulse>, lease: &Lease) -> io::Result<Leased> {
+        *self.lock() = Some(lease.lock()?);
+        Ok(Leased(self.clone()))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<File>> {
+        self.leased.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[cfg(test)]
     pub fn has_lease(&self) -> bool {
-        self.leased.load(Ordering::SeqCst)
+        self.lock().is_some()
     }
 
     #[cfg(test)]
@@ -95,7 +101,7 @@ pub struct Leased(Arc<Pulse>);
 
 impl Drop for Leased {
     fn drop(&mut self) {
-        self.0.leased.store(false, Ordering::SeqCst);
+        self.0.lock().take();
     }
 }
 
@@ -189,7 +195,7 @@ impl Looks {
 }
 
 /// Watches `pulse` on a thread of its own, and calls `stuck` once when it is.
-pub fn watch(pulse: Arc<Pulse>, every: Duration, stuck: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+pub fn watch(pulse: Arc<Pulse>, every: Duration, stuck: impl FnOnce() + Send + 'static) -> io::Result<()> {
     let watching = move || {
         let mut looks = Looks::default();
         while !looks.look(&pulse) {
@@ -231,37 +237,37 @@ impl Rescue {
 /// Hands the fans back in place of the side that is stuck, whose writes are stopped first: over a
 /// connection of its own, on a thread of its own, since that can get stuck as well. Only with the
 /// lease, the stuck side's or else one got without waiting, and only when there is a marker: else
-/// the fans are another anemo's, or another app's. The marker stays. Nothing is said before it is
+/// the fans are another anemo's, or another app's. The marker stays. So must the lease, until the
+/// process is gone, even if the stuck side gets on and lets go of it: a write of either side may
+/// still land, and no other anemo's fans may be under it. It comes with the answer, to be kept. Nothing is said before it is
 /// done, since that can get stuck too.
 pub fn rescue<S: SmcIo>(
     pulse: &Pulse,
     (dir, owner, boot): (&Path, u32, Option<String>),
     open: impl FnOnce() -> Result<S, SmcError> + Send + 'static,
     within: Duration,
-) -> Rescue {
+) -> (Rescue, Option<File>) {
     pulse.close();
-    let _lease = if pulse.leased.load(Ordering::SeqCst) {
-        None
-    } else {
-        match Lease::acquire(dir, owner, boot) {
-            Ok(lease) => Some(lease),
-            Err(Refused::Busy) => return Rescue::Others,
-            Err(Refused::Unusable(_)) => return Rescue::NoLease,
-        }
+    let own = pulse.lock().take();
+    let lock = match own.map_or_else(|| Lease::acquire(dir, owner, boot).map(Lease::into_lock), Ok) {
+        Ok(lock) => lock,
+        Err(Refused::Busy) => return (Rescue::Others, None),
+        Err(Refused::Unusable(_)) => return (Rescue::NoLease, None),
     };
     if !dir.join(lease::MARKER).exists() {
-        return Rescue::NoneHeld;
+        return (Rescue::NoneHeld, Some(lock));
     }
     let (done, wait) = mpsc::channel();
     let hand_back = move || {
         let _ = done.send(open().map(|smc| lease::recover(&smc).iter().all(|(_, result)| result.is_ok())));
     };
     let started = thread::Builder::new().name("rescue".into()).spawn(hand_back);
-    match started.map(|_| wait.recv_timeout(within)) {
+    let rescue = match started.map(|_| wait.recv_timeout(within)) {
         Ok(Ok(Ok(true))) => Rescue::Back,
         Ok(Ok(Ok(false))) => Rescue::NotBack,
         _ => Rescue::Silent,
-    }
+    };
+    (rescue, Some(lock))
 }
 
 /// Does `last`, for as long as `within` at most: what may get stuck and may not keep the process

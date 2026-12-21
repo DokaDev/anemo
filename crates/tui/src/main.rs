@@ -16,6 +16,7 @@ mod cli;
 mod config;
 mod daemon;
 mod device;
+mod edits;
 mod elevate;
 mod format;
 mod icons;
@@ -39,7 +40,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
-use anemo_core::control::{Controller, Request};
+use anemo_core::control::Controller;
 use anemo_core::sample::{Sampler, Snapshot};
 use anemo_core::smc::{AppleSmc, SmcError, SmcIo};
 use anemo_core::system::{self, Machine};
@@ -56,9 +57,9 @@ use tokio::time::{self, MissedTickBehavior};
 
 use crate::app::{App, ReadOnly};
 use crate::cli::Parsed;
-use crate::config::Curves;
 use crate::daemon::aside::{self, Link};
 use crate::device::{Command, Device, Message};
+use crate::edits::{CurveFiles, Edits, saved_curves};
 use crate::elevate::{Screen, Step, Want};
 use crate::icons::Icons;
 use crate::lease::{Lease, Refused, Taken};
@@ -75,9 +76,6 @@ const OTHER_FAN_APP: &str = "Macs Fan Control";
 /// long between.
 const FIRST_TRIES: u32 = 5;
 const FIRST_AGAIN: Duration = Duration::from_millis(250);
-/// How long anemo counts as starting while it waits for the lease: the daemon, or another anemo,
-/// takes up to about 13 s to hand back the fans of a killed one.
-const STARTING: Duration = Duration::from_secs(15);
 /// How often anemo looks whether another anemo runs, while a fan is held elsewhere.
 const OTHER_ANEMO_EVERY: Duration = Duration::from_secs(3);
 
@@ -133,8 +131,9 @@ fn main() -> ExitCode {
         say(format!("the daemon does not step aside: {why}"));
     }
     let place = Place::system();
-    let take =
-        move |smc: &AppleSmc, found: fn()| Lease::take(smc, Path::new(lease::DIR), lease::OWNER, boot.clone(), found);
+    let take = move |smc: &AppleSmc, found: fn()| {
+        Lease::take(smc, Path::new(lease::DIR), lease::OWNER, boot.clone(), |_| found())
+    };
     let (first, control, lease) = start(&mut sampler, allowed, |smc| {
         take(smc, || say("handing back the fans a killed anemo left held, which can take a few seconds…"))
     });
@@ -194,18 +193,11 @@ fn main() -> ExitCode {
             let files = CurveFiles { own: curves_file.as_deref(), daemon: Some((&place, &|| link.daemon())) };
             runtime.block_on(run(app, messages, commands.clone(), files))
         })),
-        Err(e) => Ok(Ended { result: Err(e), owned: false, no_lease: None, curves: None }),
+        Err(e) => Ok(Ended { result: Err(e), owned: false, no_lease: None, not_handed: None }),
     };
     // Ending the device thread hands back every fan anemo holds: wait for it, whatever happened.
     if outcome.as_ref().map_or(true, |ended| ended.owned) {
         say("handing the fans back to the system…");
-    }
-    // Before the lease is let go: a daemon that started meanwhile waits for it, and reads them then.
-    if let Ok(Ended { curves: Some(curves), .. }) = &outcome
-        && link.daemon()
-        && let Err(e) = place.write(curves)
-    {
-        say(format!("the daemon goes on with the curves it had: {e}"));
     }
     let _ = commands.send(Command::Quit);
     drop(commands);
@@ -215,8 +207,9 @@ fn main() -> ExitCode {
     }
     // Now the daemon goes on.
     link.end();
-    if let Ok(Ended { no_lease: Some(why), .. }) = &outcome {
-        say(why);
+    if let Ok(ended) = &outcome {
+        ended.no_lease.iter().for_each(say);
+        ended.not_handed.iter().for_each(|e| say(format!("the daemon goes on with the curves it had: {e}")));
     }
     match outcome.map(|ended| ended.result) {
         Err(panic) => panic::resume_unwind(panic),
@@ -546,15 +539,6 @@ fn restore_with<S: SmcIo>(
 /// takes it. If it takes longer still, anemo waits for the lease with its screen open.
 const ASIDE_WITHIN: Duration = Duration::from_secs(15);
 
-/// Where the curves are saved.
-#[derive(Clone, Copy)]
-struct CurveFiles<'a> {
-    /// The user's, when it can be used.
-    own: Option<&'a Path>,
-    /// The daemon's, and whether there is a daemon to read it.
-    daemon: Option<(&'a Place, &'a dyn Fn() -> bool)>,
-}
-
 /// How the UI ended.
 struct Ended {
     result: io::Result<()>,
@@ -562,56 +546,31 @@ struct Ended {
     owned: bool,
     /// Why the control lease could not be taken meanwhile, when it could not.
     no_lease: Option<String>,
-    /// The curves a daemon is to go on with, when they are anemo's to say.
-    curves: Option<Curves>,
+    /// What went wrong as the daemon was given the curves to go on with.
+    not_handed: Option<String>,
 }
 
-/// The curves the daemon is to have: those of an anemo that controls the fans, read from the
-/// user's file and saved there. A fan set to Mac, or to a fixed speed, follows none.
-fn for_daemon(app: &App, own: Option<&Path>) -> Option<Curves> {
-    let theirs = app.control().is_some() && own.is_some() && app.curves_problem.is_none();
-    theirs.then(|| app.curves.clone())
-}
-
-/// Writes the daemon's curves at once when what is to follow changed since it was last `handed`
-/// on: were anemo killed, no fan may come back under a curve it was taken off.
-fn hand_on(app: &mut App, files: CurveFiles<'_>, handed: &mut Option<Vec<u8>>) {
-    let Some(curves) = for_daemon(app, files.own) else { return };
-    let follow: Vec<u8> = curves.fans.iter().filter(|(_, fan)| fan.follow).map(|(fan, _)| *fan).collect();
-    if handed.as_ref() != Some(&follow) {
-        *handed = Some(follow);
-        write_daemons(app, files, &curves);
-    }
-}
-
-fn write_daemons(app: &mut App, files: CurveFiles<'_>, curves: &Curves) {
-    if let Some((place, there)) = files.daemon
-        && there()
-        && let Err(e) = place.write(curves)
-    {
-        app.notice = Some(format!("the daemon does not get these curves: {e}"));
-    }
-}
-
-/// Runs the UI.
+/// Runs the UI. At its end the daemon has its curves: before the lease is let go, since one that
+/// started meanwhile waits for that, and reads them then.
 async fn run(
     mut app: App,
     mut messages: mpsc::Receiver<Message>,
     commands: std_mpsc::Sender<Command>,
     files: CurveFiles<'_>,
 ) -> Ended {
+    let mut edits = Edits::new(&app);
     let result = match open_terminal() {
         // Never dropped: ratatui's Terminal prints from its drop when it cannot show the cursor,
         // and printing to a dead terminal panics (see install_panic_hook).
         Ok(terminal) => {
             let mut terminal = ManuallyDrop::new(terminal);
-            event_loop(&mut terminal, &mut app, &mut messages, &commands, files).await
+            event_loop(&mut terminal, &mut app, &mut messages, &commands, files, &mut edits).await
         }
         Err(e) => Err(e),
     };
     restore_terminal();
-    let curves = for_daemon(&app, files.own);
-    Ended { result, owned: app.owns_any(), no_lease: app.no_lease, curves }
+    let not_handed = edits.for_daemon(&app, files).err();
+    Ended { result, owned: app.owns_any(), no_lease: app.no_lease, not_handed }
 }
 
 /// The full-screen terminal, set up without ratatui's panic hook (see `install_panic_hook`).
@@ -658,45 +617,13 @@ impl Others {
     }
 }
 
-/// What has every fan follow whose curve is saved as followed.
-fn saved_curves(app: &App) -> Vec<Request> {
-    let fans = app.snapshot().map_or(&[][..], |s| &s.fans);
-    fans.iter()
-        .map(|f| (f.index, app.curves.fan(f.index)))
-        .filter(|(_, fan)| fan.follow)
-        .map(|(fan, curve)| Request::Follow { fan, curve: curve.curve })
-        .collect()
-}
-
-/// anemo has just got the lease it waited for: the curves are read anew, since the anemo that had
-/// it may have changed them, unless there are edits of this one's not saved yet. What has the
-/// fans follow them, when that is so soon (`up`) after it started that it is starting still:
-/// another only handed back a killed one's fans, say. Later on it is the user's to ask, who has
-/// looked at another anemo's fans until now.
-fn take_over(app: &mut App, curves_file: Option<&Path>, unsaved: bool, up: Duration) -> Vec<Request> {
-    if let Some(path) = curves_file.filter(|_| !unsaved) {
-        match config::load(path) {
-            Ok(curves) => {
-                app.curves = curves;
-                app.point = 0;
-            }
-            Err(why) => {
-                app.notice = Some(format!("{why} · no curve is followed"));
-                // Neither saved over nor handed on.
-                app.curves_problem = Some(format!("{why} · edits not saved"));
-                return Vec::new();
-            }
-        }
-    }
-    if up < STARTING { saved_curves(app) } else { Vec::new() }
-}
-
 async fn event_loop(
     terminal: &mut DefaultTerminal,
     app: &mut App,
     messages: &mut mpsc::Receiver<Message>,
     commands: &std_mpsc::Sender<Command>,
     files: CurveFiles<'_>,
+    edits: &mut Edits,
 ) -> io::Result<()> {
     let began = Instant::now();
     let mut events = EventStream::new();
@@ -718,9 +645,8 @@ async fn event_loop(
     let mut frames = time::interval(spin::FRAME);
     frames.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut others = Others::new();
-    let mut handed = None;
     let result = loop {
-        hand_on(app, files, &mut handed);
+        edits.hand_on(app, files);
         others.look(app, Instant::now(), || system::root_others_named("anemo").map(|pids| !pids.is_empty()));
         app.advance_spin(Instant::now());
         if let Err(e) = terminal.draw(|frame| ui::render(frame, app)) {
@@ -736,7 +662,7 @@ async fn event_loop(
                         app.on_message(message);
                     }
                     if waited && app.control().is_some() {
-                        for request in take_over(app, files.own, unsaved, began.elapsed()) {
+                        for request in edits.take_over(app, files, began.elapsed()) {
                             let _ = commands.send(Command::Control(request));
                         }
                     }
@@ -746,7 +672,8 @@ async fn event_loop(
             event = events.next() => match event {
                 Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
                     let request = app.on_key(key);
-                    hand_on(app, files, &mut handed);
+                    request.iter().for_each(|request| edits.asked(app, request));
+                    edits.hand_on(app, files);
                     if let Some(request) = request {
                         // The device thread outlives this loop; a failed send means it died,
                         // which the next message reports.
@@ -760,7 +687,8 @@ async fn event_loop(
                 }
                 Some(Ok(Event::Mouse(mouse))) => {
                     let request = app.on_mouse(mouse);
-                    hand_on(app, files, &mut handed);
+                    request.iter().for_each(|request| edits.asked(app, request));
+                    edits.hand_on(app, files);
                     if let Some(request) = request {
                         let _ = commands.send(Command::Control(request));
                     }
@@ -794,24 +722,13 @@ async fn event_loop(
             break Ok(());
         }
         if unsaved && saved_at.elapsed() >= Duration::from_secs(1) {
-            save_curves(app, files);
+            edits.save(app, files);
             unsaved = false;
             saved_at = Instant::now();
         }
     };
     if unsaved {
-        save_curves(app, files);
+        edits.save(app, files);
     }
     result
-}
-
-/// Saves the curves, leaving a notice when it cannot.
-fn save_curves(app: &mut App, files: CurveFiles<'_>) {
-    let Some(path) = files.own.filter(|_| app.curves_problem.is_none()) else { return };
-    if let Err(e) = config::save(path, &app.curves) {
-        app.notice = Some(format!("cannot save the curves to {}: {e}", path.display()));
-    }
-    if let Some(curves) = for_daemon(app, files.own) {
-        write_daemons(app, files, &curves);
-    }
 }
