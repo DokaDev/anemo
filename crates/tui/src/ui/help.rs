@@ -22,13 +22,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) -> Rect {
         ("w", format!("chart window: {windows}")),
         ("j k  ↓ ↑", "overview: pick a fan, or All below them".into()),
         ("space", "overview: Mac, Fixed or Curve, in turn".into()),
-        ("+ -  PgUp PgDn", "overview: Fixed, ±100, ±500 rpm (sudo)".into()),
+        ("+ -  PgUp PgDn", "overview: Fixed, ±100, ±500 rpm".into()),
         ("x  a  A", "overview: max, Mac, every fan Mac".into()),
         ("m", "mouse on/off (off: select text)".into()),
         ("c  3", "the selected fan's curve".into()),
         ("h l H L j k", "curve: pick and move a point".into()),
         ("n d p", "curve: add, delete, preset".into()),
-        ("Enter  a", "curve: follow it (sudo), back to Mac".into()),
+        ("Enter  a", "curve: follow it, back to Mac".into()),
         ("[ ]", "curve: the other fan".into()),
         ("j k  ↓ ↑", "sensors: scroll".into()),
         ("^d ^u  PgDn PgUp", "sensors: scroll by ten lines".into()),
@@ -52,7 +52,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) -> Rect {
 }
 
 /// What to do when anemo could not hand a fan back.
-pub(crate) const RESTORE_NOTE: &str = " killed while holding a fan? sudo anemo --restore";
+pub(crate) const RESTORE_NOTE: &str = " killed while holding a fan? anemo --restore";
 
 /// What a `~` after a value means.
 pub(crate) fn stale_note() -> String {

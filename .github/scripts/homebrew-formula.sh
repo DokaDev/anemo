@@ -33,10 +33,11 @@ class Anemo < Formula
 
   def caveats
     <<~EOS
-      anemo reads fans and temperatures as you. To control the fans, run it as root:
-        sudo anemo
+      anemo controls the fans as root: it asks for your password, through sudo.
+      To only read fans and temperatures, with no password:
+        anemo --view
       If anemo is ever killed while it holds a fan, hand the fans back with:
-        sudo anemo --restore
+        anemo --restore
     EOS
   end
 

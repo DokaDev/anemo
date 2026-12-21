@@ -213,7 +213,7 @@ fn j_and_k_pick_the_fan() {
 fn without_root_fan_keys_only_say_so() {
     let mut a = app_with_fans(false);
     assert_eq!(key(&mut a, KeyCode::Char('+')), None);
-    assert_eq!(a.notice.as_deref(), Some(ReadOnly::NotRoot.words()));
+    assert_eq!(a.notice.as_deref(), Some(ReadOnly::View.words()));
     key(&mut a, KeyCode::Char('w'));
     assert_eq!(a.notice, None, "the next key clears it");
     assert_eq!(key(&mut a, KeyCode::Char('j')), None);
@@ -270,7 +270,7 @@ fn a_fan_another_program_holds_is_named_and_a_does_not_pretend() {
     a.set_control(Ok(status(vec![(0, FanControl::System), (1, FanControl::System)])), false);
     assert_eq!(a.held_elsewhere(), Some(0));
     assert_eq!(key(&mut a, KeyCode::Char('a')), None);
-    assert!(a.notice.as_deref().is_some_and(|n| n.contains("sudo anemo --restore")));
+    assert!(a.notice.as_deref().is_some_and(|n| n.contains("anemo --restore")));
     assert_eq!(key(&mut a, KeyCode::Char('A')), Some(Request::ReleaseAll), "anemo's own fans still go back");
     // Once anemo holds it, it is anemo's.
     a.on_message(Message::Control(status(vec![(0, FanControl::Held { target: 2000.0 })])));
@@ -381,10 +381,10 @@ fn an_edit_to_a_followed_curve_goes_to_the_device_at_once() {
 fn without_root_the_curve_is_edited_and_kept_but_not_followed() {
     let mut a = on_curve_page(false);
     assert_eq!(key(&mut a, KeyCode::Enter), None);
-    assert_eq!(a.notice.as_deref(), Some(ReadOnly::NotRoot.words()));
+    assert_eq!(a.notice.as_deref(), Some(ReadOnly::View.words()));
     assert!(!a.curves.fan(0).follow);
     key(&mut a, KeyCode::Char('k'));
-    assert!(a.take_curves_changed(), "the edit is saved for a later sudo run");
+    assert!(a.take_curves_changed(), "the edit is saved for when it controls the fans");
 }
 
 #[test]

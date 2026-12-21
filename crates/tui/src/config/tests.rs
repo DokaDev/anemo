@@ -52,3 +52,12 @@ fn follow_defaults_to_off() {
     let curves = parse("[fans.1]\npoints = [[50.0, 0.0], [60.0, 1.0]]\n").unwrap();
     assert!(!curves.fan(1).follow);
 }
+
+#[test]
+fn the_file_is_in_the_home_of_the_user_who_was_asked_for_root() {
+    let at = |home: &str| path(Some(home.into()));
+    assert_eq!(at("/Volumes/x/me"), Some("/Volumes/x/me/.config/anemo/curves.toml".into()));
+    // No home came along, or one that says nothing by itself: the usual one.
+    assert_eq!(at(""), path(None));
+    assert_eq!(at("me"), path(None));
+}

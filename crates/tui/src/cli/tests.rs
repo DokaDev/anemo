@@ -7,7 +7,7 @@ fn parse_str(args: &[&str]) -> Parsed {
 }
 
 fn interval(secs: f64) -> Parsed {
-    Parsed::Run(Opts { interval: Duration::from_secs_f64(secs), icons: true })
+    Parsed::Run(Opts { interval: Duration::from_secs_f64(secs), view: false, icons: true })
 }
 
 #[test]
@@ -55,9 +55,17 @@ fn the_curves_file_flags_take_a_path() {
 }
 
 #[test]
+fn view_only_reads() {
+    assert_eq!(
+        parse_str(&["--view", "--interval", "2"]),
+        Parsed::Run(Opts { interval: Duration::from_secs(2), view: true, icons: true })
+    );
+}
+
+#[test]
 fn no_icons_turns_the_icons_off() {
     assert_eq!(
         parse(["--no-icons".to_owned(), "--interval".to_owned(), "2".to_owned()]),
-        Parsed::Run(Opts { interval: Duration::from_secs(2), icons: false })
+        Parsed::Run(Opts { interval: Duration::from_secs(2), view: false, icons: false })
     );
 }

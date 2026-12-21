@@ -7,10 +7,13 @@ use std::time::Duration;
 
 pub const USAGE: &str = "anemo: fans and temperatures of your Mac, in the terminal
 
-usage: anemo [--interval SECONDS] [--no-icons]
-       sudo anemo           to control the fans too
-       sudo anemo --restore
+usage: anemo [--view] [--interval SECONDS] [--no-icons]
+       anemo --restore
 
+Controlling the fans needs root: anemo runs itself through sudo, which asks for your
+password. sudo anemo does the same. A Mac without fans is not asked.
+
+  --view         only read, with no password
   --interval S   seconds between reads (default 1, from 0.25 to 10)
   --no-icons     no Nerd Font icons, for a font without them
   --restore      hand every fan back to the system and exit, after anemo was killed
@@ -21,6 +24,8 @@ usage: anemo [--interval SECONDS] [--no-icons]
 #[derive(Debug, PartialEq)]
 pub struct Opts {
     pub interval: Duration,
+    /// Only read, whoever runs it.
+    pub view: bool,
     /// Nerd Font icons beside names and states.
     pub icons: bool,
 }
@@ -41,13 +46,14 @@ pub enum Parsed {
 }
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Parsed {
-    let mut opts = Opts { interval: Duration::from_secs(1), icons: true };
+    let mut opts = Opts { interval: Duration::from_secs(1), view: false, icons: true };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Parsed::Exit(USAGE.into()),
             "-V" | "--version" => return Parsed::Exit(format!("anemo {}", env!("CARGO_PKG_VERSION"))),
             "--restore" => return Parsed::Restore,
+            "--view" => opts.view = true,
             "--no-icons" => opts.icons = false,
             flag @ (crate::config::READ_FLAG | crate::config::WRITE_FLAG) => {
                 let Some(path) = args.next() else { return Parsed::Fail(format!("{flag} needs a path")) };

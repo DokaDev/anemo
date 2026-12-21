@@ -15,6 +15,7 @@ mod app;
 mod cli;
 mod config;
 mod device;
+mod elevate;
 mod format;
 mod icons;
 mod lease;
@@ -27,6 +28,7 @@ mod ui;
 #[cfg(test)]
 mod tests;
 
+use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::mem::ManuallyDrop;
 use std::panic::{self, AssertUnwindSafe};
@@ -53,6 +55,7 @@ use tokio::time::{self, MissedTickBehavior};
 use crate::app::{App, ReadOnly};
 use crate::cli::Parsed;
 use crate::device::{Command, Device, Message};
+use crate::elevate::{Step, Want};
 use crate::icons::Icons;
 use crate::lease::{Lease, Refused, Taken};
 use crate::theme::{Depth, Theme};
@@ -66,9 +69,20 @@ const OTHER_FAN_APP: &str = "Macs Fan Control";
 
 fn main() -> ExitCode {
     install_panic_hook();
-    let opts = match cli::parse(std::env::args().skip(1)) {
+    let (from, args) = elevate::asked(std::env::args_os().skip(1).collect());
+    let Ok(words) = args.iter().cloned().map(OsString::into_string).collect::<Result<Vec<String>, _>>() else {
+        say("an argument is not text");
+        return ExitCode::from(2);
+    };
+    let step = |want, fans| elevate::step(want, system::is_root(), from.is_some(), fans, io::stdin().is_terminal());
+    let opts = match cli::parse(words) {
         Parsed::Run(opts) => opts,
-        Parsed::Restore => return restore(),
+        Parsed::Restore => {
+            return match step(Want::Restore, true) {
+                Step::Go => restore(),
+                step => ask_or_say(step, "handing the fans back", &args),
+            };
+        }
         Parsed::CurvesRead(path) => return curves_read(&path),
         Parsed::CurvesWrite(path) => return curves_write(&path),
         Parsed::Exit(text) => {
@@ -91,11 +105,18 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let root = system::is_root();
-    let boot = if root { system::boot_session() } else { None };
+    let want = if opts.view { Want::View } else { Want::Control };
+    // An SMC that does not open ended anemo above, before any password: root would not open it.
+    let allowed = match step(want, !sampler.read_fans().is_empty()) {
+        Step::Go => Ok(()),
+        Step::View => Err(ReadOnly::View),
+        Step::NoFans => Err(ReadOnly::NoFans),
+        step => return ask_or_say(step, "controlling the fans", &args),
+    };
+    let boot = if allowed.is_ok() { system::boot_session() } else { None };
     let take =
         move |smc: &AppleSmc, found: fn()| Lease::take(smc, Path::new(lease::DIR), lease::OWNER, boot.clone(), found);
-    let (first, control, lease) = start(&mut sampler, root, |smc| {
+    let (first, control, lease) = start(&mut sampler, allowed, |smc| {
         take(smc, || say("handing back the fans a killed anemo left held, which can take a few seconds…"))
     });
     let busy = matches!(control, Err(ReadOnly::OtherAnemo));
@@ -103,7 +124,7 @@ fn main() -> ExitCode {
     let mut app = App::new(Machine::detect(), opts.interval, Theme::new(Depth::detect()));
     app.icons = if opts.icons { Icons::NERD } else { Icons::NONE };
     app.set_control(control.as_ref().map(Controller::status).map_err(|r| *r), other_app);
-    let mut curves_file = config::path();
+    let mut curves_file = config::path(from);
     if let Some(path) = &curves_file {
         match config::load(path) {
             Ok(curves) => app.curves = curves,
@@ -114,7 +135,7 @@ fn main() -> ExitCode {
             }
         }
     }
-    // With root, the fans whose curve is followed as anemo starts.
+    // In control, the fans whose curve is followed as anemo starts.
     let follow: Vec<Request> = if control.is_ok() {
         first
             .fans
@@ -160,7 +181,7 @@ fn main() -> ExitCode {
     drop(commands);
     let all_back = matches!(thread.join(), Ok(true));
     if !all_back {
-        say("not every fan went back to the system: run `sudo anemo --restore`, or restart the Mac");
+        say("not every fan went back to the system: run `anemo --restore`, or restart the Mac");
     }
     if let Ok((_, _, Some(why))) = &outcome {
         say(why);
@@ -224,6 +245,32 @@ fn say(text: impl std::fmt::Display) {
     let _ = writeln!(io::stderr(), "anemo: {text}");
 }
 
+/// Asks for root through sudo, for `what`, or says why it cannot. On success this process becomes
+/// sudo, and its exit status is sudo's.
+fn ask_or_say(step: Step, what: &str, args: &[OsString]) -> ExitCode {
+    match step {
+        Step::Ask => {
+            say(format!("{what} needs root: sudo asks for your password (anemo --view only reads, without it)"));
+            let failed = match std::env::current_exe().and_then(std::fs::canonicalize) {
+                Ok(anemo) => elevate::through_sudo(&anemo, args),
+                Err(e) => e,
+            };
+            say(format!("cannot run sudo: {failed}"));
+            ExitCode::FAILURE
+        }
+        Step::NoTerminal => {
+            say(format!(
+                "{what} needs root, and there is no terminal to ask for the password in: run it in one, or with sudo (anemo --view only reads)"
+            ));
+            ExitCode::from(2)
+        }
+        _ => {
+            say(format!("{what} needs root, and sudo did not give it (anemo --view only reads)"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// The words for an SMC failure at start.
 fn describe(e: &SmcError) -> String {
     match e {
@@ -275,16 +322,16 @@ fn curves_write(path: &Path) -> ExitCode {
 
 /// The first reading, and control of the fans with its lease, or why anemo only reads. The lease
 /// comes first: the reading, and the controller made from it, then see the fans a killed anemo
-/// held as handed back, not as another app's. Without root, or without fans, `take` is not
-/// called: there is nothing to lock or to mark. What went wrong goes to stderr, which the
-/// full-screen view covers until anemo ends, and in short to the screen.
+/// held as handed back, not as another app's. When it is not `allowed` to control, or without
+/// fans, `take` is not called: there is nothing to lock or to mark. What went wrong goes to
+/// stderr, which the full-screen view covers until anemo ends, and in short to the screen.
 fn start<S: SmcIo>(
     sampler: &mut Sampler<S>,
-    root: bool,
+    allowed: Result<(), ReadOnly>,
     take: impl FnOnce(&S) -> Result<Taken, Refused>,
 ) -> (Snapshot, Result<Controller, ReadOnly>, Option<Lease>) {
-    let taken = if !root {
-        Err(ReadOnly::NotRoot)
+    let taken = if let Err(why) = allowed {
+        Err(why)
     } else if sampler.read_fans().is_empty() {
         Ok(None)
     } else {
@@ -320,10 +367,6 @@ fn start<S: SmcIo>(
 
 /// `--restore`: hands every fan back to the system, for when anemo was killed holding one.
 fn restore() -> ExitCode {
-    if !system::is_root() {
-        say("handing the fans back writes to the SMC, which needs root: sudo anemo --restore");
-        return ExitCode::from(2);
-    }
     let others = system::others_named("anemo");
     if !others.is_empty() {
         say(format!("another anemo runs (pid {others:?}) and would take its fans again: quit it first"));
@@ -381,7 +424,7 @@ fn restore_with<S: SmcIo>(
         return 1;
     }
     if let Some(Err(e)) = lease.as_mut().map(Lease::clear) {
-        say(format!("the next sudo anemo hands the fans back once more: {e}"));
+        say(format!("the next anemo hands the fans back once more: {e}"));
     }
     0
 }

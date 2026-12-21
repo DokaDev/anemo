@@ -43,11 +43,12 @@ fn one_manual() -> Sampler<FakeSmc> {
 }
 
 #[test]
-fn without_root_no_lease_is_taken_and_nothing_written() {
+fn when_only_reading_no_lease_is_taken_and_nothing_written() {
     let mut sampler = one_manual();
-    let (first, control, lease) = start(&mut sampler, false, |_| panic!("a lease was asked for without root"));
+    let (first, control, lease) =
+        start(&mut sampler, Err(ReadOnly::View), |_| panic!("a lease was asked for though anemo only reads"));
     assert_eq!(first.fans.len(), 2);
-    assert_eq!(control.err(), Some(ReadOnly::NotRoot));
+    assert_eq!(control.err(), Some(ReadOnly::View));
     assert!(lease.is_none());
     assert!(sampler.smc().writes().is_empty());
 }
@@ -58,7 +59,7 @@ fn a_mac_without_fans_takes_no_lease() {
     smc.set_u8("FNum", 0);
     smc.set_flt("Tp0a", 50.0);
     let mut sampler = Sampler::discover(smc).unwrap();
-    let (_, control, lease) = start(&mut sampler, true, |_| panic!("a lease was asked for without fans"));
+    let (_, control, lease) = start(&mut sampler, Ok(()), |_| panic!("a lease was asked for without fans"));
     assert!(control.is_ok(), "as before: not read-only, with no fan to control");
     assert!(lease.is_none());
 }
@@ -66,7 +67,7 @@ fn a_mac_without_fans_takes_no_lease() {
 #[test]
 fn a_refused_lease_leaves_anemo_reading_only() {
     let mut sampler = one_manual();
-    let (first, control, lease) = start(&mut sampler, true, |_| Err(Refused::Busy));
+    let (first, control, lease) = start(&mut sampler, Ok(()), |_| Err(Refused::Busy));
     assert_eq!(first.fans.len(), 2, "it still reads");
     assert_eq!(control.err(), Some(ReadOnly::OtherAnemo));
     assert!(lease.is_none());
@@ -82,7 +83,7 @@ fn a_fan_a_killed_anemo_held_can_be_controlled_again() {
     let dir = root.join("anemo");
     Lease::acquire(&dir, owner, None).unwrap().mark().unwrap();
     let mut sampler = one_manual();
-    let (_, control, lease) = start(&mut sampler, true, |smc| Lease::take(smc, &dir, owner, None, || {}));
+    let (_, control, lease) = start(&mut sampler, Ok(()), |smc| Lease::take(smc, &dir, owner, None, || {}));
     assert!(lease.is_some());
     assert_eq!(sampler.smc().u8_of("F0Md"), Some(0));
     let mut control = control.ok().unwrap();

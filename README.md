@@ -7,12 +7,12 @@ own minimum and maximum, and every temperature sensor the Mac has, found at run 
 grouped into CPU performance cores, efficiency cores, GPU, SSD, battery and the rest. Two
 time-series charts follow the fans and the hottest sensor of each group over the last 1, 5 or
 10 minutes, and when the terminal has room, each fan is drawn turning, faster as it speeds up
-(a pace of its own: a real fan turns far faster than a terminal can show). Reading needs no
-root.
+(a pace of its own: a real fan turns far faster than a terminal can show).
 
-Run as root (`sudo anemo`), it also holds a fan at a speed you pick, or has it follow a
+It also holds a fan at a speed you pick, or has it follow a
 temperature curve you draw, and hands it back to the system when you say so or when anemo
-ends. A small root daemon that keeps curves running without the TUI comes next.
+ends. That needs root, so it asks for your password as it starts (through `sudo`); `anemo --view`
+only reads, and asks for nothing. A small root daemon that keeps curves running without the TUI comes next.
 
 ## Requirements
 
@@ -33,11 +33,16 @@ Or build it (below), or unpack the archive of a [release](https://github.com/Dok
 
 ```sh
 cargo build --release -p anemo-tui
-./target/release/anemo                    # read only
-sudo ./target/release/anemo               # and control the fans
+./target/release/anemo                    # asks for your password, to control the fans
+./target/release/anemo --view             # only read, no password
 ./target/release/anemo --interval 0.5     # read every half second
 ./target/release/anemo --no-icons         # for a font without Nerd Font icons
 ```
+
+Started as you, anemo runs itself again through `/usr/bin/sudo`, which asks for the password (or
+does not, as your sudo is set up); anemo never sees it. Without the right one it does not open.
+`sudo anemo` does the same. A Mac without fans is not asked, and only read. As it starts, a fan
+whose curve was being followed when you last left it is followed again.
 
 Each fan runs one of three ways, shown under its bar with the one it runs in lit:
 
@@ -48,7 +53,7 @@ Each fan runs one of three ways, shown under its bar with the one it runs in lit
   starts.
 
 Click a word with the mouse (pressed and let go on it), or press space to go round them
-(root). A fan another app holds says
+(not with `--view`). A fan another app holds says
 so instead. The line below the fans, All, does the same for every fan at once.
 
 | Key | |
@@ -56,16 +61,16 @@ so instead. The line below the fans, All, does the same for every fan at once.
 | `Tab`, `1`, `2`, `3` | overview, sensors, curve |
 | `w` | chart window: 1, 5 or 10 minutes |
 | `j` `k` | overview: pick a fan, or All below them; sensors: scroll (`g` `G` ends) |
-| `space` | overview: Mac, Fixed or Curve, in turn (root) |
-| `+` `-`, `PgUp` `PgDn` | Fixed, 100 or 500 rpm faster or slower (root) |
-| `x` | Fixed at its maximum (root) |
-| `a`, `A` | Mac for it, or for every fan (root) |
+| `space` | overview: Mac, Fixed or Curve, in turn |
+| `+` `-`, `PgUp` `PgDn` | Fixed, 100 or 500 rpm faster or slower |
+| `x` | Fixed at its maximum |
+| `a`, `A` | Mac for it, or for every fan |
 | `m` | mouse on or off (on at start; off, the terminal selects text) |
-| mouse | overview: drag a fan's bar to hold it where the pointer is (root; a press alone does nothing); All's bar moves them together. The wheel scrolls as the arrow keys do, except on the curve page |
+| mouse | overview: drag a fan's bar to hold it where the pointer is (a press alone does nothing); All's bar moves them together. The wheel scrolls as the arrow keys do, except on the curve page |
 | `c` | the selected fan's curve |
 | curve: `h` `l`, `H` `L`, `j` `k` (`J` `K`) | pick a point, move it 1 °C, 5% (1%) |
 | curve: `n` `d`, `p`, `[` `]` | add, delete a point; next preset; the other fan |
-| curve: `Enter`, `a` | Curve (root); Mac |
+| curve: `Enter`, `a` | Curve; Mac |
 | `?` | help |
 | `q` | quit, handing every fan back |
 
@@ -93,15 +98,15 @@ The SMC enforces nothing, so anemo does:
 - Every fan anemo holds goes back to the system when anemo ends: `q`, Ctrl-C, SIGTERM, SIGHUP,
   SIGQUIT, a closed terminal, a panic. anemo says when one did not come back, and a fan that
   will not go back stays on screen as `NOT BACK` while anemo keeps trying. Nothing can hand a
-  fan back at `kill -9` itself: the next `sudo anemo` does as it starts, or run
-  `sudo anemo --restore` (a restart does too). One that will not go back then is set to its
-  maximum, and `sudo anemo` keeps trying while it is open.
-- One anemo at a time controls the fans: a second `sudo anemo` only reads, says so, and can
+  fan back at `kill -9` itself: the next `anemo` does as it starts, or run
+  `anemo --restore` (a restart does too). One that will not go back then is set to its
+  maximum, and anemo keeps trying while it is open.
+- One anemo at a time controls the fans: a second one only reads, says so, and can
   control them once the first ends, however it ends. The one in control locks
   `/var/run/anemo/control.lock`, and marks the fans as its own in `/var/run/anemo/owned` from
   before it takes one until a few seconds after all are back. Without that mark a fan in manual
   mode is another app's and left alone; with it the next anemo hands every fan back, also one
-  another app holds. Without sudo nothing is locked or written.
+  another app holds. With `--view` nothing is locked or written.
 
 ## Curves
 
@@ -115,7 +120,7 @@ until 80 °C), Balanced (65-102 °C), Cool (50-95 °C).
 
 Curves live in `~/.config/anemo/curves.toml`, with whether each is followed as anemo starts
 (`follow = true`, set by `Enter` on the curve page and cleared by `a` or by setting the fan by
-hand). That file is the user's even under sudo: anemo runs itself as that user to read and
+hand). That file is yours even though anemo runs as root: it runs itself as that user to read and
 write it, never as root. A file that cannot be read is left as it is and not saved over.
 
 "Back to the system" means anemo writes the fan's mode to automatic and steps aside: the SMC

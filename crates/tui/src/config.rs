@@ -1,4 +1,4 @@
-//! The curves file: each fan's curve, and whether anemo follows it as it starts (with root).
+//! The curves file: each fan's curve, and whether anemo follows it as it starts (unless it only reads).
 //!
 //! `~/.config/anemo/curves.toml`, the same file with sudo or without (sudo drops
 //! `XDG_CONFIG_HOME`, so that is not used). Run with sudo,
@@ -68,9 +68,10 @@ struct FileFan {
     points: Vec<[f64; 2]>,
 }
 
-/// Where the file lives, when there is a home to put it in.
-pub fn path() -> Option<PathBuf> {
-    Some(home()?.join(".config").join("anemo").join("curves.toml"))
+/// Where the file lives, when there is a home to put it in: `from`, the home of the user anemo
+/// asked for root, else the one found.
+pub fn path(from: Option<PathBuf>) -> Option<PathBuf> {
+    Some(from.filter(|home| home.is_absolute()).or_else(home)?.join(".config").join("anemo").join("curves.toml"))
 }
 
 /// The home of the user who ran anemo: under sudo, the invoking user's, not root's.
@@ -138,7 +139,7 @@ fn render(curves: &Curves) -> String {
     let body = toml::to_string(&File { fans }).unwrap_or_default();
     format!(
         "# anemo's fan curves: points of [°C, place in the fan's range (0 its minimum, 1 its maximum)].\n\
-         # follow = true has anemo (run with sudo) follow the curve as it starts.\n\n{body}"
+         # follow = true has anemo follow the curve as it starts.\n\n{body}"
     )
 }
 

@@ -103,14 +103,11 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     let icons = app.icons;
     let line = if let Some(fan) = not_back {
         Line::styled(
-            format!(" {}fan {fan} did not go back · sudo anemo --restore if it stays", icons.alert()),
+            format!(" {}fan {fan} did not go back · anemo --restore if it stays", icons.alert()),
             theme.error(),
         )
     } else if control.is_some_and(|c| c.unlock_not_back) {
-        Line::styled(
-            format!(" {}Ftst did not go back · sudo anemo --restore if it stays", icons.alert()),
-            theme.error(),
-        )
+        Line::styled(format!(" {}Ftst did not go back · anemo --restore if it stays", icons.alert()), theme.error())
     } else if let Some(guard) = control.and_then(|c| c.guard) {
         let why = match guard {
             Guard::Hot(c) => format!("{} reached", format::celsius(c)),

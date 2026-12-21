@@ -31,8 +31,10 @@ use crate::theme::Theme;
 /// Why anemo only reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadOnly {
-    /// It runs without root.
-    NotRoot,
+    /// It was asked to (`--view`).
+    View,
+    /// This Mac has no fans, so it runs without root.
+    NoFans,
     /// No CPU or GPU temperature reads, so nothing could guard a held fan.
     NoGuard,
     /// Another anemo has the control lease.
@@ -44,7 +46,8 @@ pub enum ReadOnly {
 impl ReadOnly {
     pub fn words(self) -> &'static str {
         match self {
-            ReadOnly::NotRoot => "read-only: start anemo with sudo to control the fans",
+            ReadOnly::View => "read-only: started with --view · start anemo without it to control the fans",
+            ReadOnly::NoFans => "read-only: this Mac has no fans to control",
             ReadOnly::NoGuard => "read-only: no CPU or GPU temperature reads to guard a held fan with",
             ReadOnly::OtherAnemo => "read-only: another anemo controls the fans · this one can once it ends",
             ReadOnly::NoLease => "read-only: /var/run/anemo cannot be used · quit to see why",
@@ -169,7 +172,7 @@ impl App {
             scroll_max: Cell::new(0),
             help: false,
             quit: false,
-            control: Err(ReadOnly::NotRoot),
+            control: Err(ReadOnly::View),
             other_app: false,
             selected: 0,
             notice: None,
@@ -287,7 +290,7 @@ impl App {
     /// speeds up with heat.
     fn on_control(&mut self, new: ControlStatus) {
         self.no_lease = None;
-        if self.read_only().is_some_and(|why| why != ReadOnly::NotRoot) {
+        if self.read_only().is_some_and(|why| why != ReadOnly::View) {
             self.notice = Some("the other anemo ended: this one controls the fans now".into());
         }
         if let Ok(old) = &self.control {
@@ -854,7 +857,7 @@ pub fn control_error(e: ControlError) -> String {
 
 /// What to say about a fan that reads manual though anemo does not hold it.
 pub fn elsewhere_words(fan: u8) -> String {
-    format!("fan {fan} manual, not anemo's · killed anemo? sudo anemo --restore")
+    format!("fan {fan} manual, not anemo's · killed anemo? anemo --restore")
 }
 
 /// The preset a curve is, when it is one.
