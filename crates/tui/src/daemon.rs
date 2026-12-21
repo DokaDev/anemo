@@ -64,9 +64,6 @@ compile_error!("anemo must be built with panic = \"unwind\"");
 const LOCK_EVERY: Duration = Duration::from_secs(5);
 /// How often it tries again while a killed anemo's fans may be held, and looks for such while idle.
 const SOON: Duration = Duration::from_secs(3);
-/// How many times, and how often, a lock is looked at before it is taken for a live anemo's.
-const LINGER_LOOKS: u32 = 4;
-const LINGER_EVERY: Duration = Duration::from_millis(50);
 /// How many times it tries that soon to read a fan it is to follow.
 const UNREAD_TRIES: u32 = 5;
 /// This many starts that did not end well, within [`CRASH_WINDOW`], and it stops following.
@@ -282,16 +279,9 @@ fn left_behind(setup: &Setup) -> bool {
     marked(setup) && !matches!(Lease::acquire(&setup.lease_dir, setup.owner, setup.boot.clone()), Err(Refused::Busy))
 }
 
-/// The same, for the last time, as the daemon ends: whether there is none. The lock of an anemo that
-/// was just killed can be held a moment longer, by a child of its own that was about to run
-/// something else: that is not one that lives.
+/// The same, for the last time, as the daemon ends: whether there is none.
 fn none_left(setup: &Setup) -> bool {
-    (0..LINGER_LOOKS).all(|again| {
-        if again > 0 {
-            thread::sleep(LINGER_EVERY);
-        }
-        !left_behind(setup)
-    }) || !marked(setup)
+    !left_behind(setup) || !marked(setup)
 }
 
 fn marked(setup: &Setup) -> bool {
