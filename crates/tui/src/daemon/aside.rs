@@ -212,8 +212,8 @@ pub enum Asked {
     },
 }
 
-/// Asks the daemon to step aside, and waits `within` that time for it.
-pub fn ask(dir: &Path, owner: u32, within: Duration) -> Asked {
+/// Asks the daemon to step aside, and waits `within` that time for it, `waiting` called before.
+pub fn ask(dir: &Path, owner: u32, within: Duration, waiting: impl FnOnce()) -> Asked {
     let not = |why: String| Asked::Not { why, held: None };
     let mut stream = match connect(dir, owner) {
         Ok(Some(stream)) => stream,
@@ -224,6 +224,7 @@ pub fn ask(dir: &Path, owner: u32, within: Duration) -> Asked {
     if let Err(e) = writeln!(stream, "{REQUEST}") {
         return not(e.to_string());
     }
+    waiting();
     match read_line(&mut stream, within) {
         Ok(Some(answer)) if answer == ANSWER => Asked::Aside(Held(stream)),
         Ok(Some(answer)) => {
@@ -252,27 +253,20 @@ impl Link {
     }
 
     /// Asks the daemon there is to step aside, unless that is asked of it already: one that ended
-    /// and was started anew knows of nothing. Why it does not, when it does not.
-    pub fn ask(&self, within: Duration) -> Option<String> {
+    /// and was started anew knows of nothing. `waiting` is called when there is one to wait for. Why
+    /// it does not, when it does not.
+    pub fn ask(&self, within: Duration, waiting: impl FnOnce()) -> Option<String> {
         let mut held = self.held();
         if held.as_ref().is_some_and(Held::alive) {
             return None;
         }
-        let (now, why) = match ask(&self.dir, self.owner, within) {
+        let (now, why) = match ask(&self.dir, self.owner, within, waiting) {
             Asked::NoDaemon => (None, None),
             Asked::Aside(held) => (Some(held), None),
             Asked::Not { why, held } => (held, Some(why)),
         };
-        // Of one that ended it is kept that there was one: it may be about to start anew.
-        if now.is_some() {
-            *held = now;
-        }
+        *held = now;
         why
-    }
-
-    /// Whether there is a daemon, though it may just be started anew.
-    pub fn daemon(&self) -> bool {
-        self.held().is_some() || runs(&self.dir, self.owner)
     }
 
     /// Lets the daemon go on.

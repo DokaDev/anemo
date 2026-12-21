@@ -12,10 +12,11 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::*;
 use crate::app::ReadOnly;
+use crate::config::FanCurve;
 use crate::theme::{Depth, Theme};
 
-/// An anemo that controls two fans, both on their curves as the user's file has it, with that
-/// file and a daemon's.
+/// An anemo that controls two fans, on this Mac with a daemon, whose file has fan 0 follow; the
+/// user's own has both follow, by another curve.
 struct Rig {
     app: App,
     edits: Edits,
@@ -30,53 +31,82 @@ impl Drop for Rig {
     }
 }
 
-fn curves(follow: &[u8]) -> Curves {
-    let fan = |i: u8| (i, FanCurve { follow: follow.contains(&i), ..FanCurve::default() });
+fn curves(preset: Preset, follow: &[u8]) -> Curves {
+    let fan = |i: u8| (i, FanCurve { curve: preset.curve(), follow: follow.contains(&i) });
     Curves { fans: [fan(0), fan(1)].into() }
 }
 
+/// The daemon's curves as they are at first, and the user's own.
+fn theirs() -> Curves {
+    curves(Preset::Balanced, &[0])
+}
+
+fn owns() -> Curves {
+    curves(Preset::Quiet, &[0, 1])
+}
+
 fn controls() -> Result<ControlStatus, ReadOnly> {
-    let fans = [0, 1].map(|fan| (fan, FanControl::Following { target: 2000.0 })).to_vec();
+    let fans = [0, 1].map(|fan| (fan, FanControl::System)).to_vec();
     Ok(ControlStatus { fans, guard: None, unlock_not_back: false })
 }
 
+const BROKEN: &str = "broken [";
+
 impl Rig {
-    fn new(name: &str) -> Rig {
+    /// The files are as `prepared` leaves them when anemo opens.
+    fn prepared(name: &str, prepare: impl FnOnce(&Path, &Place)) -> Rig {
         let root = std::env::temp_dir().join(format!("anemo-edits-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("Support")).unwrap();
         let place = Place::below(&root, fs::metadata(&root).unwrap().uid());
         let own = root.join("user").join("curves.toml");
-        config::save(&own, &curves(&[0, 1])).unwrap();
+        config::save(&own, &owns()).unwrap();
+        place.write(&theirs()).unwrap();
+        prepare(&own, &place);
         let mut app = App::new(Machine::default(), Duration::from_secs(1), Theme::new(Depth::TrueColor));
         app.on_snapshot(Sampler::discover(FakeSmc::m3_pro()).unwrap().sample(Instant::now()), 0);
         app.set_control(controls(), false);
-        app.curves = config::load(&own).unwrap();
-        Rig { edits: Edits::new(&app), app, root, own, place }
+        let edits = Edits::open(&mut app, CurveFiles { own: Some(&own), daemon: &place });
+        Rig { app, edits, root, own, place }
+    }
+
+    fn new(name: &str) -> Rig {
+        Rig::prepared(name, |_, _| {})
+    }
+
+    /// On a Mac without a daemon.
+    fn alone(name: &str) -> Rig {
+        Rig::prepared(name, |_, place| fs::remove_file(place.file()).unwrap())
     }
 
     /// The same, which only waits for the lease yet.
-    fn waiting(name: &str) -> Rig {
-        let mut r = Rig::new(name);
-        r.app.set_control(Err(ReadOnly::OtherAnemo), false);
-        r
+    fn waiting(mut self) -> Rig {
+        self.app.set_control(Err(ReadOnly::OtherAnemo), false);
+        self
     }
 
     fn with<T>(&mut self, does: impl FnOnce(&mut Edits, &mut App, CurveFiles<'_>) -> T) -> T {
-        let files = CurveFiles { own: Some(&self.own), daemon: Some((&self.place, &|| true)) };
+        let files = CurveFiles { own: Some(&self.own), daemon: &self.place };
         does(&mut self.edits, &mut self.app, files)
     }
 
-    /// A key, as the event loop takes it.
-    fn key(&mut self, code: KeyCode) -> Option<Request> {
+    /// A key, as the event loop takes it. Whether it asks for anything.
+    fn key(&mut self, code: KeyCode) -> bool {
         let request = self.app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
-        request.iter().for_each(|request| self.edits.asked(&self.app, request));
-        self.with(Edits::hand_on);
-        request
+        let mut sent = false;
+        self.with(|edits, app, files| edits.carry_out(app, files, request, |_| sent = true));
+        sent
     }
 
-    fn save(&mut self) {
+    fn hand_on(&mut self, now: Instant) {
+        self.with(|edits, app, files| edits.hand_on(app, files, now));
+    }
+
+    /// All that is written while it runs, and as it ends.
+    fn end(&mut self) -> Result<(), String> {
+        self.hand_on(Instant::now());
         self.with(Edits::save);
+        self.with(|edits, app, files| edits.last(app, files))
     }
 
     /// It gets the lease, this long after it started. The fans it has follow.
@@ -87,8 +117,8 @@ impl Rig {
     }
 
     /// Another preset for a fan, as `p` on the curve page has it.
-    fn preset(&mut self, fan: u8) {
-        self.app.curves.fan_mut(fan).curve = Preset::Cool.curve();
+    fn preset(&mut self, fan: u8, preset: Preset) {
+        self.app.curves.fan_mut(fan).curve = preset.curve();
     }
 
     fn saved(&self) -> Curves {
@@ -107,165 +137,243 @@ fn follow(curves: &Curves) -> Vec<u8> {
 const SOON: Duration = Duration::from_secs(5);
 
 #[test]
-fn taking_over_follows_the_curves_as_they_are_saved_by_then() {
-    let mut r = Rig::waiting("then");
-    r.app.point = 3;
-    config::save(&r.own, &curves(&[1])).unwrap();
-    assert_eq!(r.take_over(SOON), [1], "fan 0 was given back meanwhile");
-    assert_eq!((&r.app.curves, r.app.point), (&curves(&[1]), 0));
-    r.save();
-    assert_eq!(r.saved(), curves(&[1]), "nor does a save bring the old ones back");
-    assert!(r.take_over(STARTING).is_empty(), "long after it started it is the user's to ask");
+fn opening_it_shows_and_goes_on_with_what_the_daemon_does_and_changes_nothing() {
+    let nothing = |_: &Path, _: &Place| {};
+    let no_file = |own: &Path, _: &Place| fs::remove_file(own).unwrap();
+    let broken = |own: &Path, _: &Place| fs::write(own, BROKEN).unwrap();
+    type Prepare = fn(&Path, &Place);
+    let prepares: [(&str, Prepare); 3] = [("open", nothing), ("open-none", no_file), ("open-broken", broken)];
+    for (name, prepare) in prepares {
+        let mut r = Rig::prepared(name, prepare);
+        let before = [&r.own, &r.place.file()].map(|path| fs::read(path).ok());
+        assert_eq!(r.app.curves, theirs(), "{name}");
+        assert_eq!(saved_curves(&r.app).len(), 1, "{name}: fan 0 goes on following");
+        r.end().unwrap();
+        assert_eq!([&r.own, &r.place.file()].map(|path| fs::read(path).ok()), before, "{name}");
+    }
 }
 
 #[test]
-fn an_edit_not_saved_yet_is_kept_for_its_fan_and_only_for_it() {
-    let mut r = Rig::waiting("merge");
-    r.preset(1);
-    // The other sets fan 0 to Mac, and quits.
-    config::save(&r.own, &curves(&[1])).unwrap();
+fn a_fan_the_daemon_knows_nothing_of_shows_the_users_curve_and_is_not_followed() {
+    let mut r = Rig::prepared("unknown", |_, place| {
+        let mut only = theirs();
+        only.fans.remove(&1);
+        place.write(&only).unwrap();
+    });
+    assert_eq!((r.app.curves.fan(1).curve, follow(&r.app.curves)), (Preset::Quiet.curve(), vec![0]));
+    r.preset(0, Preset::Cool);
+    r.end().unwrap();
+    assert_eq!(r.daemons().fan(0).curve, Preset::Cool.curve());
+    assert!(!r.daemons().fans.contains_key(&1), "nor is it told of another");
+}
+
+#[test]
+fn without_a_daemon_the_users_own_file_is_all_there_is_and_none_is_made() {
+    let mut r = Rig::alone("alone");
+    assert_eq!(r.app.curves, owns());
+    r.preset(0, Preset::Cool);
+    r.end().unwrap();
+    assert_eq!(r.saved().fan(0).curve, Preset::Cool.curve());
+    assert_eq!(r.place.read(), Ok(None));
+}
+
+#[test]
+fn only_what_was_changed_is_written_and_only_of_that_fan() {
+    let mut r = Rig::new("only");
+    r.preset(1, Preset::Cool);
+    r.end().unwrap();
+    let (saved, daemons) = (r.saved(), r.daemons());
+    // Fan 1 has its new curve in both, followed or not as each had it. Fan 0 is as it was.
+    assert_eq!(saved.fan(1), FanCurve { curve: Preset::Cool.curve(), follow: true });
+    assert_eq!(daemons.fan(1), FanCurve { curve: Preset::Cool.curve(), follow: false });
+    assert_eq!((saved.fan(0), daemons.fan(0)), (owns().fan(0), theirs().fan(0)));
+    // Switched off: the user's own curve for it is not replaced by the daemon's.
+    assert!(r.key(KeyCode::Char('a')));
+    r.end().unwrap();
+    assert_eq!(r.saved().fan(0), FanCurve { curve: Preset::Quiet.curve(), follow: false });
+    assert_eq!(r.daemons().fan(0), FanCurve { curve: Preset::Balanced.curve(), follow: false });
+}
+
+#[test]
+fn of_two_users_the_last_to_change_something_counts() {
+    let mut first = Rig::new("users");
+    first.preset(0, Preset::Cool);
+    first.end().unwrap();
+    // Another's file; only looked at, then changed.
+    let own = first.root.join("other.toml");
+    config::save(&own, &curves(Preset::Quiet, &[])).unwrap();
+    let files = CurveFiles { own: Some(&own), daemon: &first.place };
+    let mut edits = Edits::open(&mut first.app, files);
+    assert_eq!(first.app.curves.fan(0).curve, Preset::Cool.curve(), "it sees what the first one set");
+    edits.hand_on(&mut first.app, files, Instant::now());
+    edits.last(&first.app, files).unwrap();
+    assert_eq!(first.place.read().unwrap().unwrap().fan(0).curve, Preset::Cool.curve());
+    first.app.curves.fan_mut(0).curve = Preset::Balanced.curve();
+    edits.last(&first.app, files).unwrap();
+    assert_eq!(first.place.read().unwrap().unwrap().fan(0).curve, Preset::Balanced.curve());
+}
+
+#[test]
+fn the_daemon_knows_before_the_request_goes_out() {
+    let mut r = Rig::new("before");
+    r.app.set_control(controls(), false);
+    for (code, before, after) in [(KeyCode::Char('+'), vec![0], vec![]), (KeyCode::Char('x'), vec![0], vec![])] {
+        r.place.write(&theirs()).unwrap();
+        r.app.curves.fan_mut(0).follow = true;
+        r.edits = r.with(|_, app, files| Edits::open(app, files));
+        assert_eq!(follow(&r.daemons()), before);
+        let request = r.app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+        assert!(request.is_some());
+        let place = r.place.clone();
+        let mut then = None;
+        r.with(|edits, app, files| {
+            edits.carry_out(app, files, request, |_| then = Some(follow(&place.read().unwrap().unwrap())));
+        });
+        assert_eq!(then, Some(after), "as it was sent");
+    }
+}
+
+#[test]
+fn a_fan_switched_off_is_off_for_the_daemon_though_the_users_file_cannot_be_read() {
+    let mut r = Rig::prepared("unread-off", |own, _| fs::write(own, BROKEN).unwrap());
+    assert!(r.app.curves_problem.as_deref().is_some_and(|p| p.contains("the daemon's curves")));
+    assert!(r.key(KeyCode::Char('a')));
+    assert!(follow(&r.daemons()).is_empty(), "at once");
+    r.end().unwrap();
+    assert_eq!(fs::read_to_string(&r.own).unwrap(), BROKEN);
+}
+
+#[test]
+fn what_the_daemons_file_did_not_take_is_tried_again_while_it_is_open() {
+    // Not to be read, for others can write its folder; and only not to be written.
+    for (name, mode) in [("again-read", 0o777), ("again-write", 0o555)] {
+        let mut r = Rig::new(name);
+        let folder = |r: &Rig, mode: u32| {
+            fs::set_permissions(r.root.join("Support/anemo"), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        folder(&r, mode);
+        assert!(r.key(KeyCode::Char('a')), "the fan goes to the Mac all the same");
+        assert!(r.app.notice.take().is_some_and(|n| n.contains("the daemon does not know of this yet")));
+        assert!(r.with(|edits, app, files| edits.last(app, files)).is_err(), "as it ends it says so");
+        folder(&r, 0o755);
+        let tried = r.edits.tried.unwrap();
+        r.hand_on(tried + AGAIN / 2);
+        assert_eq!(follow(&r.daemons()), [0], "not at every turn of the loop");
+        r.hand_on(tried + AGAIN);
+        assert!(follow(&r.daemons()).is_empty());
+        assert!(r.app.notice.is_none());
+    }
+}
+
+#[test]
+fn a_fan_set_to_mac_is_off_for_the_daemon_though_the_screen_did_not_show_it_followed() {
+    let mut r = Rig::prepared("hidden", |own, place| {
+        config::save(own, &curves(Preset::Quiet, &[])).unwrap();
+        fs::write(place.file(), BROKEN).unwrap();
+    });
+    // Mended since it was opened: it has fan 0 follow, which nothing here says.
+    r.place.write(&theirs()).unwrap();
+    assert!(follow(&r.app.curves).is_empty());
+    assert!(r.key(KeyCode::Char('a')));
+    assert_eq!(r.daemons().fan(0), FanCurve { curve: Preset::Balanced.curve(), follow: false });
+}
+
+#[test]
+fn a_daemons_file_that_cannot_be_read_is_not_written() {
+    let mut r = Rig::prepared("unread", |_, place| fs::write(place.file(), BROKEN).unwrap());
+    assert!(r.app.notice.as_deref().is_some_and(|n| n.contains("the daemon follows no curve")));
+    assert_eq!(r.app.curves, owns());
+    r.preset(0, Preset::Cool);
+    assert!(r.end().is_err());
+    assert_eq!(fs::read_to_string(r.place.file()).unwrap(), BROKEN);
+    assert_eq!(r.saved().fan(0).curve, Preset::Cool.curve(), "the user's own is");
+}
+
+#[test]
+fn taking_over_goes_by_the_files_as_they_are_then_with_the_edits_made_here() {
+    let mut r = Rig::new("then").waiting();
+    r.app.point = 3;
+    r.preset(1, Preset::Cool);
+    r.hand_on(Instant::now());
+    assert_eq!(r.daemons(), theirs(), "it only reads yet");
+    // The other has fan 1 follow instead of fan 0, and quits.
+    r.place.write(&curves(Preset::Balanced, &[1])).unwrap();
     assert_eq!(r.take_over(SOON), [1]);
-    assert_eq!(r.app.curves.fan(1).curve, Preset::Cool.curve());
-    r.save();
+    assert_eq!((r.app.curves.fan(1).curve, r.app.point), (Preset::Cool.curve(), 0));
+    r.end().unwrap();
+    let daemons = r.daemons();
+    assert_eq!((follow(&daemons), daemons.fan(1).curve), (vec![1], Preset::Cool.curve()));
+    assert!(r.take_over(STARTING).is_empty(), "long after it started it is the user's to ask");
+    // The same without a daemon.
+    let mut r = Rig::alone("then-alone").waiting();
+    r.preset(1, Preset::Cool);
+    config::save(&r.own, &curves(Preset::Quiet, &[1])).unwrap();
+    assert_eq!(r.take_over(SOON), [1]);
+    r.end().unwrap();
     let saved = r.saved();
     assert_eq!((follow(&saved), saved.fan(1).curve), (vec![1], Preset::Cool.curve()));
-    assert_eq!(r.daemons(), saved);
 }
 
 #[test]
-fn saving_leaves_what_another_anemo_saved_of_the_other_fans() {
-    let mut r = Rig::waiting("save");
-    config::save(&r.own, &curves(&[1])).unwrap();
-    r.preset(1);
-    r.save();
+fn saving_leaves_what_another_anemo_saved_meanwhile() {
+    let mut r = Rig::alone("save").waiting();
+    config::save(&r.own, &curves(Preset::Quiet, &[1])).unwrap();
+    r.preset(1, Preset::Cool);
+    r.with(Edits::save);
     let saved = r.saved();
     assert_eq!((follow(&saved), saved.fan(1).curve), (vec![1], Preset::Cool.curve()));
     // Once saved it is no edit any more: the other's next word on it counts.
-    config::save(&r.own, &curves(&[0])).unwrap();
-    r.app.curves.fan_mut(0).curve = Preset::Quiet.curve();
-    r.save();
+    config::save(&r.own, &curves(Preset::Balanced, &[0])).unwrap();
+    r.preset(0, Preset::Cool);
+    r.with(Edits::save);
     let saved = r.saved();
-    assert_eq!((saved.fan(1), saved.fan(0).curve), (curves(&[0]).fan(1), Preset::Quiet.curve()));
+    assert_eq!(saved.fan(1), curves(Preset::Balanced, &[0]).fan(1));
+    assert_eq!(saved.fan(0).curve, Preset::Cool.curve());
 }
 
 #[test]
-fn a_file_that_cannot_be_read_on_taking_over_is_never_written_again() {
-    let mut r = Rig::waiting("broken");
-    r.preset(1);
-    fs::write(&r.own, "broken [").unwrap();
-    assert!(r.take_over(SOON).is_empty(), "nothing is followed on a guess");
-    assert!(r.app.notice.as_deref().is_some_and(|n| n.contains("curves are not saved any more")));
-    assert!(r.app.curves_problem.as_deref().is_some_and(|p| p.contains("edits not saved")));
-    r.preset(0);
-    r.save();
-    r.save();
-    assert_eq!(fs::read_to_string(&r.own).unwrap(), "broken [");
-    // Mended by hand meanwhile: still the user's, and not what is in memory here.
-    config::save(&r.own, &curves(&[])).unwrap();
-    r.save();
-    assert_eq!(r.saved(), curves(&[]));
+fn a_file_of_the_users_that_cannot_be_read_is_never_written_again() {
+    // Found so on taking over, and on saving.
+    for takes_over in [true, false] {
+        let mut r = Rig::alone(if takes_over { "broken" } else { "broken-later" }).waiting();
+        r.preset(1, Preset::Cool);
+        fs::write(&r.own, BROKEN).unwrap();
+        if takes_over {
+            assert!(r.take_over(SOON).is_empty(), "nothing is followed on a guess");
+        } else {
+            r.with(Edits::save);
+        }
+        assert!(r.app.notice.as_deref().is_some_and(|n| n.contains("curves are not saved any more")));
+        assert!(r.app.curves_problem.as_deref().is_some_and(|p| p.contains("edits not saved")));
+        r.preset(0, Preset::Cool);
+        r.end().unwrap();
+        assert_eq!(fs::read_to_string(&r.own).unwrap(), BROKEN);
+        // Mended by hand meanwhile: still the user's, and not what is in memory here.
+        config::save(&r.own, &curves(Preset::Balanced, &[])).unwrap();
+        r.end().unwrap();
+        assert_eq!(r.saved(), curves(Preset::Balanced, &[]));
+    }
 }
 
 #[test]
-fn nor_is_one_that_cannot_be_read_when_it_is_to_be_saved() {
-    let mut r = Rig::new("broken-later");
-    fs::write(&r.own, "broken [").unwrap();
-    r.preset(1);
-    r.save();
-    assert_eq!(fs::read_to_string(&r.own).unwrap(), "broken [");
-    assert!(r.app.curves_problem.is_some() && r.app.notice.is_some());
-}
-
-#[test]
-fn a_fan_taken_off_its_curve_is_off_it_for_the_daemon_before_anything_else() {
-    let mut r = Rig::new("off");
-    r.with(Edits::hand_on);
-    assert_eq!(follow(&r.daemons()), [0, 1], "as it starts to control them");
-    // Fixed, by a step; then Mac for the other. The request goes out only after this.
-    assert!(matches!(r.key(KeyCode::Char('+')), Some(Request::Step { fan: 0, .. })));
-    assert_eq!(follow(&r.daemons()), [1]);
-    r.key(KeyCode::Char('j'));
-    assert!(matches!(r.key(KeyCode::Char('a')), Some(Request::Release { fan: 1 })));
-    assert!(follow(&r.daemons()).is_empty());
-    // Nothing changed: the file is not written for nothing.
-    fs::remove_file(r.place.file()).unwrap();
-    r.with(Edits::hand_on);
-    assert_eq!(r.place.read(), Ok(None));
-    // Saving hands on what else changed, a point of a curve, say.
-    r.preset(0);
-    r.save();
-    assert_eq!((r.daemons(), r.saved()), (r.app.curves.clone(), r.app.curves.clone()));
-}
-
-#[test]
-fn with_the_users_file_unusable_the_daemon_gets_only_what_was_done_here() {
-    let mut r = Rig::new("unusable");
-    r.place.write(&curves(&[0, 1])).unwrap();
-    // As it starts: the defaults, which are nobody's.
-    fs::write(&r.own, "broken [").unwrap();
-    r.app.curves = Curves::default();
-    r.app.curves_problem = Some("broken".into());
-    r.edits = Edits::new(&r.app);
-    let before = fs::read_to_string(r.place.file()).unwrap();
-    r.with(Edits::hand_on);
-    r.save();
-    assert_eq!(fs::read_to_string(r.place.file()).unwrap(), before);
-    // A fan set to Mac, though the curves here never had it follow: it may not come back.
-    assert!(matches!(r.key(KeyCode::Char('a')), Some(Request::Release { fan: 0 })));
-    assert_eq!(follow(&r.daemons()), [1]);
-    // Followed again, by the user's word.
-    r.edits.asked(&r.app, &Request::Follow { fan: 0, curve: Preset::Cool.curve() });
-    r.app.curves.fan_mut(0).follow = true;
-    r.with(Edits::hand_on);
-    assert_eq!(follow(&r.daemons()), [0, 1]);
-    r.edits.asked(&r.app, &Request::ReleaseAll);
-    r.with(Edits::hand_on);
-    assert!(follow(&r.daemons()).is_empty());
-    // With the daemon's unreadable as well there is nothing to put it onto.
-    fs::write(r.place.file(), "broken [").unwrap();
-    r.edits.asked(&r.app, &Request::Follow { fan: 1, curve: Preset::Cool.curve() });
-    r.with(Edits::hand_on);
-    assert_eq!(fs::read_to_string(r.place.file()).unwrap(), "broken [");
-    assert!(r.app.notice.as_deref().is_some_and(|n| n.contains("the daemon does not get these curves")));
-    assert_eq!(fs::read_to_string(&r.own).unwrap(), "broken [");
-}
-
-#[test]
-fn only_an_anemo_in_control_hands_curves_on_and_only_to_a_daemon() {
-    let mut r = Rig::waiting("whose");
-    r.with(Edits::hand_on);
-    r.preset(0);
-    r.save();
-    assert_eq!(r.place.read(), Ok(None), "it only reads yet");
-    r.app.set_control(controls(), false);
-    let files = CurveFiles { own: Some(&r.own), daemon: Some((&r.place, &|| false)) };
-    r.edits.hand_on(&mut r.app, files);
-    r.edits.save(&mut r.app, files);
-    assert!(!r.root.join("Support/anemo").exists(), "nothing is made without one");
-    assert_eq!(r.with(|edits, app, files| edits.for_daemon(app, files)), Ok(()));
-    assert_eq!(r.daemons(), r.app.curves, "as it ends");
-}
-
-#[test]
-fn a_daemons_file_that_cannot_be_written_stays_and_the_screen_says_so() {
-    let mut r = Rig::new("unsafe");
-    r.place.write(&curves(&[])).unwrap();
-    let before = fs::read_to_string(r.place.file()).unwrap();
-    fs::set_permissions(r.root.join("Support"), fs::Permissions::from_mode(0o777)).unwrap();
-    r.with(Edits::hand_on);
-    assert_eq!(fs::read_to_string(r.place.file()).unwrap(), before);
-    assert!(r.app.notice.as_deref().is_some_and(|n| n.contains("the daemon does not get these curves")));
-}
-
-#[test]
-fn a_file_that_is_gone_is_written_whole() {
+fn a_file_of_the_users_that_is_gone_is_written_whole() {
     let mut r = Rig::new("gone");
     fs::remove_file(&r.own).unwrap();
-    r.preset(1);
-    r.save();
+    r.preset(1, Preset::Cool);
+    r.with(Edits::save);
+    let saved = r.saved();
     assert_eq!(
-        (r.saved(), follow(&r.saved())),
-        (r.app.curves.clone(), vec![0, 1]),
-        "the other fan's curve is not lost"
+        (saved.fan(0), saved.fan(1).curve),
+        (owns().fan(0), Preset::Cool.curve()),
+        "as it was, not the daemon's"
     );
+}
+
+#[test]
+fn a_view_changes_nothing_of_the_daemons() {
+    let mut r = Rig::new("view");
+    r.app.set_control(Err(ReadOnly::View), false);
+    r.preset(0, Preset::Cool);
+    r.end().unwrap();
+    assert_eq!(r.daemons(), theirs());
 }

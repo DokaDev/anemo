@@ -28,7 +28,7 @@ impl Dir {
     }
 
     fn ask(&self, within: Duration) -> Asked {
-        ask(&self.0, self.1, within)
+        ask(&self.0, self.1, within, || {})
     }
 
     /// What `ask` makes of a daemon that says this, and closes.
@@ -98,7 +98,7 @@ fn it_is_aside_from_the_answer_until_the_connection_ends() {
 fn without_a_daemon_there_is_nothing_to_ask() {
     let d = Dir::new("none");
     assert!(matches!(d.ask(LONG), Asked::NoDaemon));
-    assert!(matches!(ask(&d.0.join("missing"), d.1, LONG), Asked::NoDaemon));
+    assert!(matches!(ask(&d.0.join("missing"), d.1, LONG, || panic!("there is nothing to wait for")), Asked::NoDaemon));
     assert!(!d.0.join("missing").exists(), "nor is anything made for it");
     // A killed one left its socket: nobody listens. The next takes its place.
     drop(UnixListener::bind(d.socket()).unwrap());
@@ -119,7 +119,7 @@ fn only_its_owner_gets_at_the_socket_and_only_the_owners_is_trusted() {
     let d = Dir::new("owner");
     let (_server, _asks) = d.start();
     assert_eq!(fs::metadata(d.socket()).unwrap().mode() & 0o777, 0o600);
-    assert!(why(ask(&d.0, d.1 + 1, LONG)).contains("belongs to another user"));
+    assert!(why(ask(&d.0, d.1 + 1, LONG, || {})).contains("belongs to another user"));
     fs::set_permissions(d.socket(), Permissions::from_mode(0o666)).unwrap();
     assert!(why(d.ask(LONG)).contains("can be written by other users"));
     fs::set_permissions(d.socket(), Permissions::from_mode(0o600)).unwrap();
@@ -231,20 +231,20 @@ fn so_many_at_once_and_no_more() {
 fn a_daemon_started_anew_is_asked_anew_and_one_that_is_aside_is_not() {
     let d = Dir::new("anew");
     let link = Link::new(&d.0, d.1);
-    assert_eq!(link.ask(LONG), None, "there is none");
-    assert!(!link.daemon());
+    assert_eq!(link.ask(LONG, || panic!("there is nothing to wait for")), None, "there is none");
     let (server, mut asks) = d.start();
-    assert!(link.daemon());
-    assert!(link.ask(SHORT).is_some_and(|why| why.contains("does not answer")));
+    let mut told = false;
+    assert!(link.ask(SHORT, || told = true).is_some_and(|why| why.contains("does not answer")));
+    assert!(told, "what it waits for is said, before it does");
     let Some(Ask::Aside { done, .. }) = next(&mut asks, LONG) else { panic!("nothing was asked") };
-    assert_eq!(link.ask(SHORT), None, "it is asked already");
+    assert_eq!(link.ask(SHORT, || {}), None, "it is asked already");
     done.send(()).unwrap();
     thread::sleep(SHORT);
     for _ in 0..3 {
-        assert_eq!(link.ask(SHORT), None, "its late answer changes nothing");
+        assert_eq!(link.ask(SHORT, || {}), None, "its late answer changes nothing");
     }
     assert!(next(&mut asks, SHORT).is_none());
-    // It is killed: the connection breaks. There was one, so its file is still written.
+    // It is killed: the connection breaks.
     let stale = d.0.join("stale");
     fs::rename(d.socket(), &stale).unwrap();
     let mut held = link.held();
@@ -252,12 +252,11 @@ fn a_daemon_started_anew_is_asked_anew_and_one_that_is_aside_is_not() {
     drop(other);
     *held = Some(Held(broken));
     drop(held);
-    assert_eq!(link.ask(SHORT), None);
-    assert!(link.daemon());
+    assert_eq!(link.ask(SHORT, || {}), None);
     // The next one is asked.
     drop(server);
     let (_server, mut asks) = d.start();
-    link.ask(SHORT);
+    link.ask(SHORT, || {});
     assert!(matches!(next(&mut asks, LONG), Some(Ask::Aside { .. })));
     link.end();
     assert!(link.held().is_none());
