@@ -71,17 +71,25 @@ impl Places {
         self.anemo.parent().unwrap_or(&self.top)
     }
 
-    /// The version of the daemon's copy: `None` when there is none, `Some(None)` when it does not
-    /// say.
-    pub fn installed(&self, launchd: &impl Launchd) -> Option<Option<String>> {
+    /// Where the version of the copy is written down.
+    fn version(&self) -> PathBuf {
+        self.folder().join("version")
+    }
+
+    /// The version of the daemon's copy: `None` when there is none, `Some(None)` when it is not
+    /// known. It is what `install` wrote down, and counts only in a folder that is root's alone. The
+    /// copy is not run to find out: whoever asks may be root, and has not checked it.
+    pub fn installed(&self) -> Option<Option<String>> {
         self.anemo.symlink_metadata().ok()?;
-        Some(launchd.version(&self.anemo))
+        let safe = system_curves::check_folders(&self.top, self.folder(), self.owner);
+        let written = safe.and_then(|()| system_curves::read_trusted(&self.version(), self.owner));
+        Some(written.ok().flatten().and_then(|text| plain(&text)))
     }
 }
 
 /// What is asked of the Mac besides files.
 pub trait Launchd {
-    /// Whether launchd has the daemon, running or not. `None` when it cannot be told.
+    /// Whether launchd has the daemon, running or not. `None` when it does not say either.
     fn has_it(&self) -> Option<bool>;
     /// Starts it, now and with each start of the Mac.
     fn start(&self, plist: &Path) -> Result<(), String>;
@@ -107,13 +115,9 @@ impl Launchctl {
 
 impl Launchd for Launchctl {
     fn has_it(&self) -> Option<bool> {
-        // What it prints is not for programs; that it finds it is.
         let service = format!("system/{LABEL}");
         let out = Command::new("/bin/launchctl").args(["print", &service]).output().ok()?;
-        match out.status.code()? {
-            0 => Some(true),
-            _ => Some(false),
-        }
+        found(out.status.success(), &String::from_utf8_lossy(&out.stderr))
     }
 
     fn start(&self, plist: &Path) -> Result<(), String> {
@@ -128,11 +132,21 @@ impl Launchd for Launchctl {
 
     fn version(&self, anemo: &Path) -> Option<String> {
         let out = Command::new(anemo).arg("--version").env_clear().output().ok().filter(|o| o.status.success())?;
-        let said = String::from_utf8(out.stdout).ok()?;
-        let version = said.trim().strip_prefix("anemo ")?;
-        let plain = |c: char| c.is_ascii_alphanumeric() || ".-+".contains(c);
-        (version.len() < 40 && version.chars().all(plain)).then(|| version.to_owned())
+        plain(std::str::from_utf8(&out.stdout).ok()?.trim().strip_prefix("anemo ")?)
     }
+}
+
+/// What `launchctl print` says of a service: that it has it, that it does not, or, for any other
+/// failure, neither. It goes by the words: which exit status means that is written nowhere.
+fn found(success: bool, stderr: &str) -> Option<bool> {
+    if success { Some(true) } else { stderr.to_lowercase().contains("could not find service").then_some(false) }
+}
+
+/// A version, when it looks like one.
+fn plain(version: &str) -> Option<String> {
+    let version = version.trim();
+    let fits = |c: char| c.is_ascii_alphanumeric() || ".-+".contains(c);
+    (!version.is_empty() && version.len() < 40 && version.chars().all(fits)).then(|| version.to_owned())
 }
 
 /// launchd's description of the daemon: started with the Mac, and again when it ends badly.
@@ -208,12 +222,14 @@ fn remove(path: &Path) -> Result<(), String> {
 
 /// Installs the daemon, or puts this anemo in place of the one it runs. `source` is this anemo, of
 /// `version`; `own` the curves of the user who asks for it, which the daemon gets when it has none
-/// yet.
+/// yet. When it goes wrong after the old daemon ended, `back` makes sure that that one left no fan
+/// held: nobody else would.
 pub fn install(
     places: &Places,
     launchd: &impl Launchd,
     (source, version): (&Path, &str),
     own: &Curves,
+    back: impl FnOnce() -> Result<&'static str, String>,
     say: &mut dyn FnMut(String),
 ) -> Result<(), String> {
     // All that can be found wrong is, before anything is changed.
@@ -229,7 +245,7 @@ pub fn install(
     system_curves::check_folders(&places.top, places.folder(), places.owner).map_err(text)?;
     let theirs = places.curves.read().map_err(|why| format!("{why}: remove it, and install again"))?;
     let anemo = fs::read(source).map_err(|e| format!("{}: {e}", source.display()))?;
-    let before = places.installed(launchd);
+    let before = places.installed();
 
     // The new one is there, and runs, before the old one is stopped.
     let copy = places.anemo.with_extension("copy");
@@ -244,14 +260,25 @@ pub fn install(
     if aside::runs(&places.lease_dir, places.owner) {
         return Err("another anemo daemon runs, which launchd did not start: end it first".into());
     }
-    fs::rename(&copy, &places.anemo).map_err(|e| format!("{}: {e}", places.anemo.display()))?;
-    if theirs.is_none() {
-        places.curves.write(own).map_err(text)?;
+    let replace = || -> Result<(), String> {
+        // For as long as the two may not fit, the version is not known.
+        remove(&places.version())?;
+        fs::rename(&copy, &places.anemo).map_err(|e| format!("{}: {e}", places.anemo.display()))?;
+        put(&places.version(), version.as_bytes(), 0o644, |_| Ok(()))?;
+        if theirs.is_none() {
+            places.curves.write(own).map_err(text)?;
+        }
+        put(&places.plist, plist(&places.anemo).as_bytes(), 0o644, |_| Ok(()))?;
+        launchd.start(&places.plist)?;
+        wait(places.starts_within, || aside::runs(&places.lease_dir, places.owner))
+            .ok_or_else(|| format!("launchd started the daemon, but it does not answer: see {}", places.log.display()))
+    };
+    if let Err(why) = replace() {
+        return Err(match back() {
+            Ok(words) => format!("{why} · {words}"),
+            Err(held) => format!("{why} · {held}"),
+        });
     }
-    put(&places.plist, plist(&places.anemo).as_bytes(), 0o644, |_| Ok(()))?;
-    launchd.start(&places.plist)?;
-    wait(places.starts_within, || aside::runs(&places.lease_dir, places.owner))
-        .ok_or_else(|| format!("launchd started the daemon, but it does not answer: see {}", places.log.display()))?;
 
     say(match before.flatten() {
         Some(old) if old != version => format!("installed: anemo {version}, in place of {old}"),
@@ -287,38 +314,37 @@ fn wait(within: Duration, mut done: impl FnMut() -> bool) -> Option<()> {
     }
 }
 
-/// Has launchd stop the daemon and forget it, and waits for that.
+/// Has launchd stop the daemon and forget it, and waits for that. When launchd does not say whether
+/// it has it, the daemon's socket tells: it answers for as long as the process is there, one that
+/// hangs too.
 fn stop(places: &Places, launchd: &impl Launchd) -> Result<(), String> {
     let told = launchd.stop();
+    let gone = || match launchd.has_it() {
+        Some(has) => !has,
+        None => !aside::runs(&places.lease_dir, places.owner),
+    };
     // It may say that it could not, and be at it still.
-    wait(places.ends_within, || launchd.has_it() == Some(false)).ok_or_else(|| match told {
+    wait(places.ends_within, gone).ok_or_else(|| match told {
         Err(why) => format!("the daemon could not be stopped: {why}"),
         Ok(()) => "the daemon does not end".into(),
     })
 }
 
-/// Takes away all that `install` put there, and what the daemon wrote. However far that gets, the
-/// rest is tried too: what went wrong comes back, each in words. The user's own curves stay as they
-/// are: what they changed in anemo is in there as well.
-pub fn uninstall<S: SmcIo>(
+/// Takes away all that `install` put there, and what the daemon wrote. First the daemon is stopped,
+/// and kept from starting with the Mac; then the fans are made sure of; and only once they are back
+/// the rest goes, so until then it can be run again as it was. What went wrong comes back, each in
+/// words. The user's own curves stay as they are: what they changed in anemo is in there as well.
+pub fn uninstall(
     places: &Places,
     launchd: &impl Launchd,
-    boot: Option<String>,
-    open: impl FnOnce() -> Result<S, SmcError>,
+    back: impl FnOnce() -> Result<&'static str, String>,
     say: &mut dyn FnMut(String),
-) -> Vec<String> {
+) -> Result<(), Vec<String>> {
     let mut wrong = Vec::new();
     if launchd.has_it() != Some(false) {
         say("stopping the daemon, which hands the fans back first…".into());
         wrong.extend(stop(places, launchd).err());
     }
-    // First of all what would have it started again.
-    let mut gone = vec![places.plist.clone(), new_name(&places.plist)];
-    let copy = places.anemo.with_extension("copy");
-    gone.extend([places.anemo.clone(), new_name(&copy), copy, places.curves.file()]);
-    gone.extend([places.log.clone(), logfile::before(&places.log)]);
-    // Not the lock, which every anemo must find, nor the marker, which says that a fan may be held.
-    gone.extend(["status.toml", "starts", "hangs", aside::SOCKET].map(|name| places.lease_dir.join(name)));
     // Nothing is removed through a folder that somebody else could have put there. `/var` is a link
     // of the Mac's own: of the lease's folder only itself is looked at.
     let safe = |path: &Path| {
@@ -330,13 +356,34 @@ pub fn uninstall<S: SmcIo>(
             places.log.starts_with(folder) || system_curves::check_folders(&places.top, folder, places.owner).is_ok()
         }
     };
-    for path in gone {
-        if safe(&path) {
-            wrong.extend(remove(&path).err());
-        } else {
-            wrong.push(format!("{} is left: its folder is not root's alone", path.display()));
+    let take_away = |paths: &[PathBuf], wrong: &mut Vec<String>| {
+        for path in paths {
+            if safe(path) {
+                wrong.extend(remove(path).err());
+            } else {
+                wrong.push(format!("{} is left: its folder is not root's alone", path.display()));
+            }
+        }
+    };
+    take_away(&[places.plist.clone(), new_name(&places.plist)], &mut wrong);
+    if wrong.is_empty() {
+        match back() {
+            Ok(words) => say(words.into()),
+            Err(why) => wrong.push(why),
         }
     }
+    if !wrong.is_empty() {
+        wrong.push("the rest is left for another try: anemo daemon uninstall".into());
+        return Err(wrong);
+    }
+
+    let copy = places.anemo.with_extension("copy");
+    let mut rest = vec![places.anemo.clone(), new_name(&copy), copy, places.curves.file()];
+    rest.extend([new_name(&places.version()), places.version()]);
+    rest.extend([places.log.clone(), logfile::before(&places.log)]);
+    // Not the lock, which every anemo must find, nor the marker, which says that a fan may be held.
+    rest.extend(["status.toml", "starts", "hangs", aside::SOCKET].map(|name| places.lease_dir.join(name)));
+    take_away(&rest, &mut wrong);
     match fs::remove_dir(places.folder()) {
         Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => {
             say(format!("{} stays: there is something else in it", places.folder().display()));
@@ -346,15 +393,11 @@ pub fn uninstall<S: SmcIo>(
         }
         _ => {}
     }
-    match hand_back(places, boot, open) {
-        Ok(words) => say(words.into()),
-        Err(why) => wrong.push(why),
-    }
-    wrong
+    if wrong.is_empty() { Ok(()) } else { Err(wrong) }
 }
 
-/// Makes sure that no fan is held any more by what was just taken away.
-fn hand_back<S: SmcIo>(
+/// Makes sure that no fan is held any more by a daemon that ended.
+pub fn hand_back<S: SmcIo>(
     places: &Places,
     boot: Option<String>,
     open: impl FnOnce() -> Result<S, SmcError>,
@@ -402,7 +445,7 @@ pub fn apply(places: &Places, own: &Curves, within: Duration, say: &mut dyn FnMu
 pub fn status(places: &Places, launchd: &impl Launchd, version: &str, told: Option<Status>) -> (Vec<String>, bool) {
     let mut words = Vec::new();
     let runs = told.is_some() || launchd.has_it() == Some(true);
-    match places.installed(launchd) {
+    match places.installed() {
         None if runs => words.push("not installed, but one runs".into()),
         None => return (vec![format!("not installed: {INSTALL}")], false),
         Some(installed) => {
@@ -438,8 +481,13 @@ pub fn status(places: &Places, launchd: &impl Launchd, version: &str, told: Opti
                 format!("launchd has it, but it does nothing with the fans now: see {}", places.log.display())
             }
             Some(false) => format!("does not run: {INSTALL} starts it"),
-            None => "whether it runs cannot be told".into(),
+            None => "launchd does not say whether it has it, and it says nothing itself".into(),
         }),
+    }
+    if let Err(why) = system_curves::check_folders(&places.top, places.folder(), places.owner)
+        && why.kind() != io::ErrorKind::NotFound
+    {
+        words.push(format!("not safe: {why}"));
     }
     match places.curves.read() {
         Ok(Some(curves)) if follows(&curves).is_empty() => words.push("its curves: none is followed".into()),

@@ -166,7 +166,7 @@ fn main() -> ExitCode {
     let files = CurveFiles { own: curves.as_deref(), daemon: &place };
     let edits = Edits::open(&mut app, files);
     app.on_snapshot(first, 0);
-    let installed = Places::system().installed(&Launchctl);
+    let installed = Places::system().installed();
     app.daemon = installed.is_some();
     app.notice = app.notice.take().or(other_version(installed, env!("CARGO_PKG_VERSION")));
     let has_daemon = app.daemon;
@@ -510,20 +510,18 @@ fn change_daemon(what: Daemon, own: Option<&Path>) -> ExitCode {
     let places = Places::system();
     // Read as that user. One that does not read is not passed over: its curves would be missed.
     let own = || own.map_or(Ok(None), config::load_saved);
+    let back = || install::hand_back(&places, system::boot_session(), AppleSmc::open);
     let done = match what {
         Daemon::Install => own().and_then(|own| {
             let anemo = std::env::current_exe().map_err(|e| e.to_string())?;
             let this = (anemo.as_path(), env!("CARGO_PKG_VERSION"));
-            install::install(&places, &Launchctl, this, &own.unwrap_or_default(), &mut tell)
+            install::install(&places, &Launchctl, this, &own.unwrap_or_default(), back, &mut tell)
         }),
         Daemon::Apply => own().and_then(|own| {
             let own = own.ok_or("you have no curves saved yet: draw one in anemo")?;
             install::apply(&places, &own, ASIDE_WITHIN, &mut tell)
         }),
-        _ => {
-            let wrong = install::uninstall(&places, &Launchctl, system::boot_session(), AppleSmc::open, &mut tell);
-            if wrong.is_empty() { Ok(()) } else { Err(wrong.join("\nanemo: ")) }
-        }
+        _ => install::uninstall(&places, &Launchctl, back, &mut tell).map_err(|wrong| wrong.join("\nanemo: ")),
     };
     match done {
         Ok(()) => {

@@ -23,6 +23,10 @@ struct Mac {
     does_not_stop: Cell<bool>,
     does_not_start: Cell<bool>,
     does_not_answer: Cell<bool>,
+    /// It does not say whether it has the daemon.
+    does_not_say: Cell<bool>,
+    /// The fans, as the daemon left them.
+    smc: RefCell<Arc<FakeSmc>>,
     /// What was asked of it, and what was in place then.
     asked: RefCell<Vec<String>>,
     /// How often its daemons were asked to step aside.
@@ -42,7 +46,7 @@ fn anemo(version: &str) -> Vec<u8> {
 
 impl Launchd for Mac {
     fn has_it(&self) -> Option<bool> {
-        Some(self.has.get())
+        (!self.does_not_say.get()).then(|| self.has.get())
     }
 
     fn start(&self, plist: &Path) -> Result<(), String> {
@@ -114,6 +118,8 @@ impl Mac {
             does_not_stop: Cell::default(),
             does_not_start: Cell::default(),
             does_not_answer: Cell::default(),
+            does_not_say: Cell::default(),
+            smc: RefCell::new(smc()),
             asked: RefCell::default(),
             asides: Arc::default(),
         }
@@ -128,7 +134,8 @@ impl Mac {
         let source = self.root.join("brew/anemo");
         fs::write(&source, anemo(version)).unwrap();
         let mut said = Vec::new();
-        install(&self.places, self, (&source, version), own, &mut |line| said.push(line)).map(|()| said.join("\n"))
+        install(&self.places, self, (&source, version), own, || self.back(), &mut |line| said.push(line))
+            .map(|()| said.join("\n"))
     }
 
     fn install(&self, version: &str) -> Result<String, String> {
@@ -137,9 +144,20 @@ impl Mac {
 
     fn uninstall(&self, smc: &Arc<FakeSmc>) -> (Vec<String>, String) {
         let mut said = Vec::new();
-        let boot = Some("boot".into());
-        let wrong = uninstall(&self.places, self, boot, || Ok(smc.clone()), &mut |line| said.push(line));
-        (wrong, said.join("\n"))
+        *self.smc.borrow_mut() = smc.clone();
+        let done = uninstall(&self.places, self, || self.back(), &mut |line| said.push(line));
+        (done.err().unwrap_or_default(), said.join("\n"))
+    }
+
+    fn back(&self) -> Result<&'static str, String> {
+        hand_back(&self.places, Some("boot".into()), || Ok(self.smc.borrow().clone()))
+    }
+
+    /// It was killed as it held fan 0, which is as `smc` has it.
+    fn killed(&self, smc: &Arc<FakeSmc>) {
+        self.acquire().unwrap().mark().unwrap();
+        smc.set_u8("F0Md", 1);
+        *self.smc.borrow_mut() = smc.clone();
     }
 
     fn asked(&self) -> Vec<String> {
@@ -183,6 +201,7 @@ fn it_puts_a_copy_in_place_with_the_users_curves_and_has_launchd_run_it() {
     assert!(said.contains("installed: anemo 1.0.0") && said.contains("follows your curves: fan 1"), "{said}");
     assert_eq!(mac.asked(), ["start 1.0.0"], "nothing was there to stop");
     assert_eq!(fs::read(&mac.places.anemo).unwrap(), anemo("1.0.0"));
+    assert_eq!(mac.places.installed(), Some(Some("1.0.0".into())));
     let mode = |path: &Path| fs::symlink_metadata(path).unwrap().mode() & 0o7777;
     assert_eq!(mode(&mac.places.anemo), 0o755);
     assert_eq!(mode(&mac.places.plist), 0o644, "launchd takes no other");
@@ -278,7 +297,9 @@ fn what_cannot_be_installed_leaves_the_daemon_that_runs_as_it_is() {
     // The one to copy was replaced by another just now.
     let source = mac.root.join("brew/anemo");
     fs::write(&source, anemo("6.6.6")).unwrap();
-    let why = install(&mac.places, &mac, (&source, "2.0.0"), &curves(&[]), &mut |_| {}).unwrap_err();
+    let why =
+        install(&mac.places, &mac, (&source, "2.0.0"), &curves(&[]), || panic!("nothing was stopped"), &mut |_| {})
+            .unwrap_err();
     assert!(why.contains("says it is 6.6.6, not 2.0.0"), "{why}");
     as_it_was(&mac);
 }
@@ -299,7 +320,7 @@ fn a_daemon_that_does_not_end_is_not_replaced() {
 fn one_that_does_not_start_or_answer_is_told_of_and_can_be_installed_again() {
     let mac = Mac::new("no-start");
     mac.does_not_start.set(true);
-    assert_eq!(mac.install("1.0.0").unwrap_err(), "launchctl bootstrap: no");
+    assert_eq!(mac.install("1.0.0").unwrap_err(), "launchctl bootstrap: no · no fan is held by the daemon");
     mac.does_not_start.set(false);
     mac.does_not_answer.set(true);
     assert!(mac.install("1.0.0").unwrap_err().contains("it does not answer: see "));
@@ -315,7 +336,7 @@ fn one_that_does_not_start_or_answer_is_told_of_and_can_be_installed_again() {
 #[test]
 fn an_install_cut_short_anywhere_is_finished_by_another_and_taken_away_by_uninstall() {
     // What there is after each step, on top of the one before.
-    let steps: [&str; 7] = ["", "Support/anemo", "copy.new", "copy", "anemo", "curves", "plist"];
+    let steps: [&str; 8] = ["", "Support/anemo", "copy.new", "copy", "anemo", "version", "curves", "plist"];
     for cut in 0..steps.len() {
         for uninstalls in [false, true] {
             let mac = Mac::new(&format!("cut-{cut}-{uninstalls}"));
@@ -326,6 +347,7 @@ fn an_install_cut_short_anywhere_is_finished_by_another_and_taken_away_by_uninst
                     "copy.new" => fs::write(folder.join("anemo.copy.new"), "ane").unwrap(),
                     "copy" => fs::write(folder.join("anemo.copy"), anemo("0.5.0")).unwrap(),
                     "anemo" => fs::write(&mac.places.anemo, anemo("0.5.0")).unwrap(),
+                    "version" => fs::write(mac.places.version(), "0.5.0").unwrap(),
                     "curves" => mac.places.curves.write(&curves(&[0])).unwrap(),
                     _ => fs::write(&mac.places.plist, "half a pl").unwrap(),
                 }
@@ -380,14 +402,19 @@ fn uninstall_makes_sure_that_the_fans_are_back() {
     // Without one a held fan is another app's.
     let smc = held();
     assert!(mac.uninstall(&smc).0.is_empty() && smc.writes().is_empty());
-    // One that refuses: said, and the mark stays for whoever tries next. All else is gone.
+    // One that refuses: said, and the rest is kept for another try. It does not start again.
     mac.install("1.0.0").unwrap();
-    mac.acquire().unwrap().mark().unwrap();
     let smc = held();
+    mac.killed(&smc);
     smc.refuse("F0Md", 0x86);
     let (wrong, _) = mac.uninstall(&smc);
-    assert!(wrong.len() == 1 && wrong[0].contains("F0Md") && wrong[0].contains("anemo --restore"), "{wrong:?}");
-    assert!(mac.root.join("run/owned").exists() && !mac.places.plist.exists() && !mac.places.anemo.exists());
+    assert!(wrong[0].contains("F0Md") && wrong[0].contains("anemo --restore"), "{wrong:?}");
+    assert!(wrong[1].contains("anemo daemon uninstall"), "{wrong:?}");
+    assert!(!mac.places.plist.exists() && !mac.has.get());
+    assert!(mac.root.join("run/owned").exists() && mac.places.anemo.exists() && mac.places.curves.file().exists());
+    smc.allow("F0Md");
+    assert_eq!(mac.uninstall(&smc).0, Vec::<String>::new());
+    assert_eq!((smc.u8_of("F0Md"), mac.places.folder().exists()), (Some(0), false));
     // An anemo with a screen controls them: they are its own.
     let mut app = mac.acquire().unwrap();
     app.mark().unwrap();
@@ -403,8 +430,11 @@ fn a_daemon_that_does_not_stop_is_told_of_and_does_not_start_again() {
     mac.install("1.0.0").unwrap();
     mac.does_not_stop.set(true);
     let (wrong, _) = mac.uninstall(&smc());
-    assert!(wrong[0].contains("could not be stopped"), "{wrong:?}");
-    assert!(!mac.places.plist.exists() && !mac.places.anemo.exists(), "the rest is done all the same");
+    assert!(wrong[0].contains("could not be stopped") && wrong[1].contains("anemo daemon uninstall"), "{wrong:?}");
+    assert!(!mac.places.plist.exists() && mac.places.anemo.exists(), "it runs still, but not after a restart");
+    mac.does_not_stop.set(false);
+    assert_eq!(mac.uninstall(&smc()).0, Vec::<String>::new());
+    assert!(!mac.places.folder().exists());
 }
 
 #[test]
@@ -424,6 +454,7 @@ fn uninstall_leaves_what_is_not_its_own() {
     }
     symlink(&target, mac.places.folder()).unwrap();
     symlink(&target, &mac.places.lease_dir).unwrap();
+    assert_eq!(mac.places.installed(), Some(None), "nor is it asked who it is");
     let (wrong, _) = mac.uninstall(&smc());
     assert!(wrong.iter().any(|why| why.contains("its folder is not root's alone")), "{wrong:?}");
     assert_eq!(fs::read_dir(&target).unwrap().count(), 4);
@@ -510,4 +541,77 @@ fn what_the_daemon_says_counts_only_while_it_lives_and_is_its_own() {
     fs::remove_file(&file).unwrap();
     fs::write(&file, "pid = 42").unwrap();
     assert_eq!(read(&[42]), None);
+}
+
+#[test]
+fn whoever_asks_for_its_version_runs_nothing_and_trusts_only_a_safe_folder() {
+    let mac = Mac::new("version");
+    assert_eq!(mac.places.installed(), None);
+    // A trial build is told from the release.
+    mac.install("0.4.0-test.1").unwrap();
+    assert_eq!(mac.places.installed(), Some(Some("0.4.0-test.1".into())));
+    // Not what the copy itself says: it is not run.
+    fs::write(&mac.places.anemo, anemo("6.6.6")).unwrap();
+    assert_eq!(mac.places.installed(), Some(Some("0.4.0-test.1".into())));
+    let chmod = |path: &Path, mode| fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+    for path in [mac.root.join("Support"), mac.places.folder().to_owned(), mac.places.version()] {
+        let mode = path.metadata().unwrap().mode() & 0o777;
+        chmod(&path, mode | 0o022);
+        assert_eq!(mac.places.installed(), Some(None), "{path:?}");
+        chmod(&path, mode);
+    }
+    chmod(mac.places.folder(), 0o777);
+    let (words, _) = status(&mac.places, &mac, "1.0.0", None);
+    assert!(words.iter().any(|w| w.starts_with("not safe: ")), "{words:?}");
+    chmod(mac.places.folder(), 0o755);
+    for odd in ["", "1.0\u{1b}[31m", "a version", &"9".repeat(50)] {
+        fs::write(mac.places.version(), odd).unwrap();
+        assert_eq!(mac.places.installed(), Some(None), "{odd:?}");
+    }
+}
+
+#[test]
+fn an_install_that_fails_after_the_old_daemon_ended_hands_back_what_that_one_held() {
+    let mac = Mac::new("fails-held");
+    mac.install("1.0.0").unwrap();
+    let smc = smc();
+    mac.killed(&smc);
+    mac.does_not_start.set(true);
+    let why = mac.install("2.0.0").unwrap_err();
+    assert!(why.contains("bootstrap: no") && why.contains("handed back, and read so"), "{why}");
+    assert_eq!(smc.u8_of("F0Md"), Some(0));
+    mac.killed(&smc);
+    smc.refuse("F0Md", 0x86);
+    let why = mac.install("2.0.0").unwrap_err();
+    assert!(why.contains("F0Md") && why.contains("anemo --restore"), "{why}");
+}
+
+#[test]
+fn only_what_launchd_says_it_cannot_find_is_not_there() {
+    let not_found = "Bad request.\nCould not find service \"io.github.dokadev.anemo\" in domain for system\n";
+    assert_eq!(found(true, ""), Some(true));
+    assert_eq!(found(false, not_found), Some(false));
+    for other in ["", "Operation not permitted", "Input/output error"] {
+        assert_eq!(found(false, other), None, "{other:?}");
+    }
+}
+
+#[test]
+fn when_launchd_does_not_say_the_daemon_is_taken_to_be_there_and_its_socket_tells() {
+    let mac = Mac::new("unknown");
+    mac.does_not_say.set(true);
+    // On a Mac without one it goes on: none answers.
+    mac.install("1.0.0").unwrap();
+    assert_eq!(mac.asked(), ["stop none", "start 1.0.0"]);
+    let (words, runs) = status(&mac.places, &mac, "1.0.0", None);
+    assert!(!runs && words.iter().any(|w| w.contains("does not say whether it has it")), "{words:?}");
+    // One that answers still is not replaced, nor taken away.
+    mac.does_not_stop.set(true);
+    assert!(mac.install("2.0.0").unwrap_err().contains("could not be stopped"));
+    assert_eq!(mac.there(), "1.0.0");
+    assert!(mac.uninstall(&smc()).0[0].contains("could not be stopped"));
+    assert!(mac.places.anemo.exists());
+    mac.does_not_stop.set(false);
+    assert_eq!(mac.uninstall(&smc()).0, Vec::<String>::new());
+    assert!(!mac.places.folder().exists());
 }
