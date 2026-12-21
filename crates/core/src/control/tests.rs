@@ -1316,7 +1316,7 @@ fn a_cool_gpu_does_not_stand_in_for_a_cpu_that_stopped_reading() {
     assert_eq!(r.fan(0), following(5349.0), "nor does it let go by the GPU");
     r.request(hold(1, 2000.0), 60_100);
     assert_eq!(r.fan(1), BLIND, "and no other fan is taken");
-    // The daemon's way: back to the Mac.
+    // With the policy that releases: back to the Mac.
     let mut r = rig_releasing(smc_at(80.0));
     r.request(on_ramp(0), 0);
     cpu_gone(&r.smc);

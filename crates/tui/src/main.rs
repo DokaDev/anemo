@@ -573,11 +573,25 @@ fn saved_curves(app: &App) -> Vec<Request> {
         .collect()
 }
 
-/// The saved curves, when anemo has just got the lease it `waited` for, so soon after it started
-/// that it is starting still: another only handed back a killed one's fans, say. Later on it is
-/// the user's to ask, who has looked at another anemo's fans until now.
-fn late_start(waited: bool, app: &App, up: Duration) -> Vec<Request> {
-    if waited && app.control().is_some() && up < STARTING { saved_curves(app) } else { Vec::new() }
+/// anemo has just got the lease it waited for: the curves are read anew, since the anemo that had
+/// it may have changed them, unless there are edits of this one's not saved yet. What has the
+/// fans follow them, when that is so soon (`up`) after it started that it is starting still:
+/// another only handed back a killed one's fans, say. Later on it is the user's to ask, who has
+/// looked at another anemo's fans until now.
+fn take_over(app: &mut App, curves_file: Option<&Path>, unsaved: bool, up: Duration) -> Vec<Request> {
+    if let Some(path) = curves_file.filter(|_| !unsaved) {
+        match config::load(path) {
+            Ok(curves) => {
+                app.curves = curves;
+                app.point = 0;
+            }
+            Err(why) => {
+                app.notice = Some(format!("{why} · no curve is followed"));
+                return Vec::new();
+            }
+        }
+    }
+    if up < STARTING { saved_curves(app) } else { Vec::new() }
 }
 
 async fn event_loop(
@@ -622,8 +636,10 @@ async fn event_loop(
                     while let Ok(message) = messages.try_recv() {
                         app.on_message(message);
                     }
-                    for request in late_start(waited, app, began.elapsed()) {
-                        let _ = commands.send(Command::Control(request));
+                    if waited && app.control().is_some() {
+                        for request in take_over(app, curves_file, unsaved, began.elapsed()) {
+                            let _ = commands.send(Command::Control(request));
+                        }
                     }
                 }
                 None => break Err(io::Error::other("the device thread stopped")),
