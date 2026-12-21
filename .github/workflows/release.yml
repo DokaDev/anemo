@@ -1,6 +1,6 @@
 name: Release
 
-# A pushed tag `vX.Y.Z` (the workspace version) builds anemo for Apple Silicon, checks the
+# A pushed tag `vX.Y.Z` (the workspace version) on a commit of main whose CI passed builds anemo for Apple Silicon, checks the
 # Homebrew formula by installing it from the fresh archive, publishes a GitHub release (the
 # archive, its checksum and generated notes) and updates Formula/anemo.rb in the tap. A manual
 # run does everything except publishing (the tap step checks that its deploy key may push).
@@ -22,8 +22,29 @@ defaults:
     shell: bash
 
 jobs:
+  # A tag releases only what CI passed. A manual run publishes nothing, so it is let through from
+  # any commit: the job then does nothing.
+  gate:
+    name: CI passed on main
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The tagged commit is on main and its checks succeeded
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash .github/scripts/release-gate.sh
+
   build:
     name: build and check
+    needs: gate
     runs-on: macos-latest
     outputs:
       tag: ${{ steps.version.outputs.tag }}
