@@ -62,6 +62,10 @@ pub const UNLOCK_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long to wait for the system to have a fan again that was handed back just before, by this
 /// anemo or another: until then it refuses it as if it held it, and there is nothing to unlock.
 pub const RECLAIM_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long after an unlock was written back the system may take to have its fans again (3 s on an
+/// M3 Pro). It takes back one that is held before that too, so none is taken meanwhile while its
+/// mode reads 0: at 3 the system has it, and it is unlocked at once.
+pub const RECLAIM_WITHIN: Duration = Duration::from_secs(4);
 /// How long after it was last taken a held fan that the system took back is taken again.
 pub const RETAKE_EVERY: Duration = Duration::from_secs(5);
 /// How many retakes within [`RETAKE_WINDOW`] before anemo lets the system have the fan.
@@ -361,6 +365,9 @@ pub struct Controller {
     now: Instant,
     /// When anemo last wrote `Ftst` back, for [`RECHECK_FOR`] after.
     ftst_back: Option<Instant>,
+    /// When `Ftst` was last written back, by this anemo or the one before it, unless it was set
+    /// since: see [`RECLAIM_WITHIN`].
+    relocked: Option<Instant>,
     /// The recheck made `Ftst` anemo's again; writing it back then starts no new recheck.
     ftst_reclaimed: bool,
     /// Keys a killed anemo left held that no slot stands for (its range does not read now, say).
@@ -450,6 +457,7 @@ impl Controller {
             smoothed_at: now,
             now,
             ftst_back: None,
+            relocked: None,
             ftst_reclaimed: false,
             left: Vec::new(),
             left_last_try: now,
@@ -461,6 +469,17 @@ impl Controller {
     pub fn with_blind(mut self, policy: BlindPolicy) -> Controller {
         self.blind_policy = policy;
         self
+    }
+
+    /// The same controller, taking over from an anemo that wrote `Ftst` back then.
+    pub fn relocked_at(mut self, then: Option<Instant>) -> Controller {
+        self.relocked = then;
+        self
+    }
+
+    /// When anemo wrote `Ftst` back, while the system may not have its fans again yet.
+    pub fn relocked(&self, now: Instant) -> Option<Instant> {
+        self.relocked.filter(|then| now.saturating_duration_since(*then) < RECLAIM_WITHIN)
     }
 
     pub fn status(&self) -> ControlStatus {
@@ -622,6 +641,9 @@ impl Controller {
                         continue;
                     }
                     self.slots[i].last_try = now;
+                    if self.on_its_way_back(smc, i) {
+                        continue;
+                    }
                     match write_u8(smc, self.slots[i].mode, 1) {
                         Ok(()) => self.hold_at(smc, i, target),
                         Err(e) => self.refused(smc, i, e, now),
@@ -820,10 +842,19 @@ impl Controller {
         slot.handed_back = None;
         slot.reclaimed = false;
         let mode = slot.mode;
+        if self.on_its_way_back(smc, i) {
+            return;
+        }
         match write_u8(smc, mode, 1) {
             Ok(()) => self.hold_at(smc, i, rpm),
             Err(e) => self.refused(smc, i, e, now),
         }
+    }
+
+    /// The system is about to take fan `i` back, as it does once `Ftst` was written back: taken now
+    /// it would only run for a moment.
+    fn on_its_way_back<S: SmcIo>(&self, smc: &S, i: usize) -> bool {
+        self.relocked(self.now).is_some() && read_u8(smc, self.slots[i].mode) == Ok(0)
     }
 
     /// The mode write for fan `i`, being taken, was refused: unlocks it, leaves it to
@@ -872,9 +903,10 @@ impl Controller {
         self.take(smc, i, target, now, false);
     }
 
-    /// Whether `Ftst` is set, by anemo or by another program.
+    /// Whether `Ftst` is set, by anemo or by another program. For a moment after it was written back
+    /// it can read so still.
     fn unlock_on<S: SmcIo>(&self, smc: &S) -> bool {
-        self.ftst.is_some_and(|info| read_u8(smc, (FTST, info)) == Ok(1))
+        self.relocked(self.now).is_none() && self.ftst.is_some_and(|info| read_u8(smc, (FTST, info)) == Ok(1))
     }
 
     /// Makes sure `Ftst` reads 1. When it already does, someone (anemo, or another program)
@@ -887,6 +919,7 @@ impl Controller {
         }
         self.unlocked = true;
         self.ftst_reclaimed = false;
+        self.relocked = None;
         write_u8(smc, (FTST, info), 1)
     }
 
@@ -1089,12 +1122,15 @@ impl Controller {
         }
         let Some(info) = self.ftst else { return true };
         let back = match now {
-            None => release_field(smc, (FTST, info), &[0]),
+            None => {
+                self.relocked = Some(Instant::now());
+                release_field(smc, (FTST, info), &[0])
+            }
             Some(now) => {
                 if self.ftst_last_try.is_some_and(|t| now.saturating_duration_since(t) < NOT_BACK_RETRY) {
                     return false;
                 }
-                self.ftst_last_try = Some(now);
+                (self.ftst_last_try, self.relocked) = (Some(now), Some(now));
                 release_once(smc, (FTST, info), &[0])
             }
         };
@@ -1104,6 +1140,11 @@ impl Controller {
         }
         back.is_ok()
     }
+}
+
+/// Whether `Ftst` is set.
+pub fn unlocked<S: SmcIo>(smc: &S) -> bool {
+    smc.key_info(FTST).is_ok_and(|info| read_u8(smc, (FTST, info)) == Ok(1))
 }
 
 /// Hands every fan back to the system (mode 1 to 0), then `Ftst` to 0: for recovery after

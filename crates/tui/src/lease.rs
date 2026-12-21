@@ -4,7 +4,8 @@
 //! Two files in [`DIR`], which only root can write:
 //! - `control.lock`, locked by the anemo that controls the fans for as long as it runs. The
 //!   kernel lets go of it however that process ends. It is never removed: whoever opens it
-//!   must lock the same file.
+//!   must lock the same file. In it is when an unlock of the fans was last written back, which the
+//!   next anemo goes by (`control::RECLAIM_WITHIN`).
 //! - `owned`, the marker: written before the first SMC write, removed only once every fan is
 //!   confirmed back, and written again before the next is taken. Found by whoever next takes the lock, it means that an anemo was killed
 //!   while it may have held a fan, and every fan is handed back before anything else. Without
@@ -20,12 +21,12 @@ mod tests;
 
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, FileExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anemo_core::control::{Controller, EXIT_WATCH, hand_back_everything};
+use anemo_core::control::{self, Controller, EXIT_WATCH, hand_back_everything};
 use anemo_core::sample::Snapshot;
 use anemo_core::smc::{Key, SmcError, SmcIo};
 
@@ -69,7 +70,8 @@ impl Taken {
             let keys: Vec<Key> = self.stuck.iter().map(|(key, _)| *key).collect();
             Controller::recovering(smc, snapshot, now, &keys)
         };
-        Some((control, self.lease))
+        let relocked = self.lease.relocked().and_then(|ago| now.checked_sub(ago));
+        Some((control.relocked_at(relocked), self.lease))
     }
 }
 
@@ -80,7 +82,7 @@ pub struct Lease {
     /// This boot, when it is known.
     boot: Option<String>,
     marked: bool,
-    /// Locked while this lives.
+    /// Locked while this lives. It says when an unlock was last written back, in ms since 1970.
     lock: File,
 }
 
@@ -98,12 +100,16 @@ impl Lease {
         let mut lease = Lease::acquire(dir, owner, boot)?;
         if lease.left_behind() {
             found(&lease);
+            let unlocked = control::unlocked(smc);
             let stuck: Vec<(Key, SmcError)> =
                 recover(smc).into_iter().filter_map(|(key, result)| Some((key, result.err()?))).collect();
             if !stuck.is_empty() {
                 // Marked anew, for this boot. If that fails the one found stays, and serves.
                 let _ = lease.mark();
                 return Ok(Taken { lease, stuck });
+            }
+            if unlocked {
+                lease.note_relocked(Duration::ZERO);
             }
         }
         lease.clear().map_err(Refused::Unusable)?;
@@ -144,6 +150,23 @@ impl Lease {
         fs::rename(&partial, &self.marker)?;
         self.marked = true;
         Ok(())
+    }
+
+    /// Notes that an unlock was written back this long ago, for whoever has the lease next: the
+    /// system takes seconds to have its fans again.
+    pub fn note_relocked(&self, ago: Duration) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let text = format!("{}\n", now.saturating_sub(ago).as_millis());
+        // Without it a fan may be taken that the system takes back once more: nothing worse.
+        let _ = self.lock.set_len(0).and_then(|()| self.lock.write_all_at(text.as_bytes(), 0));
+    }
+
+    /// How long ago the last one was, when that is known.
+    fn relocked(&self) -> Option<Duration> {
+        let mut text = [0; 32];
+        let len = self.lock.read_at(&mut text, 0).ok()?;
+        let then = Duration::from_millis(str::from_utf8(&text[..len]).ok()?.trim().parse().ok()?);
+        SystemTime::now().duration_since(UNIX_EPOCH).ok()?.checked_sub(then)
     }
 
     /// Only the lock, held for as long as the file is open.

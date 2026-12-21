@@ -128,6 +128,11 @@ impl FakeSmc {
         self.state().lag.insert(key(name), reads);
     }
 
+    /// Writes to `name` land at once again.
+    pub fn allow_writes_at_once(&self, name: &str) {
+        self.state().lag.remove(&key(name));
+    }
+
     /// Lands every write still waiting, in order, as time would.
     pub fn land_writes(&self) {
         let mut state = self.state();

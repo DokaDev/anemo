@@ -2,6 +2,8 @@ use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use anemo_core::control::{FanControl, Request};
+use anemo_core::sample::Sampler;
 use anemo_core::smc::KeyInfo;
 use anemo_core::smc::fake::FakeSmc;
 
@@ -69,6 +71,43 @@ fn held() -> FakeSmc {
 
 fn modes(smc: &FakeSmc) -> [Option<u8>; 3] {
     [smc.u8_of("F0Md"), smc.u8_of("F1Md"), smc.u8_of("Ftst")]
+}
+
+#[test]
+fn the_next_anemo_knows_when_an_unlock_was_written_back() {
+    let s = Scratch::new("relocked");
+    let ago = |s: &Scratch| s.acquire("a").unwrap().relocked();
+    assert_eq!(ago(&s), None, "a lock file made just now says nothing");
+    s.acquire("a").unwrap().note_relocked(Duration::from_secs(100));
+    s.acquire("a").unwrap().note_relocked(Duration::from_secs(2));
+    let known = ago(&s).unwrap();
+    assert!((2.0..5.0).contains(&known.as_secs_f64()), "{known:?}");
+    // It is what the controller goes by, which takes no fan meanwhile.
+    let smc = std::sync::Arc::new(FakeSmc::m3_pro());
+    let mut sampler = Sampler::discover(smc.clone()).unwrap();
+    let now = Instant::now();
+    s.acquire("a").unwrap().note_relocked(Duration::ZERO);
+    let (mut control, lease) = s.take(&smc, "a").unwrap().control(&smc, &sampler.sample(now), now).unwrap();
+    control.request(&smc, Request::Hold { fan: 0, rpm: 2000.0 }, now);
+    assert_eq!(control.status().fan(0), Some(FanControl::Taking { target: 2000.0 }));
+    assert!(smc.writes().is_empty());
+    drop(lease);
+    // A clock set back, or what no anemo wrote, is as good as nothing.
+    for text in ["99999999999999\n", "", "soon", "-1", "1\n"] {
+        fs::write(s.dir().join("control.lock"), text).unwrap();
+        assert!(ago(&s).is_none_or(|ago| ago > Duration::from_secs(1000)), "{text:?}");
+    }
+}
+
+#[test]
+fn a_killed_anemos_unlock_was_written_back_just_now() {
+    for (ftst, known) in [(1, true), (0, false)] {
+        let s = Scratch::new(&format!("killed-unlock-{ftst}"));
+        s.killed("a");
+        let smc = held();
+        smc.set_u8("Ftst", ftst);
+        assert_eq!(s.take(&smc, "a").unwrap().lease.relocked().is_some(), known, "Ftst was {ftst}");
+    }
 }
 
 #[test]
