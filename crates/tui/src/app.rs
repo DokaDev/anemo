@@ -120,8 +120,6 @@ pub struct App {
     pub curves: Curves,
     /// The point the curve keys move, on the curve page.
     pub point: usize,
-    /// The curves changed since they were last saved.
-    curves_changed: bool,
     /// Why the curves file was not used, kept on screen: edits are not saved this session.
     pub curves_problem: Option<String>,
     /// Why the control lease could not be taken while anemo ran: said as it ends.
@@ -181,7 +179,6 @@ impl App {
             notice: None,
             curves: Curves::default(),
             point: 0,
-            curves_changed: false,
             curves_problem: None,
             no_lease: None,
             other_anemo: None,
@@ -196,11 +193,6 @@ impl App {
             mouse: true,
             icons: Icons::NONE,
         }
-    }
-
-    /// Whether the curves changed since the last call: the caller saves them.
-    pub fn take_curves_changed(&mut self) -> bool {
-        std::mem::take(&mut self.curves_changed)
     }
 
     /// The fan the fan keys and the curve page act on.
@@ -459,7 +451,6 @@ impl App {
             for fan in followed {
                 self.curves.fan_mut(fan).follow = true;
             }
-            self.curves_changed = true;
         }
         Some(request)
     }
@@ -701,12 +692,10 @@ impl App {
                     return None;
                 }
                 self.curves.fan_mut(fan).follow = true;
-                self.curves_changed = true;
                 return Some(Request::Follow { fan, curve: self.curves.fan(fan).curve });
             }
             KeyCode::Char('a') => {
                 self.curves.fan_mut(fan).follow = false;
-                self.curves_changed = true;
                 if self.read_only().is_some() {
                     return None;
                 }
@@ -717,7 +706,6 @@ impl App {
         if !edited || self.curves.fan(fan).curve == before {
             return None;
         }
-        self.curves_changed = true;
         // A fan that follows this curve, or is being taken to, follows the edit.
         let following = matches!(self.fan_control(fan), Some(FanControl::Following { .. }))
             || (self.curves.fan(fan).follow && matches!(self.fan_control(fan), Some(FanControl::Taking { .. })));
@@ -790,7 +778,6 @@ impl App {
         for fan in manual {
             if self.curves.fan(fan).follow {
                 self.curves.fan_mut(fan).follow = false;
-                self.curves_changed = true;
             }
         }
         Some(request)

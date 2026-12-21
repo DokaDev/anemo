@@ -631,9 +631,6 @@ async fn event_loop(
     let mut quit = signal(SignalKind::quit())?;
     let mut stop = signal(SignalKind::from_raw(SIGTSTP))?;
     let mut resumed = signal(SignalKind::from_raw(SIGCONT))?;
-    // Curve edits are saved at most once a second (each save may start a process, under sudo),
-    // and once more as anemo ends.
-    let mut unsaved = false;
     let mut saved_at = Instant::now();
     // While a fan drawing turns, the screen is drawn every frame; else only when something comes.
     // The mouse as the terminal was told (it is turned on as the terminal opens).
@@ -673,7 +670,6 @@ async fn event_loop(
                     edits.carry_out(app, files, request, |request| {
                         let _ = commands.send(Command::Control(request));
                     });
-                    unsaved |= app.take_curves_changed();
                     if app.mouse != mouse_on {
                         mouse_on = app.mouse;
                         let _ = if mouse_on { execute!(io::stdout(), MouseOn) } else { execute!(io::stdout(), MouseOff) };
@@ -686,7 +682,6 @@ async fn event_loop(
                     edits.carry_out(app, files, request, |request| {
                         let _ = commands.send(Command::Control(request));
                     });
-                    unsaved |= app.take_curves_changed();
                 }
                 Some(Ok(_)) => {}
                 Some(Err(e)) => break Err(e),
@@ -715,9 +710,8 @@ async fn event_loop(
         if app.quit {
             break Ok(());
         }
-        if unsaved && saved_at.elapsed() >= Duration::from_secs(1) {
+        if edits.unsaved(app, saved_at.elapsed()) {
             edits.save(app, files);
-            unsaved = false;
             saved_at = Instant::now();
         }
     };

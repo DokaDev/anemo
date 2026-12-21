@@ -12,11 +12,11 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anemo_core::control::Request;
 
-use crate::app::App;
+use crate::app::{App, ReadOnly};
 use crate::config::{self, Curves};
 use crate::system_curves::Place;
 
@@ -37,20 +37,34 @@ pub struct CurveFiles<'a> {
 }
 
 /// What was changed of a fan.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct Change {
     curve: bool,
     follow: bool,
+    /// When, last.
+    at: SystemTime,
+}
+
+impl Default for Change {
+    fn default() -> Change {
+        Change { curve: false, follow: false, at: SystemTime::now() }
+    }
 }
 
 /// The fans that were changed, and what of them.
 type Changes = BTreeMap<u8, Change>;
 
-/// Puts the changes, as `from` has them, onto `onto`.
+/// Puts the changes, as `from` has them, onto `onto`. A fan that is followed from now on is so by
+/// the curve on the screen, whatever `onto` has for it. One it does not have is followed by none:
+/// switching it off adds nothing.
 fn put(changes: &Changes, from: &Curves, onto: &mut Curves) {
     for (&index, change) in changes {
         let fan = from.fan(index);
-        if change.curve {
+        let missing = !onto.fans.contains_key(&index);
+        if missing && !change.curve && !fan.follow {
+            continue;
+        }
+        if change.curve || missing || fan.follow {
             onto.fan_mut(index).curve = fan.curve;
         }
         if change.follow {
@@ -73,10 +87,14 @@ fn shown(own: &Curves, daemons: Option<Curves>) -> Curves {
 pub struct Edits {
     /// The user's own file, as last read or written.
     own: Curves,
+    /// The daemon's file, as last read or written, when there is one.
+    daemons: Option<Curves>,
     /// The curves as last looked at: what differs since is the user's doing.
     seen: Curves,
     to_own: Changes,
     to_daemon: Changes,
+    /// The last save failed.
+    failed: bool,
     /// Something was added to `to_daemon` since it was last tried.
     news: bool,
     tried: Option<Instant>,
@@ -96,9 +114,11 @@ impl Edits {
                 Curves::default()
             }
         };
-        app.curves = shown(&own, daemons);
+        app.curves = shown(&own, daemons.clone());
         Edits {
             own,
+            daemons,
+            failed: false,
             seen: app.curves.clone(),
             to_own: Changes::new(),
             to_daemon: Changes::new(),
@@ -118,6 +138,7 @@ impl Edits {
                     let change = changes.entry(index).or_default();
                     change.curve |= curve;
                     change.follow |= follow;
+                    change.at = SystemTime::now();
                 }
                 self.news = true;
             }
@@ -140,6 +161,8 @@ impl Edits {
             Request::FollowAll { curves } => curves.iter().map(|(fan, _)| *fan).collect(),
         };
         for fan in fans {
+            // In both: once there is no daemon any more, the user's own file says it.
+            self.to_own.entry(fan).or_default().follow = true;
             self.to_daemon.entry(fan).or_default().follow = true;
             self.news = true;
         }
@@ -171,10 +194,20 @@ impl Edits {
         if !self.read_own(app, files) && daemons.is_none() {
             return Vec::new();
         }
+        // What another anemo made of a fan later than it was changed here counts.
+        let written = files.daemon.modified();
+        let (was, is) = (self.daemons.take().unwrap_or_default(), daemons.clone().unwrap_or_default());
+        self.to_daemon.retain(|fan, change| {
+            let (was, is) = (was.fan(*fan), is.fan(*fan));
+            let later = written.is_some_and(|written| written > change.at);
+            change.curve &= !(later && was.curve != is.curve);
+            change.follow &= !(later && was.follow != is.follow);
+            daemons.is_some() && (change.curve || change.follow)
+        });
+        self.daemons = daemons.clone();
         let mut curves = shown(&self.own, daemons);
-        for changes in [&self.to_own, &self.to_daemon] {
-            put(changes, &app.curves, &mut curves);
-        }
+        // The user's own file says nothing of what the daemon's does.
+        put(if self.daemons.is_some() { &self.to_daemon } else { &self.to_own }, &app.curves, &mut curves);
         app.curves = curves;
         app.point = 0;
         self.seen = app.curves.clone();
@@ -198,6 +231,13 @@ impl Edits {
         true
     }
 
+    /// Whether there is anything to save, this long after the last time: at most once a second, since
+    /// each may start a process, and less often once it failed.
+    pub fn unsaved(&self, app: &App, since: Duration) -> bool {
+        let wait = Duration::from_secs(if self.failed { 10 } else { 1 });
+        !self.to_own.is_empty() && app.curves_problem.is_none() && since >= wait
+    }
+
     /// Saves what was changed to the user's own file, leaving a notice when it cannot.
     pub fn save(&mut self, app: &mut App, files: CurveFiles<'_>) {
         self.look(app);
@@ -205,11 +245,21 @@ impl Edits {
             return;
         }
         let Some(path) = files.own else { return };
-        put(&self.to_own, &app.curves, &mut self.own);
-        match config::save(path, &self.own) {
-            Ok(()) => self.to_own.clear(),
-            Err(e) => app.notice = Some(format!("cannot save the curves to {}: {e}", path.display())),
+        let mut curves = self.own.clone();
+        put(&self.to_own, &app.curves, &mut curves);
+        if curves != self.own
+            && let Err(e) = config::save(path, &curves)
+        {
+            self.failed = true;
+            app.notice = Some(format!("cannot save the curves to {}: {e}", path.display()));
+            return;
         }
+        if curves != self.own && self.daemons.is_some() && app.read_only() == Some(ReadOnly::View) {
+            app.notice = Some("saved as your own · the daemon goes by its curves: without --view they change".into());
+        }
+        self.own = curves;
+        self.failed = false;
+        self.to_own.clear();
     }
 
     /// Writes what was changed to the daemon's file, at once when there is anything new, else again
@@ -249,6 +299,7 @@ impl Edits {
             if curves != theirs {
                 files.daemon.write(&curves).map_err(|e| e.to_string())?;
             }
+            self.daemons = Some(curves);
         }
         self.to_daemon.clear();
         Ok(())

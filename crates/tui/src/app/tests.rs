@@ -317,19 +317,16 @@ fn on_curve_page(root: bool) -> App {
 }
 
 #[test]
-fn curve_keys_pick_and_move_points_and_mark_the_curves_changed() {
+fn curve_keys_pick_and_move_points() {
     use anemo_core::curve::{Point, Preset};
     let mut a = on_curve_page(true);
     assert_eq!(a.curves.fan(0).curve, Preset::Balanced.curve());
-    assert!(!a.take_curves_changed());
     key(&mut a, KeyCode::Char('l'));
     assert_eq!(a.point, 1);
     assert_eq!(key(&mut a, KeyCode::Char('L')), None, "not following: nothing to tell the device");
     key(&mut a, KeyCode::Char('k'));
     key(&mut a, KeyCode::Char('J'));
     assert_eq!(a.curves.fan(0).curve.points()[1], Point::new(81.0, 0.24));
-    assert!(a.take_curves_changed());
-    assert!(!a.take_curves_changed(), "taken once");
     for _ in 0..10 {
         key(&mut a, KeyCode::Char('l'));
     }
@@ -363,7 +360,6 @@ fn enter_follows_the_curve_and_a_stops() {
     let mut a = on_curve_page(true);
     assert_eq!(key(&mut a, KeyCode::Enter), Some(Request::Follow { fan: 0, curve: Preset::Balanced.curve() }));
     assert!(a.curves.fan(0).follow);
-    assert!(a.take_curves_changed());
     assert_eq!(key(&mut a, KeyCode::Char('a')), Some(Request::Release { fan: 0 }));
     assert!(!a.curves.fan(0).follow);
 }
@@ -384,7 +380,8 @@ fn without_root_the_curve_is_edited_and_kept_but_not_followed() {
     assert_eq!(a.notice.as_deref(), Some(ReadOnly::View.words()));
     assert!(!a.curves.fan(0).follow);
     key(&mut a, KeyCode::Char('k'));
-    assert!(a.take_curves_changed(), "the edit is saved for when it controls the fans");
+    let edited = a.curves.fan(0).curve;
+    assert_ne!(edited, anemo_core::curve::Preset::Balanced.curve(), "kept for when it controls the fans");
 }
 
 #[test]
@@ -432,8 +429,9 @@ fn an_edit_that_changes_nothing_is_not_saved_or_sent() {
     let mut a = on_curve_page(true);
     a.on_message(Message::Control(status(vec![(0, FanControl::Following { target: 2000.0 })])));
     // The first point is already at 0%.
+    let before = a.curves.clone();
     assert_eq!(key(&mut a, KeyCode::Char('j')), None);
-    assert!(!a.take_curves_changed());
+    assert_eq!(a.curves.fan(0), before.fan(0));
 }
 
 #[test]
@@ -448,11 +446,9 @@ fn an_edit_while_the_fan_is_being_taken_to_its_curve_goes_to_the_device() {
 fn setting_a_fan_by_hand_ends_following_it_as_anemo_starts() {
     let mut a = on_curve_page(true);
     key(&mut a, KeyCode::Enter);
-    a.take_curves_changed();
     key(&mut a, KeyCode::Char('1'));
     assert_eq!(key(&mut a, KeyCode::Char('x')), Some(Request::Hold { fan: 0, rpm: 5349.0 }));
     assert!(!a.curves.fan(0).follow);
-    assert!(a.take_curves_changed());
     a.curves.fan_mut(1).follow = true;
     key(&mut a, KeyCode::Char('A'));
     assert!(!a.curves.fan(1).follow);
