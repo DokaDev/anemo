@@ -13,7 +13,7 @@ use super::STARTING;
 use super::elevate::{Screen, Step, step};
 use super::{
     App, Lease, MouseOff, MouseOn, OTHER_ANEMO_EVERY, Others, Parsed, ReadOnly, Refused, allowed, config,
-    give_back_mouse, late_start, restore_with, start, started,
+    give_back_mouse, restore_with, start, started, take_over,
 };
 
 fn ansi(command: impl Command) -> String {
@@ -245,17 +245,34 @@ fn cpu_sensors_silent_for_a_moment_as_it_starts_are_let_pass() {
 }
 
 #[test]
-fn an_anemo_that_gets_the_lease_as_it_starts_follows_its_saved_curves_and_a_later_one_does_not() {
-    use anemo_core::control::ControlStatus;
+fn an_anemo_that_gets_the_lease_as_it_starts_follows_the_curves_as_they_are_saved_by_then() {
+    let root = std::env::temp_dir().join(format!("anemo-take-over-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let path = root.join("curves.toml");
     let mut app = App::new(Default::default(), OTHER_ANEMO_EVERY, super::Theme::new(Screen::default().depth()));
     app.on_snapshot(Sampler::discover(FakeSmc::m3_pro()).unwrap().sample(Instant::now()), 0);
-    app.curves.fan_mut(1).follow = true;
-    app.set_control(Err(ReadOnly::OtherAnemo), false);
+    // Read as it started: fan 0 is followed. The other anemo gave it back since, and took fan 1.
+    app.curves.fan_mut(0).follow = true;
+    app.point = 3;
+    let started = app.curves.clone();
+    let mut saved = config::Curves::default();
+    saved.fan_mut(0).follow = false;
+    saved.fan_mut(1).follow = true;
+    config::save(&path, &saved).unwrap();
     let soon = STARTING / 2;
-    assert!(late_start(true, &app, soon).is_empty(), "it waits still");
-    let fans = vec![(0, FanControl::System), (1, FanControl::System)];
-    app.set_control(Ok(ControlStatus { fans, guard: None, unlock_not_back: false }), false);
-    assert!(matches!(&late_start(true, &app, soon)[..], [Request::Follow { fan: 1, .. }]));
-    assert!(late_start(false, &app, soon).is_empty(), "it had the lease before");
-    assert!(late_start(true, &app, STARTING).is_empty(), "long after it is the user's to ask");
+    let follows = |requests: &[Request], fan: u8| matches!(requests, [Request::Follow { fan: f, .. }] if *f == fan);
+    assert!(follows(&take_over(&mut app, Some(&path), false, soon), 1));
+    assert_eq!((&app.curves, app.point), (&saved, 0), "nor does a later save bring the old ones back");
+    assert!(take_over(&mut app, Some(&path), false, STARTING).is_empty(), "long after it is the user's to ask");
+
+    // Its own edits, not saved yet, are newer than the file.
+    app.curves = started.clone();
+    assert!(follows(&take_over(&mut app, Some(&path), true, soon), 0));
+    assert_eq!(app.curves, started);
+
+    // Unreadable: nothing is followed on a guess, and the screen says why.
+    fs::write(&path, "broken [").unwrap();
+    assert!(take_over(&mut app, Some(&path), false, soon).is_empty());
+    assert!(app.notice.is_some_and(|n| n.contains("no curve is followed")));
+    fs::remove_dir_all(&root).unwrap();
 }
