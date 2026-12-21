@@ -8,6 +8,8 @@
 //! fans go back to the Mac rather than to their maximum, and a fan that stopped following is
 //! asked for again later (`refollow`).
 //!
+//! A thread of its own watches that it gets on (`watchdog`), and hands the fans back if it hangs.
+//!
 //! It keeps two files beside the lease, written only while it has it: `status.toml`, what it does,
 //! for anyone to read; and `starts`, when it started and has not ended well since. After too many
 //! of those in a short time it leaves the fans to the Mac.
@@ -16,13 +18,14 @@
 mod tests;
 
 mod refollow;
+mod watchdog;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
-use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -42,6 +45,7 @@ use crate::device::{Command, Device, Message};
 use crate::lease::{self, Lease, Refused, Taken};
 use crate::system_curves::Place;
 use refollow::{FIRST, LONGEST, Refollow};
+use watchdog::{Link, Pulse};
 
 // A panic hands the fans back by unwinding; an abort would hand nothing back.
 #[cfg(not(panic = "unwind"))]
@@ -55,6 +59,8 @@ const SOON: Duration = Duration::from_secs(3);
 const UNREAD_TRIES: u32 = 5;
 /// This many starts that did not end well, within [`CRASH_WINDOW`], and it stops following.
 const MAX_CRASHES: usize = 5;
+/// The exit status when it hung: `EX_SOFTWARE`.
+const STUCK: i32 = 70;
 /// Seconds.
 const CRASH_WINDOW: u64 = 10 * 60;
 
@@ -72,6 +78,8 @@ pub struct Setup {
     pub soon: Duration,
     /// How often it reads the sensors.
     pub interval: Duration,
+    /// What the watchdog goes by.
+    pulse: Arc<Pulse>,
 }
 
 impl Setup {
@@ -85,13 +93,19 @@ impl Setup {
             retry_first: FIRST,
             soon: SOON,
             interval: GUARD_EVERY,
+            pulse: Arc::default(),
         }
     }
 }
 
 /// Runs until a signal says to end. The exit status: 0 when every fan is back, or there is none
-/// to control, so launchd leaves it at that; 1 when not, so launchd starts it again to go on.
-pub async fn serve<S: SmcIo + Send + 'static>(setup: Setup, open: impl Fn() -> Result<S, SmcError>) -> u8 {
+/// to control, so launchd leaves it at that; 1 when not, so launchd starts it again to go on. When
+/// it hangs the watchdog ends the process, with [`STUCK`].
+pub async fn serve<S, O>(setup: Setup, open: O) -> u8
+where
+    S: SmcIo + Send + 'static,
+    O: Fn() -> Result<S, SmcError> + Clone + Send + 'static,
+{
     let signals = [SignalKind::terminate(), SignalKind::interrupt(), SignalKind::hangup(), SignalKind::quit()];
     let [Ok(mut terminate), Ok(mut interrupt), Ok(mut hangup), Ok(mut quit)] = signals.map(signal) else {
         log_line("cannot be told to end: not started");
@@ -107,6 +121,19 @@ pub async fn serve<S: SmcIo + Send + 'static>(setup: Setup, open: impl Fn() -> R
             _ = quit.recv() => "SIGQUIT",
         }
     };
+    let stuck = {
+        let (pulse, dir, open) = (setup.pulse.clone(), setup.lease_dir.clone(), open.clone());
+        move || {
+            watchdog::rescue(&pulse, &dir, open, watchdog::RESCUE_WITHIN, log_line);
+            std::process::exit(STUCK);
+        }
+    };
+    if let Err(e) = watchdog::watch(setup.pulse.clone(), watchdog::LOOK_EVERY, stuck) {
+        log_line(&format!("nothing would watch it: not started: {e}"));
+        return 1;
+    }
+    let pulse = setup.pulse.clone();
+    let open = move || Link::open(open.clone(), pulse.clone(), watchdog::REOPEN_AFTER, log_line);
     run(&setup, open, &mut Log::new(log_line), stop).await
 }
 
@@ -356,7 +383,7 @@ async fn go<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
     log.unhush();
     let from = Instant::now() + if std::mem::take(&mut past.was_stuck) { FIRST } else { Duration::ZERO };
     let curves = Curves { wanted, from, until_back: !unread.is_empty() };
-    match follow(device, setup.interval, curves, log, files, stop).await {
+    match follow(device, setup, curves, log, files, stop).await {
         // What was stuck is back.
         None if unread.is_empty() => idle(setup, log, past, stop).await,
         None => {
@@ -454,23 +481,28 @@ async fn watch<F: Future<Output = &'static str>>(
 struct Running {
     commands: std_mpsc::Sender<Command>,
     thread: Option<JoinHandle<bool>>,
+    pulse: Arc<Pulse>,
 }
 
 impl Running {
     fn start<S: SmcIo + Send + 'static>(
         device: Device<S>,
         interval: Duration,
+        pulse: Arc<Pulse>,
     ) -> io::Result<(Running, mpsc::Receiver<Message>)> {
         let (out, messages) = mpsc::channel(8);
         let (commands, inbox) = std_mpsc::channel();
         let thread = thread::Builder::new().name("device".into()).spawn(move || device.run(interval, inbox, out))?;
-        Ok((Running { commands, thread: Some(thread) }, messages))
+        pulse.session(true);
+        Ok((Running { commands, thread: Some(thread), pulse }, messages))
     }
 
     /// Ends the thread. Whether every fan is back.
     fn end(&mut self) -> bool {
         let _ = self.commands.send(Command::Quit);
-        self.thread.take().is_none_or(|thread| thread.join().unwrap_or(false))
+        let back = self.thread.take().is_none_or(|thread| thread.join().unwrap_or(false));
+        self.pulse.session(false);
+        back
     }
 }
 
@@ -493,7 +525,7 @@ struct Curves {
 /// nothing to follow or only until then.
 async fn follow<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
     device: Device<S>,
-    interval: Duration,
+    setup: &Setup,
     curves: Curves,
     log: &mut Log<'_>,
     files: &mut Files,
@@ -502,7 +534,7 @@ async fn follow<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
     let until_back = curves.until_back || curves.wanted.is_empty();
     let mut refollow = Refollow::new(curves.wanted, curves.from);
     let mut told = Told::default();
-    let (mut running, mut messages) = match Running::start(device, interval) {
+    let (mut running, mut messages) = match Running::start(device, setup.interval, setup.pulse.clone()) {
         Ok(started) => started,
         Err(e) => return Some(End::later(format!("cannot start the device thread: {e}"))),
     };

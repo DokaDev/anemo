@@ -1,8 +1,8 @@
 use std::cell::RefCell;
 use std::os::unix::fs::MetadataExt as _;
-use std::process::{Child, Command as Process, Stdio};
-use std::sync::Arc;
+use std::process::{Command as Process, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use anemo_core::smc::fake::FakeSmc;
 use anemo_core::smc::{Key, KeyInfo};
@@ -99,6 +99,7 @@ fn setup(top: &Path) -> Setup {
         retry_first: Duration::from_millis(20),
         soon: Duration::from_millis(20),
         interval: Duration::from_millis(20),
+        pulse: Arc::default(),
     }
 }
 
@@ -415,59 +416,131 @@ fn a_panic_of_the_device_thread_hands_the_fans_back_and_has_it_started_anew() {
     assert!(s.run_dir("starts").exists(), "it counts as a bad end");
 }
 
-/// A child that does not outlive the test.
-struct Killed(Child);
+/// Set for the daemon in a process of its own: the folder it runs in.
+const CHILD: &str = "ANEMO_TEST_DAEMON_IN";
+/// Set to have its SMC hang once both fans follow.
+const HANGS: &str = "ANEMO_TEST_DAEMON_HANGS";
 
-impl Drop for Killed {
+/// Not a test of itself: the daemon as it is served, on a fake SMC, for the tests that need a
+/// process. It ends with 40 more than its status, so nothing else is taken for it.
+#[test]
+fn the_daemon_in_a_process() {
+    let Some(top) = std::env::var_os(CHILD).map(PathBuf::from) else { return };
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let reads = Arc::new(Gate::default());
+    if std::env::var_os(HANGS).is_some() {
+        let (top, reads) = (top.clone(), reads.clone());
+        thread::spawn(move || {
+            while !follows(&top) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            reads.set(true);
+        });
+    }
+    let open = {
+        let smc = smc.clone();
+        // The watchdog's own connection, any after the first, does not hang.
+        let opened = Arc::new(AtomicBool::new(false));
+        move || {
+            let gate = if opened.swap(true, Ordering::SeqCst) { Arc::default() } else { reads.clone() };
+            Ok(Hanging { smc: smc.clone(), writes: Arc::default(), reads: gate })
+        }
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let code = runtime.block_on(serve(setup(&top), open));
+    assert_eq!(modes(&smc), BACK);
+    std::process::exit(40 + i32::from(code));
+}
+
+/// Whether the daemon that runs in `top` has both fans follow.
+fn follows(top: &Path) -> bool {
+    fs::read_to_string(top.join("run/status.toml")).is_ok_and(|t| t.matches("following").count() == 2)
+}
+
+/// A process that does not outlive the test.
+struct Child(std::process::Child);
+
+impl Drop for Child {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
 }
 
-/// Set for the child of the test below: the folder it runs the daemon in.
-const CHILD: &str = "ANEMO_TEST_DAEMON_IN";
+impl Child {
+    /// The daemon in `s`, both fans following.
+    fn start(s: &Scratch, hangs: bool) -> Child {
+        let mut process = Process::new(std::env::current_exe().unwrap());
+        process.args(["--exact", "daemon::tests::the_daemon_in_a_process", "--nocapture"]).env(CHILD, &s.0);
+        if hangs {
+            process.env(HANGS, "1");
+        }
+        let child = Child(process.stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap());
+        let until = Instant::now() + Duration::from_secs(20);
+        while !follows(&s.0) {
+            assert!(Instant::now() < until, "it does not follow");
+            thread::sleep(Duration::from_millis(5));
+        }
+        child
+    }
+
+    fn signal(&self, name: &str) {
+        let done = Process::new("/bin/kill").args([format!("-{name}"), self.0.id().to_string()]).status();
+        assert!(done.unwrap().success());
+    }
+
+    /// Waits for its end: its exit status, and its log.
+    fn end(mut self) -> (Option<i32>, String) {
+        let until = Instant::now() + Duration::from_secs(30);
+        let code = loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                break status.code();
+            }
+            assert!(Instant::now() < until, "it does not end");
+            thread::sleep(Duration::from_millis(5));
+        };
+        let mut log = String::new();
+        io::Read::read_to_string(&mut self.0.stderr.take().unwrap(), &mut log).unwrap();
+        (code, log)
+    }
+}
 
 #[test]
 fn every_signal_that_ends_it_hands_the_fans_back() {
-    if let Some(top) = std::env::var_os(CHILD) {
-        let smc = Arc::new(FakeSmc::m3_pro());
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let code = runtime.block_on(serve(setup(Path::new(&top)), || Ok(smc.clone())));
-        assert_eq!(modes(&smc), BACK);
-        std::process::exit(40 + i32::from(code));
-    }
     for signal in ["TERM", "INT", "HUP", "QUIT"] {
         let s = Scratch::following(&format!("signal-{signal}"), &[0, 1]);
-        let child = Process::new(std::env::current_exe().unwrap())
-            .args(["--exact", "daemon::tests::every_signal_that_ends_it_hands_the_fans_back", "--nocapture"])
-            .env(CHILD, &s.0)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut child = Killed(child);
-        let until = Instant::now() + Duration::from_secs(20);
-        while !fs::read_to_string(s.run_dir("status.toml")).is_ok_and(|t| t.matches("following").count() == 2) {
-            assert!(Instant::now() < until, "SIG{signal}: it does not follow");
-            thread::sleep(Duration::from_millis(5));
-        }
+        let child = Child::start(&s, false);
         assert!(s.run_dir("owned").exists());
-        let pid = child.0.id().to_string();
-        assert!(Process::new("/bin/kill").args([format!("-{signal}"), pid]).status().unwrap().success());
-        let code = loop {
-            if let Some(status) = child.0.try_wait().unwrap() {
-                break status.code();
-            }
-            assert!(Instant::now() < until, "SIG{signal}: it does not end");
-            thread::sleep(Duration::from_millis(5));
-        };
-        assert_eq!(code, Some(40), "SIG{signal}");
-        let mut log = String::new();
-        io::Read::read_to_string(&mut child.0.stderr.take().unwrap(), &mut log).unwrap();
+        child.signal(signal);
+        let (code, log) = child.end();
+        assert_eq!(code, Some(40), "SIG{signal}: {log}");
         assert!(log.contains(&format!("Z anemo daemon: SIG{signal}: handing the fans back")), "{log}");
         assert!(!s.run_dir("owned").exists() && !s.run_dir("status.toml").exists());
     }
+}
+
+#[test]
+fn a_daemon_that_hangs_ends_itself_for_launchd_to_start_anew() {
+    let s = Scratch::following("hangs", &[0, 1]);
+    let (code, log) = Child::start(&s, true).end();
+    assert_eq!(code, Some(STUCK), "{log}");
+    assert!(log.contains("stuck while it may hold fans") && log.contains("every fan is back"), "{log}");
+    assert!(s.run_dir("owned").exists() && s.run_dir("starts").exists());
+}
+
+#[test]
+fn a_daemon_that_was_stopped_for_long_is_not_taken_for_one_that_hangs() {
+    let s = Scratch::following("stopped", &[0, 1]);
+    let child = Child::start(&s, false);
+    child.signal("STOP");
+    // Longer than the watchdog lets a hang go on: only its own looks may count.
+    thread::sleep(watchdog::LOOK_EVERY * 6 + Duration::from_secs(1));
+    child.signal("CONT");
+    thread::sleep(Duration::from_secs(3));
+    child.signal("TERM");
+    let (code, log) = child.end();
+    assert_eq!(code, Some(40), "{log}");
+    assert!(!log.contains("stuck"), "{log}");
 }
 
 #[test]
@@ -718,4 +791,171 @@ fn a_fan_that_did_not_read_while_another_was_stuck_is_not_forgotten() {
     assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
     assert!(log.contains("fan 1 did not read: looked at again once every fan went back"), "{log}");
     assert!(!log.contains("following its curve"), "not at once: {log}");
+}
+
+/// A gate that calls wait at while it is shut.
+#[derive(Default)]
+pub struct Gate {
+    shut: Mutex<bool>,
+    moved: Condvar,
+}
+
+impl Gate {
+    pub fn set(&self, shut: bool) {
+        *self.shut.lock().unwrap() = shut;
+        self.moved.notify_all();
+    }
+
+    pub fn pass(&self) {
+        let shut = self.shut.lock().unwrap();
+        drop(self.moved.wait_while(shut, |shut| *shut).unwrap());
+    }
+}
+
+/// An SMC on which a mode write that takes a fan, or every read, waits while the gate is shut.
+/// The write lands once it is let through: as one under way in the kernel would.
+struct Hanging {
+    smc: Arc<FakeSmc>,
+    writes: Arc<Gate>,
+    reads: Arc<Gate>,
+}
+
+impl SmcIo for Hanging {
+    fn key_count(&self) -> Result<u32, SmcError> {
+        self.smc.key_count()
+    }
+
+    fn key_at(&self, index: u32) -> Result<Key, SmcError> {
+        self.smc.key_at(index)
+    }
+
+    fn key_info(&self, key: Key) -> Result<KeyInfo, SmcError> {
+        self.smc.key_info(key)
+    }
+
+    fn read_with(&self, key: Key, info: KeyInfo) -> Result<Vec<u8>, SmcError> {
+        self.reads.pass();
+        self.smc.read_with(key, info)
+    }
+
+    fn write_with(&self, key: Key, info: KeyInfo, bytes: &[u8]) -> Result<(), SmcError> {
+        if bytes == [1] {
+            self.writes.pass();
+        }
+        self.smc.write_with(key, info, bytes)
+    }
+}
+
+/// How often the watchdog of these tests looks: five looks are far longer than the daemon ever
+/// goes without a call, and far shorter than it takes to hand back a fan that refuses.
+const LOOK: Duration = Duration::from_millis(200);
+
+#[test]
+fn a_hang_while_it_follows_has_the_fans_handed_back_and_the_marker_stay() {
+    for hangs_on_write in [false, true] {
+        let s = Scratch::following(&format!("hang-{hangs_on_write}"), &[0, 1]);
+        let smc = Arc::new(FakeSmc::m3_pro());
+        let (writes, reads) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+        let setup = setup(&s.0);
+        let pulse = setup.pulse.clone();
+        let rescued = Arc::new(AtomicBool::new(false));
+        let stuck = {
+            let (pulse, dir, theirs, rescued) = (pulse.clone(), setup.lease_dir.clone(), smc.clone(), rescued.clone());
+            let (smc, writes, reads) = (smc.clone(), writes.clone(), reads.clone());
+            move || {
+                watchdog::rescue(&pulse, &dir, move || Ok(theirs), Duration::from_secs(10), |_| {});
+                // The daemon hangs still, and its fans are back. The process would end here.
+                assert_eq!(modes(&smc), BACK);
+                rescued.store(true, Ordering::SeqCst);
+                writes.set(false);
+                reads.set(false);
+            }
+        };
+        watchdog::watch(pulse.clone(), LOOK, stuck).unwrap();
+        let open = {
+            let (smc, writes, reads, pulse) = (smc.clone(), writes.clone(), reads.clone(), pulse.clone());
+            move || {
+                let (smc, writes, reads) = (smc.clone(), writes.clone(), reads.clone());
+                let again = move || Ok(Hanging { smc: smc.clone(), writes: writes.clone(), reads: reads.clone() });
+                Link::open(again, pulse.clone(), watchdog::REOPEN_AFTER, |_| {})
+            }
+        };
+        if hangs_on_write {
+            writes.set(true);
+        }
+        let mut shut = false;
+        let (code, log) = s.run_as(setup, false, open, |log| {
+            if !hangs_on_write && !shut && log.matches("following its curve").count() == 2 {
+                reads.set(true);
+                shut = true;
+            }
+            rescued.load(Ordering::SeqCst)
+        });
+        if hangs_on_write {
+            // The write under way landed after all, and nothing here may hand it back: the next does.
+            assert_eq!((code, smc.u8_of("F0Md")), (1, Some(1)), "{log}");
+            assert!(s.run_dir("owned").exists());
+            let setup = self::setup(&s.0);
+            let taken = Lease::take(&smc, &setup.lease_dir, setup.owner, setup.boot, || {}).unwrap();
+            assert!(taken.stuck.is_empty());
+        }
+        assert_eq!(modes(&smc), BACK, "{log}");
+    }
+}
+
+#[test]
+fn fans_that_refuse_for_seconds_are_not_taken_for_a_hang() {
+    let s = Scratch::following("slow", &[0, 1]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let setup = setup(&s.0);
+    let pulse = setup.pulse.clone();
+    let fired = Arc::new(AtomicBool::new(false));
+    let theirs = fired.clone();
+    watchdog::watch(pulse.clone(), LOOK, move || theirs.store(true, Ordering::SeqCst)).unwrap();
+    let open = {
+        let smc = smc.clone();
+        move || {
+            let smc = smc.clone();
+            Link::open(move || Ok(smc.clone()), pulse.clone(), watchdog::REOPEN_AFTER, |_| {})
+        }
+    };
+    let began = Instant::now();
+    let (code, _) = s.run_as(setup, false, open, |log| {
+        let follows = log.matches("following its curve").count() == 2;
+        if follows {
+            smc.refuse("F0Md", 0x86);
+            smc.refuse("F1Md", 0x86);
+        }
+        follows
+    });
+    assert_eq!(code, 1);
+    assert!(began.elapsed() > LOOK * 10, "handing back took many looks");
+    assert!(!fired.load(Ordering::SeqCst));
+}
+
+#[test]
+fn the_watchdog_knows_of_a_session_for_as_long_as_it_runs() {
+    // What is stuck is handed back in a session, and idle comes after.
+    let s = Scratch::new("session");
+    let smc = killed(&s);
+    smc.refuse("F0Md", 0x86);
+    let setup = setup(&s.0);
+    let pulse = setup.pulse.clone();
+    let mut seen = false;
+    let (code, _) = s.run_as(
+        setup,
+        false,
+        || Ok(smc.clone()),
+        |log| {
+            if log.contains("fan 0: did not go back") && !seen {
+                assert!(pulse.in_session());
+                seen = true;
+                smc.allow("F0Md");
+            }
+            let idles = log.contains("\nidle\n");
+            assert!(!idles || !pulse.in_session(), "idle makes no calls");
+            idles
+        },
+    );
+    assert_eq!(code, 0);
 }
