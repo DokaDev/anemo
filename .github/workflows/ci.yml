@@ -56,3 +56,25 @@ jobs:
       - name: cargo-deny
         run: bash .github/scripts/check-tools.sh cargo-deny
       - run: cargo deny --log-level warn --all-features check
+
+  # rust-toolchain.toml pins a newer Rust than the rust-version Cargo.toml promises, so the jobs
+  # above say nothing about the older one.
+  msrv:
+    name: minimum Rust version
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: The rust-version of Cargo.toml
+        run: |
+          msrv=$(sed -nE 's/^rust-version = "(.*)"$/\1/p' Cargo.toml)
+          if [[ -z $msrv ]]; then
+            echo "no rust-version in Cargo.toml" >&2
+            exit 1
+          fi
+          rustup toolchain install "$msrv" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$msrv" >> "$GITHUB_ENV"
+      - run: rustc --version
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked
