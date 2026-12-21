@@ -1328,3 +1328,19 @@ fn killing_the_anemo_has_the_daemon_go_on() {
     assert_eq!(code, Some(40), "{log}");
     assert!(log.contains("left its mark") && log.contains("it ended: going on"), "{log}");
 }
+
+#[test]
+fn a_lock_held_a_moment_longer_is_not_that_of_an_anemo_that_lives() {
+    let s = Scratch::new("moment");
+    let setup = setup(&s.0);
+    assert!(none_left(&setup), "no mark");
+    let mut lease = s.acquire().unwrap();
+    lease.mark().unwrap();
+    assert!(none_left(&setup), "one that lives hands its fans back itself");
+    let child = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(60));
+        drop(lease);
+    });
+    assert!(!none_left(&setup));
+    child.join().unwrap();
+}
