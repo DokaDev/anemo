@@ -81,22 +81,23 @@ pub struct Lease {
     boot: Option<String>,
     marked: bool,
     /// Locked while this lives.
-    _lock: File,
+    lock: File,
 }
 
 impl Lease {
     /// Takes the lease and hands back what a killed anemo left held, as far as it
-    /// goes; `found` is called before that, which can take seconds. `owner` is the user the folder must belong to.
+    /// goes; `found` is called with it before that, which can take seconds. `owner` is the user the
+    /// folder must belong to.
     pub fn take<S: SmcIo>(
         smc: &S,
         dir: &Path,
         owner: u32,
         boot: Option<String>,
-        found: impl FnOnce(),
+        found: impl FnOnce(&Lease),
     ) -> Result<Taken, Refused> {
         let mut lease = Lease::acquire(dir, owner, boot)?;
         if lease.left_behind() {
-            found();
+            found(&lease);
             let stuck: Vec<(Key, SmcError)> =
                 recover(smc).into_iter().filter_map(|(key, result)| Some((key, result.err()?))).collect();
             if !stuck.is_empty() {
@@ -113,7 +114,7 @@ impl Lease {
     pub fn acquire(dir: &Path, owner: u32, boot: Option<String>) -> Result<Lease, Refused> {
         let lock = open_lock(dir, owner).map_err(Refused::Unusable)?;
         match lock.try_lock() {
-            Ok(()) => Ok(Lease { marker: dir.join(MARKER), boot, marked: false, _lock: lock }),
+            Ok(()) => Ok(Lease { marker: dir.join(MARKER), boot, marked: false, lock }),
             Err(TryLockError::WouldBlock) => Err(Refused::Busy),
             Err(TryLockError::Error(e)) => Err(Refused::Unusable(e)),
         }
@@ -143,6 +144,16 @@ impl Lease {
         fs::rename(&partial, &self.marker)?;
         self.marked = true;
         Ok(())
+    }
+
+    /// Only the lock, held for as long as the file is open.
+    pub fn into_lock(self) -> File {
+        self.lock
+    }
+
+    /// The lock, held for as long as this file is open too.
+    pub fn lock(&self) -> io::Result<File> {
+        self.lock.try_clone()
     }
 
     /// Whether this lease wrote the marker and has not removed it.

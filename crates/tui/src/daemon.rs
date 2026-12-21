@@ -130,7 +130,8 @@ where
         let (pulse, dir, open) = (setup.pulse.clone(), setup.lease_dir.clone(), open.clone());
         let (owner, boot) = (setup.owner, setup.boot.clone());
         move || {
-            let rescue = watchdog::rescue(&pulse, (&dir, owner, boot), open, watchdog::RESCUE_WITHIN);
+            // The lock is not let go before the process is gone.
+            let (rescue, _lock) = watchdog::rescue(&pulse, (&dir, owner, boot), open, watchdog::RESCUE_WITHIN);
             watchdog::at_most(Duration::from_secs(1), move || {
                 Files::new(&dir).hung(rescue);
                 log_line(rescue.words());
@@ -530,12 +531,18 @@ async fn lease<S: SmcIo, F: Future<Output = &'static str>>(
     loop {
         let mut leased = None;
         // Called with the lock, before the first write.
-        let found = || {
-            leased = Some(setup.pulse.lease());
+        let found = |lease: &Lease| {
+            leased = setup.pulse.lease(lease).ok();
             log.say("a killed anemo left its mark: handing the fans back first");
         };
         match Lease::take(smc, &setup.lease_dir, setup.owner, setup.boot.clone(), found) {
-            Ok(taken) => return Ok((taken, leased.unwrap_or_else(|| setup.pulse.lease()))),
+            Ok(taken) => {
+                let known = leased.map_or_else(|| setup.pulse.lease(&taken.lease), Ok);
+                return match known {
+                    Ok(leased) => Ok((taken, leased)),
+                    Err(e) => Err(End::later(format!("the control lease cannot be kept: {e}"))),
+                };
+            }
             Err(Refused::Unusable(e)) => return Err(End::later(format!("the control lease cannot be taken: {e}"))),
             Err(Refused::Busy) if !waiting => {
                 waiting = true;

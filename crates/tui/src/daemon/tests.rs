@@ -864,7 +864,8 @@ fn a_hang_while_it_follows_has_the_fans_handed_back_and_the_marker_stay() {
             let (pulse, dir, theirs, rescued) = (pulse.clone(), setup.lease_dir.clone(), smc.clone(), rescued.clone());
             let (smc, writes, reads) = (smc.clone(), writes.clone(), reads.clone());
             move || {
-                let rescue = watchdog::rescue(&pulse, (&dir, owner, None), move || Ok(theirs), Duration::from_secs(10));
+                let (rescue, _lock) =
+                    watchdog::rescue(&pulse, (&dir, owner, None), move || Ok(theirs), Duration::from_secs(10));
                 assert_eq!(rescue, Rescue::Back, "the lease is the daemon's own");
                 // The daemon hangs still, and its fans are back. The process would end here.
                 assert_eq!(modes(&smc), BACK);
@@ -898,7 +899,7 @@ fn a_hang_while_it_follows_has_the_fans_handed_back_and_the_marker_stay() {
             assert_eq!((code, smc.u8_of("F0Md")), (1, Some(1)), "{log}");
             assert!(s.run_dir("owned").exists());
             let setup = self::setup(&s.0);
-            let taken = Lease::take(&smc, &setup.lease_dir, setup.owner, setup.boot, || {}).unwrap();
+            let taken = Lease::take(&smc, &setup.lease_dir, setup.owner, setup.boot, |_| {}).unwrap();
             assert!(taken.stuck.is_empty());
         }
         assert_eq!(modes(&smc), BACK, "{log}");
@@ -1097,7 +1098,7 @@ fn it_steps_aside_for_an_anemo_and_goes_on_with_the_curves_that_one_left() {
                 anemo = Some(an_anemo(&s, move |held| {
                     let setup = setup(&top);
                     assert_eq!(modes(&smc), BACK, "handed back by the time it answers");
-                    let taken = Lease::take(&smc, &setup.lease_dir, setup.owner, setup.boot, || panic!("no mark"));
+                    let taken = Lease::take(&smc, &setup.lease_dir, setup.owner, setup.boot, |_| panic!("no mark"));
                     let lease = taken.unwrap().lease;
                     assert!(fs::read_to_string(top.join("run/status.toml")).unwrap().contains("state = \"aside\""));
                     let written = smc.writes().len();
@@ -1201,7 +1202,7 @@ fn a_fan_that_refuses_is_left_to_the_anemo_it_steps_aside_for() {
                 let (smc, top) = (smc.clone(), s.0.clone());
                 anemo = Some(an_anemo(&s, move |held| {
                     let setup = setup(&top);
-                    let taken = Lease::take(&smc, &setup.lease_dir, setup.owner, setup.boot, || {}).unwrap();
+                    let taken = Lease::take(&smc, &setup.lease_dir, setup.owner, setup.boot, |_| {}).unwrap();
                     let stuck = taken.stuck.len();
                     smc.allow("F0Md");
                     drop((taken, held));

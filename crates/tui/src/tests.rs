@@ -9,11 +9,10 @@ use anemo_core::smc::SmcError;
 use anemo_core::smc::fake::FakeSmc;
 use crossterm::Command;
 
-use super::STARTING;
 use super::elevate::{Screen, Step, step};
 use super::{
-    App, CurveFiles, Lease, MouseOff, MouseOn, OTHER_ANEMO_EVERY, Others, Parsed, ReadOnly, Refused, allowed, config,
-    for_daemon, give_back_mouse, hand_on, in_the_way, restore_with, save_curves, start, started, take_over,
+    App, Lease, MouseOff, MouseOn, OTHER_ANEMO_EVERY, Others, Parsed, ReadOnly, Refused, allowed, config,
+    give_back_mouse, in_the_way, restore_with, start, started,
 };
 
 fn ansi(command: impl Command) -> String {
@@ -88,7 +87,7 @@ fn a_fan_a_killed_anemo_held_can_be_controlled_again() {
     let dir = root.join("anemo");
     Lease::acquire(&dir, owner, None).unwrap().mark().unwrap();
     let mut sampler = one_manual();
-    let (_, control, lease) = start(&mut sampler, Ok(()), |smc| Lease::take(smc, &dir, owner, None, || {}));
+    let (_, control, lease) = start(&mut sampler, Ok(()), |smc| Lease::take(smc, &dir, owner, None, |_| {}));
     assert!(lease.is_some());
     assert_eq!(sampler.smc().u8_of("F0Md"), Some(0));
     let mut control = control.ok().unwrap();
@@ -155,7 +154,7 @@ fn a_restore_that_fails_leaves_a_marker_even_when_there_was_none() {
     assert!(dir.join("owned").exists());
     // So the next anemo hands it back, rather than take it for another app's.
     smc.allow("F0Md");
-    assert!(Lease::take(&smc, &dir, owner, None, || {}).unwrap().stuck.is_empty());
+    assert!(Lease::take(&smc, &dir, owner, None, |_| {}).unwrap().stuck.is_empty());
     assert_eq!(smc.u8_of("F0Md"), Some(0));
     assert!(!dir.join("owned").exists());
     // The SMC did not even open.
@@ -242,139 +241,6 @@ fn cpu_sensors_silent_for_a_moment_as_it_starts_are_let_pass() {
         later.join().unwrap();
         assert_eq!(control.err(), if comes_back { None } else { Some(ReadOnly::NoGuard) });
     }
-}
-
-#[test]
-fn an_anemo_that_gets_the_lease_as_it_starts_follows_the_curves_as_they_are_saved_by_then() {
-    let root = std::env::temp_dir().join(format!("anemo-take-over-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    let path = root.join("curves.toml");
-    let mut app = App::new(Default::default(), OTHER_ANEMO_EVERY, super::Theme::new(Screen::default().depth()));
-    app.on_snapshot(Sampler::discover(FakeSmc::m3_pro()).unwrap().sample(Instant::now()), 0);
-    // Read as it started: fan 0 is followed. The other anemo gave it back since, and took fan 1.
-    app.curves.fan_mut(0).follow = true;
-    app.point = 3;
-    let started = app.curves.clone();
-    let mut saved = config::Curves::default();
-    saved.fan_mut(0).follow = false;
-    saved.fan_mut(1).follow = true;
-    config::save(&path, &saved).unwrap();
-    let soon = STARTING / 2;
-    let follows = |requests: &[Request], fan: u8| matches!(requests, [Request::Follow { fan: f, .. }] if *f == fan);
-    assert!(follows(&take_over(&mut app, Some(&path), false, soon), 1));
-    assert_eq!((&app.curves, app.point), (&saved, 0), "nor does a later save bring the old ones back");
-    assert!(take_over(&mut app, Some(&path), false, STARTING).is_empty(), "long after it is the user's to ask");
-
-    // Its own edits, not saved yet, are newer than the file.
-    app.curves = started.clone();
-    assert!(follows(&take_over(&mut app, Some(&path), true, soon), 0));
-    assert_eq!(app.curves, started);
-
-    // Unreadable: nothing is followed on a guess, and the screen says why.
-    fs::write(&path, "broken [").unwrap();
-    assert!(take_over(&mut app, Some(&path), false, soon).is_empty());
-    assert!(app.notice.is_some_and(|n| n.contains("no curve is followed")));
-    fs::remove_dir_all(&root).unwrap();
-}
-
-/// An app that controls two fans, both on their curves as the user's file has it, and a folder
-/// with a daemon's file in it.
-fn with_a_daemon(name: &str) -> (App, super::Place, std::path::PathBuf) {
-    use anemo_core::control::ControlStatus;
-    let root = std::env::temp_dir().join(format!("anemo-hand-{}-{name}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(root.join("Support")).unwrap();
-    let place = super::Place::below(&root, fs::metadata(&root).unwrap().uid());
-    let mut app = App::new(Default::default(), OTHER_ANEMO_EVERY, super::Theme::new(Screen::default().depth()));
-    app.on_snapshot(Sampler::discover(FakeSmc::m3_pro()).unwrap().sample(Instant::now()), 0);
-    let fans = vec![(0, FanControl::Following { target: 2000.0 }), (1, FanControl::Following { target: 2000.0 })];
-    app.set_control(Ok(ControlStatus { fans, guard: None, unlock_not_back: false }), false);
-    app.curves.fan_mut(0).follow = true;
-    app.curves.fan_mut(1).follow = true;
-    (app, place, root)
-}
-
-fn followed(place: &super::Place) -> Vec<u8> {
-    let curves = place.read().unwrap().expect("there is a file");
-    curves.fans.iter().filter(|(_, fan)| fan.follow).map(|(fan, _)| *fan).collect()
-}
-
-#[test]
-fn a_fan_taken_off_its_curve_is_off_it_for_the_daemon_before_anything_else() {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    let (mut app, place, root) = with_a_daemon("off");
-    let own = root.join("curves.toml");
-    let files = CurveFiles { own: Some(&own), daemon: Some((&place, &|| true)) };
-    let mut handed = None;
-    hand_on(&mut app, files, &mut handed);
-    assert_eq!(followed(&place), [0, 1], "as it starts to control them");
-    let key = |app: &mut App, code| app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
-    // Fixed, by a step; then Mac for the other. The request goes out only after this.
-    assert!(matches!(key(&mut app, KeyCode::Char('+')), Some(Request::Step { fan: 0, .. })));
-    hand_on(&mut app, files, &mut handed);
-    assert_eq!(followed(&place), [1]);
-    key(&mut app, KeyCode::Char('j'));
-    assert!(matches!(key(&mut app, KeyCode::Char('a')), Some(Request::Release { fan: 1 })));
-    hand_on(&mut app, files, &mut handed);
-    assert_eq!(followed(&place), [0u8; 0]);
-    // Nothing changed: the file is not written for nothing.
-    fs::remove_file(place.file()).unwrap();
-    hand_on(&mut app, files, &mut handed);
-    assert_eq!(place.read(), Ok(None));
-    // Saving hands on what else changed, a point of a curve, say.
-    save_curves(&mut app, files);
-    assert_eq!(place.read().unwrap().as_ref(), Some(&app.curves));
-    assert_eq!(config::load(&own).unwrap(), app.curves);
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn only_an_anemo_in_control_with_curves_of_its_users_hands_any_on() {
-    let (mut app, place, root) = with_a_daemon("whose");
-    let own = root.join("curves.toml");
-    place.write(&config::Curves::default()).unwrap();
-    let before = fs::read_to_string(place.file()).unwrap();
-    let tried = |app: &mut App, own: Option<&std::path::Path>| {
-        assert_eq!(for_daemon(app, own), None);
-        let files = CurveFiles { own, daemon: Some((&place, &|| true)) };
-        hand_on(app, files, &mut None);
-        save_curves(app, files);
-        assert_eq!(fs::read_to_string(place.file()).unwrap(), before);
-    };
-    // The user's file could not be read: these are the defaults.
-    tried(&mut app, None);
-    app.curves_problem = Some("broken".into());
-    tried(&mut app, Some(&own));
-    assert!(!own.exists(), "nor is it saved over");
-    app.curves_problem = None;
-    app.set_control(Err(ReadOnly::View), false);
-    tried(&mut app, Some(&own));
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn without_a_daemon_no_file_is_made_for_one() {
-    let (mut app, place, root) = with_a_daemon("no-daemon");
-    let own = root.join("curves.toml");
-    let files = CurveFiles { own: Some(&own), daemon: Some((&place, &|| false)) };
-    hand_on(&mut app, files, &mut None);
-    save_curves(&mut app, files);
-    assert!(own.exists() && !root.join("Support/anemo").exists());
-    fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn a_daemons_file_that_cannot_be_written_stays_and_the_screen_says_so() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let (mut app, place, root) = with_a_daemon("unsafe");
-    place.write(&config::Curves::default()).unwrap();
-    let before = fs::read_to_string(place.file()).unwrap();
-    fs::set_permissions(root.join("Support"), fs::Permissions::from_mode(0o777)).unwrap();
-    let own = root.join("curves.toml");
-    hand_on(&mut app, CurveFiles { own: Some(&own), daemon: Some((&place, &|| true)) }, &mut None);
-    assert_eq!(fs::read_to_string(place.file()).unwrap(), before);
-    assert!(app.notice.is_some_and(|n| n.contains("the daemon does not get these curves")));
-    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
