@@ -22,6 +22,7 @@ mod format;
 mod icons;
 mod lease;
 mod mode;
+mod signals;
 mod slider;
 mod spin;
 mod system_curves;
@@ -51,7 +52,6 @@ use crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::{DefaultTerminal, Terminal};
-use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio::time::{self, MissedTickBehavior};
 
@@ -64,13 +64,10 @@ use crate::edits::{CurveFiles, Edits, saved_curves};
 use crate::elevate::{Screen, Step, Want};
 use crate::icons::Icons;
 use crate::lease::{Lease, Refused, Taken};
+use crate::signals::{Signals, Told};
 use crate::system_curves::Place;
 use crate::theme::Theme;
 
-/// SIGCONT on macOS: the process was stopped and goes on, so the screen needs drawing again.
-const SIGCONT: i32 = 19;
-/// SIGTSTP on macOS: taken and ignored, so a stop cannot freeze a held fan and its guard.
-const SIGTSTP: i32 = 18;
 /// The fan app anemo would fight over the fans with.
 const OTHER_FAN_APP: &str = "Macs Fan Control";
 /// How many times the sensors are read for the first reading while no CPU sensor reads, and how
@@ -192,21 +189,21 @@ fn main() -> ExitCode {
         let _ = commands.send(Command::Control(request));
     }
     let interval = opts.interval;
-    let thread = match std::thread::Builder::new().name("device".into()).spawn(move || device.run(interval, inbox, out))
-    {
-        Ok(thread) => thread,
+    let device = || std::thread::Builder::new().name("device".into()).spawn(move || device.run(interval, inbox, out));
+    let started = tokio::runtime::Builder::new_current_thread().enable_all().build().and_then(|runtime| {
+        let (signals, thread) = signals::before(&runtime, device)?;
+        Ok((runtime, signals, thread))
+    });
+    let (runtime, signals, thread) = match started {
+        Ok(started) => started,
         Err(e) => {
-            say(format!("cannot start the device thread: {e}"));
+            say(format!("cannot start: {e}"));
             return ExitCode::FAILURE;
         }
     };
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
-    let outcome = match runtime {
-        Ok(runtime) => panic::catch_unwind(AssertUnwindSafe(|| {
-            runtime.block_on(run(app, messages, commands.clone(), files, edits))
-        })),
-        Err(e) => Ok(Ended { result: Err(e), owned: false, no_lease: None, not_handed: None }),
-    };
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+        runtime.block_on(run(app, messages, commands.clone(), files, edits, signals))
+    }));
     // Ending the device thread hands back every fan anemo holds: wait for it, whatever happened.
     if outcome.as_ref().map_or(true, |ended| ended.owned) {
         say("handing the fans back to the system…");
@@ -586,7 +583,20 @@ fn restore() -> ExitCode {
         return ExitCode::from(2);
     }
     let lease = Lease::acquire(Path::new(lease::DIR), lease::OWNER, system::boot_session());
-    ExitCode::from(restore_with(lease, AppleSmc::open, &mut io::stdout()))
+    ExitCode::from(restore_whole(lease, AppleSmc::open, &mut io::stdout()))
+}
+
+/// [`restore_with`], which no signal ends halfway, with one fan back and the other not. It takes
+/// seconds at most, even when no key comes back.
+fn restore_whole<S: SmcIo>(
+    lease: Result<Lease, Refused>,
+    open: impl FnOnce() -> Result<S, SmcError>,
+    out: &mut impl Write,
+) -> u8 {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+    // Handing the fans back matters more than the signals.
+    let _signals = runtime.as_ref().ok().and_then(|runtime| Signals::take(runtime).ok());
+    restore_with(lease, open, out)
 }
 
 /// Hands every fan back, unless another anemo has the lease. The marker is written first and
@@ -665,13 +675,14 @@ async fn run(
     commands: std_mpsc::Sender<Command>,
     files: CurveFiles<'_>,
     mut edits: Edits,
+    mut signals: Signals,
 ) -> Ended {
     let result = match open_terminal() {
         // Never dropped: ratatui's Terminal prints from its drop when it cannot show the cursor,
         // and printing to a dead terminal panics (see install_panic_hook).
         Ok(terminal) => {
             let mut terminal = ManuallyDrop::new(terminal);
-            event_loop(&mut terminal, &mut app, &mut messages, &commands, files, &mut edits).await
+            event_loop(&mut terminal, &mut app, &mut messages, &commands, files, &mut edits, &mut signals).await
         }
         Err(e) => Err(e),
     };
@@ -731,17 +742,10 @@ async fn event_loop(
     commands: &std_mpsc::Sender<Command>,
     files: CurveFiles<'_>,
     edits: &mut Edits,
+    signals: &mut Signals,
 ) -> io::Result<()> {
     let began = Instant::now();
     let mut events = EventStream::new();
-    // Asked to end from outside: leave through the same door as `q`. Registering SIGINT and
-    // SIGQUIT also keeps Ctrl-C and Ctrl-\ from killing the process while it hands the fans back.
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut hangup = signal(SignalKind::hangup())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut quit = signal(SignalKind::quit())?;
-    let mut stop = signal(SignalKind::from_raw(SIGTSTP))?;
-    let mut resumed = signal(SignalKind::from_raw(SIGCONT))?;
     let mut saved_at = Instant::now();
     // While a fan drawing turns, the screen is drawn every frame; else only when something comes.
     // The mouse as the terminal was told (it is turned on as the terminal opens).
@@ -803,21 +807,19 @@ async fn event_loop(
                 others.asking = false;
                 app.other_anemo = other;
             }
-            _ = terminate.recv() => break Ok(()),
-            _ = hangup.recv() => break Ok(()),
-            _ = interrupt.recv() => break Ok(()),
-            _ = quit.recv() => break Ok(()),
-            _ = stop.recv() => {}
             _ = frames.tick(), if app.spin_drawn() => {}
-            _ = resumed.recv() => {
-                // Whatever ran meanwhile may have turned the mouse off.
-                if mouse_on {
-                    let _ = execute!(io::stdout(), MouseOn);
+            told = signals.next() => match told {
+                Told::End => break Ok(()),
+                Told::Resumed => {
+                    // Whatever ran meanwhile may have turned the mouse off.
+                    if mouse_on {
+                        let _ = execute!(io::stdout(), MouseOn);
+                    }
+                    if let Err(e) = terminal.clear() {
+                        break Err(e);
+                    }
                 }
-                if let Err(e) = terminal.clear() {
-                    break Err(e);
-                }
-            }
+            },
         }
         if app.quit {
             break Ok(());
