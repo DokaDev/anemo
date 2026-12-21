@@ -72,6 +72,9 @@ const OTHER_FAN_APP: &str = "Macs Fan Control";
 /// long between.
 const FIRST_TRIES: u32 = 5;
 const FIRST_AGAIN: Duration = Duration::from_millis(250);
+/// How long anemo counts as starting while it waits for the lease: the daemon, or another anemo,
+/// takes up to about 13 s to hand back the fans of a killed one.
+const STARTING: Duration = Duration::from_secs(15);
 /// How often anemo looks whether another anemo runs, while a fan is held elsewhere.
 const OTHER_ANEMO_EVERY: Duration = Duration::from_secs(3);
 
@@ -141,18 +144,9 @@ fn main() -> ExitCode {
             }
         }
     }
-    // In control, the fans whose curve is followed as anemo starts.
-    let follow: Vec<Request> = if control.is_ok() {
-        first
-            .fans
-            .iter()
-            .filter(|f| app.curves.fan(f.index).follow)
-            .map(|f| Request::Follow { fan: f.index, curve: app.curves.fan(f.index).curve })
-            .collect()
-    } else {
-        Vec::new()
-    };
     app.on_snapshot(first, 0);
+    // In control, the fans whose curve is followed as anemo starts.
+    let follow = if control.is_ok() { saved_curves(&app) } else { Vec::new() };
 
     let (out, messages) = mpsc::channel(8);
     let (commands, inbox) = std_mpsc::channel();
@@ -569,6 +563,23 @@ impl Others {
     }
 }
 
+/// What has every fan follow whose curve is saved as followed.
+fn saved_curves(app: &App) -> Vec<Request> {
+    let fans = app.snapshot().map_or(&[][..], |s| &s.fans);
+    fans.iter()
+        .map(|f| (f.index, app.curves.fan(f.index)))
+        .filter(|(_, fan)| fan.follow)
+        .map(|(fan, curve)| Request::Follow { fan, curve: curve.curve })
+        .collect()
+}
+
+/// The saved curves, when anemo has just got the lease it `waited` for, so soon after it started
+/// that it is starting still: another only handed back a killed one's fans, say. Later on it is
+/// the user's to ask, who has looked at another anemo's fans until now.
+fn late_start(waited: bool, app: &App, up: Duration) -> Vec<Request> {
+    if waited && app.control().is_some() && up < STARTING { saved_curves(app) } else { Vec::new() }
+}
+
 async fn event_loop(
     terminal: &mut DefaultTerminal,
     app: &mut App,
@@ -576,6 +587,7 @@ async fn event_loop(
     commands: &std_mpsc::Sender<Command>,
     curves_file: Option<&Path>,
 ) -> io::Result<()> {
+    let began = Instant::now();
     let mut events = EventStream::new();
     // Asked to end from outside: leave through the same door as `q`. Registering SIGINT and
     // SIGQUIT also keeps Ctrl-C and Ctrl-\ from killing the process while it hands the fans back.
@@ -604,10 +616,14 @@ async fn event_loop(
         tokio::select! {
             message = messages.recv() => match message {
                 Some(message) => {
+                    let waited = app.read_only() == Some(ReadOnly::OtherAnemo);
                     app.on_message(message);
                     // Take what else has arrived, then draw once.
                     while let Ok(message) = messages.try_recv() {
                         app.on_message(message);
+                    }
+                    for request in late_start(waited, app, began.elapsed()) {
+                        let _ = commands.send(Command::Control(request));
                     }
                 }
                 None => break Err(io::Error::other("the device thread stopped")),

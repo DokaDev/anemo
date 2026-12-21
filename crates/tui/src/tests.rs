@@ -9,10 +9,11 @@ use anemo_core::smc::SmcError;
 use anemo_core::smc::fake::FakeSmc;
 use crossterm::Command;
 
+use super::STARTING;
 use super::elevate::{Screen, Step, step};
 use super::{
     App, Lease, MouseOff, MouseOn, OTHER_ANEMO_EVERY, Others, Parsed, ReadOnly, Refused, allowed, config,
-    give_back_mouse, restore_with, start, started,
+    give_back_mouse, late_start, restore_with, start, started,
 };
 
 fn ansi(command: impl Command) -> String {
@@ -241,4 +242,20 @@ fn cpu_sensors_silent_for_a_moment_as_it_starts_are_let_pass() {
         later.join().unwrap();
         assert_eq!(control.err(), if comes_back { None } else { Some(ReadOnly::NoGuard) });
     }
+}
+
+#[test]
+fn an_anemo_that_gets_the_lease_as_it_starts_follows_its_saved_curves_and_a_later_one_does_not() {
+    use anemo_core::control::ControlStatus;
+    let mut app = App::new(Default::default(), OTHER_ANEMO_EVERY, super::Theme::new(Screen::default().depth()));
+    app.on_snapshot(Sampler::discover(FakeSmc::m3_pro()).unwrap().sample(Instant::now()), 0);
+    app.curves.fan_mut(1).follow = true;
+    app.set_control(Err(ReadOnly::OtherAnemo), false);
+    let soon = STARTING / 2;
+    assert!(late_start(true, &app, soon).is_empty(), "it waits still");
+    let fans = vec![(0, FanControl::System), (1, FanControl::System)];
+    app.set_control(Ok(ControlStatus { fans, guard: None, unlock_not_back: false }), false);
+    assert!(matches!(&late_start(true, &app, soon)[..], [Request::Follow { fan: 1, .. }]));
+    assert!(late_start(false, &app, soon).is_empty(), "it had the lease before");
+    assert!(late_start(true, &app, STARTING).is_empty(), "long after it is the user's to ask");
 }

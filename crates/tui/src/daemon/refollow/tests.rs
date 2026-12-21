@@ -282,3 +282,10 @@ fn another_apps_fan_is_never_written() {
     w.seconds(1801);
     assert_eq!(w.follows(), [true; 2]);
 }
+
+#[test]
+fn it_can_be_told_to_wait_before_it_first_asks() {
+    let mut r = Rig::new();
+    r.refollow = Refollow::new(vec![(0, Preset::Balanced.curve())], r.start + FIRST);
+    assert_eq!(r.asks(FanControl::System, 61), [60]);
+}
