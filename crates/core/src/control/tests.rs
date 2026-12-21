@@ -1082,6 +1082,83 @@ fn the_guard_covers_a_fan_nobody_runs_while_the_unlock_is_on() {
     assert!(r.fan(1).target().unwrap() < 5777.0 && r.fan(1).owned(), "on its curve from then: {:?}", r.fan(1));
 }
 
+/// Every CPU and GPU sensor reads `celsius` for the seconds from `from` to `to`.
+fn heat(r: &mut Rig, celsius: f32, from: u64, to: u64) {
+    for key in GUARDED_KEYS {
+        r.smc.set_flt(key, celsius);
+    }
+    for s in from..to {
+        r.tick(s * 1000);
+    }
+}
+
+/// The case nothing answered before: one fan at a low speed the user set, which only the guard
+/// raises, and the other left to a system that runs none meanwhile.
+#[test]
+fn with_one_fan_fixed_low_the_other_answers_to_heat_below_the_guard_and_both_at_it() {
+    let mut r = one_along();
+    r.request(hold(0, 1350.0), 200);
+    heat(&mut r, 60.0, 1, 60);
+    assert_eq!((r.fan(0), r.fan(1)), (held(1350.0), following(1458.0)));
+    heat(&mut r, 92.0, 60, 100);
+    assert_eq!(r.control.status().guard, None);
+    assert_eq!(r.fan(0), held(1350.0), "as it was set");
+    let answers = r.smc.flt_of("F1Tg").unwrap();
+    assert!(answers > 3500.0, "as Balanced has it at 92 °C: {answers}");
+    heat(&mut r, 97.0, 100, 120);
+    assert_eq!((r.fan(0), r.fan(1)), (held(5349.0), following(5777.0)));
+    assert_eq!((r.smc.flt_of("F0Tg"), r.smc.flt_of("F1Tg")), (Some(5349.0), Some(5777.0)));
+}
+
+/// The same when the second fan cannot be had: seen to be nobody's, and tried by the guard for as
+/// long as it is hot.
+#[test]
+fn with_one_fan_fixed_low_the_guard_keeps_at_the_other_that_is_refused() {
+    let mut r = one_held_by_the_unlock(|smc| smc.refuse("F1Md", 0x82));
+    r.request(hold(0, 1350.0), 200);
+    assert!(matches!(r.fan(1), FanControl::Taking { .. }), "as while the firmware lets go");
+    heat(&mut r, 90.0, 1, 17);
+    let status = r.control.status();
+    assert_eq!((r.fan(1), status.with(1)), (FanControl::Failed(ControlError::Timeout), None));
+    assert!(status.unlocked, "so it is not said to be the Mac's");
+    assert_eq!(r.fan(0), held(1350.0), "the one asked for is kept");
+    heat(&mut r, 97.0, 17, 30);
+    assert_eq!((r.fan(0), r.fan(1)), (held(5349.0), FanControl::Taking { target: 5777.0 }));
+    // Two more times it takes 15 s to give up, and is tried again at once.
+    let tries = r.smc.refused_writes("F1Md");
+    heat(&mut r, 97.0, 30, 65);
+    assert!(r.smc.refused_writes("F1Md") >= tries + 30, "with every reading");
+    r.smc.allow("F1Md");
+    heat(&mut r, 97.0, 65, 68);
+    assert_eq!((r.fan(1), r.smc.flt_of("F1Tg")), (following(5777.0), Some(5777.0)));
+}
+
+/// Warm, the system runs its fans and lets one go for the asking. As it cools it wants them at rest,
+/// and takes them all; from then on it is all or none.
+#[test]
+fn as_the_mac_cools_a_fan_held_alone_is_unlocked_and_the_other_goes_along() {
+    let mut r = rig(FakeSmc::m3_pro());
+    r.request(follow(0, crate::curve::Preset::Balanced), 0);
+    heat(&mut r, 80.0, 1, 30);
+    let status = r.control.status();
+    assert_eq!((modes(&r), status.unlocked, status.with(1)), ([Some(1), Some(0), Some(0)], false, None));
+    r.smc.lock_manual(3);
+    for n in 0..2 {
+        r.smc.set_u8(&format!("F{n}Md"), 3);
+        r.smc.set_flt(&format!("F{n}Tg"), 0.0);
+    }
+    heat(&mut r, 55.0, 30, 31);
+    assert_eq!(r.smc.u8_of("Ftst"), Some(1), "at the next reading, not 5 s later");
+    assert!(matches!((r.fan(0), r.fan(1)), (FanControl::Taking { .. }, FanControl::Taking { .. })));
+    heat(&mut r, 55.0, 31, 36);
+    assert_eq!((modes(&r), r.control.status().along), ([Some(1); 3], vec![(1, 0)]));
+    // Warm again nothing changes: the system runs none while the unlock is on.
+    heat(&mut r, 90.0, 36, 60);
+    assert_eq!((modes(&r), r.control.status().along), ([Some(1); 3], vec![(1, 0)]));
+    r.request(Request::Release { fan: 0 }, 61_000);
+    assert_eq!(modes(&r), BACK);
+}
+
 #[test]
 fn the_guard_has_every_fan_at_its_max_as_soon_as_the_firmware_lets_go() {
     let smc = FakeSmc::m3_pro();
