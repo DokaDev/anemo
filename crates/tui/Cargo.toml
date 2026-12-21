@@ -13,6 +13,11 @@ publish.workspace = true
 name = "anemo"
 path = "src/main.rs"
 
+[features]
+# anemo on a simulated Mac (`demo`), for recordings and tests. Never shipped: the release checks
+# its binary for it.
+demo = ["anemo-core/demo"]
+
 [dependencies]
 anemo-core.workspace = true
 crossterm.workspace = true

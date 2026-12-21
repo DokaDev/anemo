@@ -80,6 +80,9 @@ pub enum Parsed {
     Fail(String),
 }
 
+/// What `--version` adds in a demo build, so that nobody takes it for the real one.
+const DEMO: &str = if cfg!(feature = "demo") { " (demo: simulated Mac, no real fans)" } else { "" };
+
 pub fn parse(args: impl IntoIterator<Item = String>) -> Parsed {
     let mut opts = Opts { interval: Duration::from_secs(1), view: false, icons: true };
     let mut restore = false;
@@ -100,7 +103,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Parsed {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Parsed::Exit(USAGE.into()),
-            "-V" | "--version" => return Parsed::Exit(format!("anemo {}", env!("CARGO_PKG_VERSION"))),
+            "-V" | "--version" => return Parsed::Exit(format!("anemo {}{}", env!("CARGO_PKG_VERSION"), DEMO)),
             "--restore" => restore = true,
             "--view" => opts.view = true,
             "--no-icons" => opts.icons = false,

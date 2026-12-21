@@ -69,6 +69,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked -p anemo-tui --target aarch64-apple-darwin
+      - name: No demo in what ships
+        run: bash .github/scripts/no-demo.sh target/aarch64-apple-darwin/release/anemo
       - name: Third-party notices
         run: |
           cargo install --locked cargo-about --version 0.9.2 --features cli
