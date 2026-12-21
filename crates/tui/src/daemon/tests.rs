@@ -1,0 +1,480 @@
+use std::cell::RefCell;
+use std::os::unix::fs::MetadataExt as _;
+use std::process::{Child, Command as Process, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use anemo_core::smc::fake::FakeSmc;
+use anemo_core::smc::{Key, KeyInfo};
+
+use super::*;
+use crate::config::{Curves, FanCurve};
+
+/// A folder that stands for the whole Mac, and goes when this is dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        let top = std::env::temp_dir().join(format!("anemo-daemon-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&top);
+        fs::create_dir_all(top.join("Support")).unwrap();
+        Scratch(top)
+    }
+
+    /// With curves for these fans, all to be followed.
+    fn following(name: &str, fans: &[u8]) -> Scratch {
+        let s = Scratch::new(name);
+        s.write(fans, true);
+        s
+    }
+
+    fn write(&self, fans: &[u8], follow: bool) {
+        let fan = FanCurve { follow, ..FanCurve::default() };
+        let curves = Curves { fans: fans.iter().map(|i| (*i, fan.clone())).collect() };
+        setup(&self.0).curves.write(&curves).unwrap();
+    }
+
+    fn run_dir(&self, file: &str) -> PathBuf {
+        self.0.join("run").join(file)
+    }
+
+    fn acquire(&self) -> Result<Lease, Refused> {
+        let setup = setup(&self.0);
+        Lease::acquire(&setup.lease_dir, setup.owner, setup.boot)
+    }
+
+    /// Runs the daemon until `done` holds of its log so far, then tells it to end. The exit
+    /// status, and what it logged. Panics when that takes too long.
+    fn run<S: SmcIo + Send + 'static>(
+        &self,
+        open: impl Fn() -> Result<S, SmcError>,
+        mut done: impl FnMut(&str) -> bool,
+    ) -> (u8, String) {
+        let said = RefCell::new(String::new());
+        let mut log = Log::new(|line| {
+            let mut said = said.borrow_mut();
+            said.push_str(line);
+            said.push('\n');
+        });
+        let stop = async {
+            let until = Instant::now() + Duration::from_secs(20);
+            while !done(&said.borrow()) {
+                assert!(Instant::now() < until, "it never came: {}", said.borrow());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            "SIGTERM"
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let status = runtime.block_on(run(&setup(&self.0), open, &mut log, stop));
+        drop(log);
+        (status, said.into_inner())
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn setup(top: &Path) -> Setup {
+    let owner = fs::metadata(top).unwrap().uid();
+    Setup {
+        lease_dir: top.join("run"),
+        owner,
+        boot: Some("boot".into()),
+        curves: Place::below(top, owner),
+        lock_every: Duration::from_millis(20),
+        retry_first: Duration::from_millis(20),
+        interval: Duration::from_millis(20),
+    }
+}
+
+fn modes(smc: &FakeSmc) -> [Option<u8>; 3] {
+    ["F0Md", "F1Md", "Ftst"].map(|key| smc.u8_of(key))
+}
+
+const BACK: [Option<u8>; 3] = [Some(0); 3];
+const BOTH: [Option<u8>; 3] = [Some(1), Some(1), Some(0)];
+
+/// The fans as a killed anemo leaves them, its marker too.
+fn killed(s: &Scratch) -> Arc<FakeSmc> {
+    s.acquire().unwrap().mark().unwrap();
+    let smc = FakeSmc::m3_pro();
+    for key in ["F0Md", "F1Md", "Ftst"] {
+        smc.set_u8(key, 1);
+    }
+    Arc::new(smc)
+}
+
+#[test]
+fn it_follows_the_curves_and_hands_the_fans_back_as_it_ends() {
+    let s = Scratch::following("follows", &[0, 1]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let mut status = String::new();
+    let (code, log) = s.run(
+        || Ok(smc.clone()),
+        |log| {
+            status = fs::read_to_string(s.run_dir("status.toml")).unwrap_or_default();
+            log.matches("following its curve").count() == 2 && status.matches("following").count() == 2
+        },
+    );
+    assert!(smc.writes().contains(&("F0Md".into(), vec![1])) && smc.writes().contains(&("F1Md".into(), vec![1])));
+    assert!(status.contains("state = \"running\"") && status.contains(&format!("pid = {}", std::process::id())));
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+    assert!(log.contains("SIGTERM: handing the fans back") && log.contains("no fan is held"), "{log}");
+    for file in ["owned", "status.toml", "starts"] {
+        assert!(!s.run_dir(file).exists(), "{file} is left");
+    }
+}
+
+#[test]
+fn only_a_curve_that_is_to_be_followed_is() {
+    let s = Scratch::following("one", &[1]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let (code, _) = s.run(|| Ok(smc.clone()), |log| log.contains("fan 1: following"));
+    assert_eq!(code, 0);
+    assert!(smc.writes().iter().all(|(key, _)| !key.starts_with("F0")));
+}
+
+#[test]
+fn with_no_curve_to_follow_no_fan_is_touched_and_the_lease_is_free() {
+    type Write = fn(&Scratch);
+    let writers: [(&str, Write); 4] = [
+        ("there is no ", |_| {}),
+        ("is to be followed", |s| s.write(&[0, 1], false)),
+        ("does not hold valid curves", |s| {
+            s.write(&[0], true);
+            fs::write(setup(&s.0).curves.file(), "broken [").unwrap();
+        }),
+        ("can be written by others", |s| {
+            use std::os::unix::fs::PermissionsExt as _;
+            s.write(&[0], true);
+            fs::set_permissions(setup(&s.0).curves.file(), fs::Permissions::from_mode(0o666)).unwrap();
+        }),
+    ];
+    for (i, (why, write)) in writers.into_iter().enumerate() {
+        let s = Scratch::new(&format!("idle-{i}"));
+        write(&s);
+        let smc = Arc::new(FakeSmc::m3_pro());
+        // The lease is free for an anemo with a screen.
+        let (code, log) = s.run(|| Ok(smc.clone()), |log| log.contains("stay with the Mac") && s.acquire().is_ok());
+        assert_eq!(code, 0);
+        assert!(log.contains(why), "{log}");
+        assert!(smc.writes().is_empty());
+    }
+}
+
+#[test]
+fn what_a_killed_anemo_held_is_handed_back_even_with_no_curve_to_follow() {
+    let s = Scratch::new("killed");
+    let smc = killed(&s);
+    let (code, log) = s.run(|| Ok(smc.clone()), |log| log.contains("there is no "));
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+    assert!(log.contains("left its mark"));
+    assert!(!s.run_dir("owned").exists());
+}
+
+#[test]
+fn a_stuck_fan_is_tried_on_with_no_curve_to_follow_and_then_it_idles() {
+    let s = Scratch::new("stuck");
+    let smc = killed(&s);
+    smc.refuse("F0Md", 0x86);
+    let mut allowed = false;
+    let (code, log) = s.run(
+        || Ok(smc.clone()),
+        |log| {
+            if log.contains("fan 0: did not go back") && !allowed {
+                assert_eq!(smc.flt_of("F0Tg"), Some(5349.0));
+                smc.allow("F0Md");
+                allowed = true;
+            }
+            allowed && s.acquire().is_ok()
+        },
+    );
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+}
+
+#[test]
+fn while_another_anemo_has_the_lease_it_waits_and_says_so_once() {
+    let s = Scratch::following("waits", &[0, 1]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let mut other = Some(s.acquire().unwrap());
+    let began = Instant::now();
+    let (code, log) = s.run(
+        || Ok(smc.clone()),
+        |log| {
+            if began.elapsed() > Duration::from_millis(300) && other.is_some() {
+                assert!(smc.writes().is_empty());
+                other = None;
+            }
+            log.contains("fan 0: following")
+        },
+    );
+    assert_eq!((code, modes(&smc)), (0, BACK));
+    assert_eq!(log.matches("waiting until it ends").count(), 1, "{log}");
+    // And ends at once when told to while it waits.
+    let _other = s.acquire().unwrap();
+    let (code, _) = s.run(|| Ok(smc.clone()), |log| log.contains("waiting until it ends"));
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn a_mac_without_fans_ends_it_well_so_it_is_not_started_again() {
+    let s = Scratch::following("fanless", &[0]);
+    let smc = FakeSmc::new();
+    smc.set_u8("FNum", 0);
+    let smc = Arc::new(smc);
+    let (code, log) = s.run(|| Ok(smc.clone()), |_| false);
+    assert_eq!(code, 0);
+    assert!(log.contains("no fans"));
+}
+
+#[test]
+fn what_cannot_start_is_tried_again_ever_later() {
+    // The SMC does not open; then no temperature reads.
+    let s = Scratch::following("retries", &[0]);
+    let closed = || -> Result<Arc<FakeSmc>, SmcError> { Err(SmcError::NoService) };
+    let (code, log) = s.run(closed, |log| log.matches("trying again").count() == 4);
+    assert_eq!(code, 0, "{log}");
+    // Not so well when a killed anemo's fans are still to be handed back.
+    s.acquire().unwrap().mark().unwrap();
+    let (code, _) = s.run(closed, |log| log.contains("trying again"));
+    assert_eq!(code, 1);
+    s.acquire().unwrap().clear().unwrap();
+    let blind = Arc::new(FakeSmc::m3_pro());
+    for key in ["Tp0a", "Tp0b", "Tp0c", "Te05", "Te0H", "Tg0U", "Tg0V"] {
+        blind.remove(key);
+    }
+    let (code, log) = s.run(|| Ok(blind.clone()), |log| log.contains("trying again"));
+    assert_eq!(code, 0);
+    assert!(log.contains("no CPU or GPU temperature reads"), "{log}");
+    assert!(blind.writes().is_empty());
+}
+
+#[test]
+fn when_no_temperature_reads_any_more_the_fans_go_back_to_the_mac() {
+    let s = Scratch::following("blind", &[0, 1]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let mut blind = false;
+    let (code, log) = s.run(
+        || Ok(smc.clone()),
+        |log| {
+            if !blind && log.matches("following its curve").count() == 2 {
+                for key in ["Tp0a", "Tp0b", "Tp0c", "Te05", "Te0H", "Tg0U", "Tg0V"] {
+                    smc.set_flt(key, -3.1);
+                }
+                blind = true;
+            }
+            blind && log.matches("no CPU/GPU temperature").count() == 2 && modes(&smc) == BACK
+        },
+    );
+    assert_eq!(code, 0, "{log}");
+    assert!(!smc.writes().contains(&("F0Tg".into(), 5349f32.to_le_bytes().to_vec())), "not to its maximum first");
+}
+
+#[test]
+fn a_fan_another_app_holds_is_left_alone() {
+    let s = Scratch::following("busy", &[0, 1]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    smc.set_u8("F0Md", 1);
+    let (code, log) = s.run(|| Ok(smc.clone()), |log| log.contains("fan 1: following"));
+    assert_eq!((code, modes(&smc)), (0, [Some(1), Some(0), Some(0)]));
+    assert!(log.contains("fan 0: held elsewhere, left alone"), "{log}");
+    assert!(smc.writes().iter().all(|(key, _)| !key.starts_with("F0")));
+}
+
+#[test]
+fn starts_that_end_badly_too_often_leave_the_fans_to_the_mac() {
+    let s = Scratch::following("crashes", &[0]);
+    let smc = killed(&s);
+    let recent = format!("{}\n", unix_now() - 5).repeat(MAX_CRASHES);
+    fs::write(s.run_dir("starts"), &recent).unwrap();
+    let (code, log) = s.run(|| Ok(smc.clone()), |log| log.contains("ended badly too often"));
+    assert_eq!((code, modes(&smc)), (0, BACK), "what the last one held is handed back still: {log}");
+    assert!(!log.contains("following its curve"));
+    // Ended by hand: it starts afresh.
+    assert!(!s.run_dir("starts").exists());
+    let (_, log) = s.run(|| Ok(smc.clone()), |log| log.contains("fan 0: following"));
+    assert!(!log.contains("too often"));
+}
+
+#[test]
+fn only_starts_lately_count_and_none_from_a_clock_since_set_back() {
+    let s = Scratch::new("starts");
+    fs::create_dir(s.0.join("run")).unwrap();
+    let mut log = Log::new(|line| panic!("{line}"));
+    let now = 1_000_000;
+    for (then, crashing) in [(now - 1, true), (now - CRASH_WINDOW, false), (now + 1, false)] {
+        fs::write(s.run_dir("starts"), format!("{then}\n").repeat(MAX_CRASHES)).unwrap();
+        let mut files = Files::new(&s.0.join("run"));
+        assert_eq!(files.crashing(now, &mut log), crashing, "{then}");
+        assert_eq!(files.crashing(now, &mut log), crashing, "counted once");
+        let kept = fs::read_to_string(s.run_dir("starts")).unwrap();
+        assert_eq!(kept.lines().count(), if crashing { MAX_CRASHES + 1 } else { 1 });
+        files.end(false);
+        assert!(s.run_dir("starts").exists(), "one that ends badly stays counted");
+        files.end(true);
+        assert!(!s.run_dir("starts").exists());
+    }
+}
+
+/// launchd kills it 30 s after telling it to end, as the plan has it.
+const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[test]
+fn told_to_end_while_every_fan_refuses_it_is_done_long_before_launchd_kills_it() {
+    let s = Scratch::following("refusing", &[0, 1]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let mut told = Instant::now();
+    let (code, log) = s.run(
+        || Ok(smc.clone()),
+        |log| {
+            let follows = log.matches("following its curve").count() == 2;
+            if follows {
+                smc.refuse("F0Md", 0x86);
+                smc.refuse("F1Md", 0x86);
+                told = Instant::now();
+            }
+            follows
+        },
+    );
+    assert_eq!(code, 1, "launchd starts it again, to go on");
+    assert!(told.elapsed() < EXIT_TIMEOUT / 3, "{:?}", told.elapsed());
+    assert!(log.contains("not every fan went back"));
+    assert!(s.run_dir("owned").exists() && s.run_dir("starts").exists() && !s.run_dir("status.toml").exists());
+    assert_eq!((smc.flt_of("F0Tg"), smc.flt_of("F1Tg")), (Some(5349.0), Some(5777.0)), "left fast");
+}
+
+#[test]
+fn told_to_end_while_it_recovers_and_every_key_refuses_it_is_done_in_time_too() {
+    let s = Scratch::following("recovering", &[0, 1]);
+    let smc = killed(&s);
+    for key in ["F0Md", "F1Md", "Ftst"] {
+        smc.refuse(key, 0x86);
+    }
+    let began = Instant::now();
+    let (code, log) = s.run(|| Ok(smc.clone()), |_| true);
+    assert_eq!(code, 1, "{log}");
+    assert!(began.elapsed() < EXIT_TIMEOUT * 2 / 3, "{:?}", began.elapsed());
+    assert!(s.run_dir("owned").exists());
+}
+
+/// An SMC that panics when its keys are read, once told to.
+struct Panicking(Arc<FakeSmc>, Arc<AtomicBool>);
+
+impl SmcIo for Panicking {
+    fn key_count(&self) -> Result<u32, SmcError> {
+        self.0.key_count()
+    }
+
+    fn key_at(&self, index: u32) -> Result<Key, SmcError> {
+        self.0.key_at(index)
+    }
+
+    fn key_info(&self, key: Key) -> Result<KeyInfo, SmcError> {
+        self.0.key_info(key)
+    }
+
+    fn read_with(&self, key: Key, info: KeyInfo) -> Result<Vec<u8>, SmcError> {
+        assert!(!self.1.swap(false, Ordering::Relaxed), "told to panic");
+        self.0.read_with(key, info)
+    }
+
+    fn write_with(&self, key: Key, info: KeyInfo, bytes: &[u8]) -> Result<(), SmcError> {
+        self.0.write_with(key, info, bytes)
+    }
+}
+
+#[test]
+fn a_panic_of_the_device_thread_hands_the_fans_back_and_has_it_started_anew() {
+    let s = Scratch::following("panic", &[0, 1]);
+    let (smc, panics) = (Arc::new(FakeSmc::m3_pro()), Arc::new(AtomicBool::new(false)));
+    let (code, log) = s.run(
+        || Ok(Panicking(smc.clone(), panics.clone())),
+        |log| {
+            if modes(&smc) == BOTH && log.matches("following its curve").count() == 2 {
+                panics.store(true, Ordering::Relaxed);
+            }
+            false
+        },
+    );
+    assert_eq!((code, modes(&smc)), (1, BACK), "{log}");
+    assert!(s.run_dir("starts").exists(), "it counts as a bad end");
+}
+
+/// A child that does not outlive the test.
+struct Killed(Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Set for the child of the test below: the folder it runs the daemon in.
+const CHILD: &str = "ANEMO_TEST_DAEMON_IN";
+
+#[test]
+fn every_signal_that_ends_it_hands_the_fans_back() {
+    if let Some(top) = std::env::var_os(CHILD) {
+        let smc = Arc::new(FakeSmc::m3_pro());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let code = runtime.block_on(serve(setup(Path::new(&top)), || Ok(smc.clone())));
+        assert_eq!(modes(&smc), BACK);
+        std::process::exit(40 + i32::from(code));
+    }
+    for signal in ["TERM", "INT", "HUP", "QUIT"] {
+        let s = Scratch::following(&format!("signal-{signal}"), &[0, 1]);
+        let child = Process::new(std::env::current_exe().unwrap())
+            .args(["--exact", "daemon::tests::every_signal_that_ends_it_hands_the_fans_back", "--nocapture"])
+            .env(CHILD, &s.0)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut child = Killed(child);
+        let until = Instant::now() + Duration::from_secs(20);
+        while !fs::read_to_string(s.run_dir("status.toml")).is_ok_and(|t| t.matches("following").count() == 2) {
+            assert!(Instant::now() < until, "SIG{signal}: it does not follow");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(s.run_dir("owned").exists());
+        let pid = child.0.id().to_string();
+        assert!(Process::new("/bin/kill").args([format!("-{signal}"), pid]).status().unwrap().success());
+        let code = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break status.code();
+            }
+            assert!(Instant::now() < until, "SIG{signal}: it does not end");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(code, Some(40), "SIG{signal}");
+        let mut log = String::new();
+        io::Read::read_to_string(&mut child.0.stderr.take().unwrap(), &mut log).unwrap();
+        assert!(log.contains(&format!("Z anemo daemon: SIG{signal}: handing the fans back")), "{log}");
+        assert!(!s.run_dir("owned").exists() && !s.run_dir("status.toml").exists());
+    }
+}
+
+#[test]
+fn the_log_says_a_line_once_in_a_row_and_when() {
+    let mut lines = Vec::new();
+    let mut log = Log::new(|line| lines.push(line.to_owned()));
+    for line in ["a", "a", "b", "a"] {
+        log.say(line);
+    }
+    drop(log);
+    assert_eq!(lines, ["a", "b", "a"]);
+    for (secs, date) in [
+        (0, "1970-01-01T00:00:00Z"),
+        (951_782_399, "2000-02-28T23:59:59Z"),
+        (951_782_400, "2000-02-29T00:00:00Z"),
+        (1_798_761_599, "2026-12-31T23:59:59Z"),
+        (1_798_761_600, "2027-01-01T00:00:00Z"),
+        (4_107_542_400, "2100-03-01T00:00:00Z"),
+    ] {
+        assert_eq!(utc(secs), date);
+    }
+}

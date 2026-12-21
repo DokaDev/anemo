@@ -118,7 +118,7 @@ impl<S: SmcIo> Sampler<S> {
 }
 
 /// The number of fans (`FNum`): 0 when the key does not exist, at most [`MAX_FANS`].
-fn fan_count<S: SmcIo>(smc: &S) -> Result<u8, SmcError> {
+pub fn fan_count<S: SmcIo>(smc: &S) -> Result<u8, SmcError> {
     let mut tries = 0;
     loop {
         tries += 1;
