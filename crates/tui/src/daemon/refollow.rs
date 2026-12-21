@@ -45,14 +45,14 @@ pub struct Refollow {
 }
 
 impl Refollow {
-    /// The fans to have follow their curves, due from `now`.
-    pub fn new(curves: Vec<(u8, Curve)>, now: Instant) -> Refollow {
+    /// The fans to have follow their curves, due from then.
+    pub fn new(curves: Vec<(u8, Curve)>, from: Instant) -> Refollow {
         let fans = curves
             .into_iter()
             .map(|(index, curve)| Fan {
                 index,
                 curve,
-                next: Some(now),
+                next: Some(from),
                 wait: FIRST,
                 following_since: None,
                 asked: None,

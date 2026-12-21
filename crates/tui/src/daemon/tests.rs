@@ -260,7 +260,7 @@ fn what_cannot_start_is_tried_again_ever_later() {
     }
     let (code, log) = s.run(|| Ok(blind.clone()), |log| log.contains("trying again"));
     assert_eq!(code, 0);
-    assert!(log.contains("no CPU or GPU temperature reads"), "{log}");
+    assert!(log.contains("no CPU temperature reads"), "{log}");
     assert!(blind.writes().is_empty());
 }
 
@@ -686,4 +686,30 @@ fn an_anemo_killed_during_a_long_wait_is_not_left_until_it_is_over() {
     });
     assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
     assert!(took.is_some_and(|took| took <= SOON * 2), "{took:?}");
+}
+
+#[test]
+fn a_fan_that_did_not_read_while_another_was_stuck_is_not_forgotten() {
+    let s = Scratch::following("both", &[0, 1]);
+    let smc = killed(&s);
+    smc.refuse("F0Md", 0x86);
+    smc.remove("F1Ac");
+    let mut freed = false;
+    let (code, log) = s.run_as(
+        as_shipped(&s.0),
+        true,
+        || Ok(smc.clone()),
+        |log| {
+            if !freed && log.contains("fan 0: did not go back") {
+                smc.allow("F0Md");
+                smc.set_flt("F1Ac", 1500.0);
+                freed = true;
+            }
+            // Gone through anew: both are there, and wait their minute.
+            freed && log.contains("fan 1: with the Mac")
+        },
+    );
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+    assert!(log.contains("fan 1 did not read: looked at again once every fan went back"), "{log}");
+    assert!(!log.contains("following its curve"), "not at once: {log}");
 }

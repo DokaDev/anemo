@@ -191,6 +191,8 @@ struct Past {
     idled: bool,
     /// How many times a fan it is to follow did not read.
     unread: u32,
+    /// A fan was stuck, and has gone back just now: none is taken at once.
+    was_stuck: bool,
 }
 
 /// Whether a killed anemo left its mark: there is one, and nobody has the lock. The lock is only
@@ -317,7 +319,7 @@ async fn go<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
     let snapshot = sampler.sample(now);
     // What is stuck is handed back whether a temperature reads or not.
     let Some((control, lease)) = taken.control(sampler.smc(), &snapshot, now) else {
-        return End::later("no CPU or GPU temperature reads");
+        return End::later("no CPU temperature reads");
     };
     let controllable = control.status();
     let mut unread = Vec::new();
@@ -340,6 +342,10 @@ async fn go<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
             return End::Retry { why: format!("fan {fans} did not read"), soon };
         }
         log.say(format!("fan {fans} did not read: only the others follow, until it is started anew"));
+        unread.clear();
+    }
+    if !unread.is_empty() {
+        log.say(format!("fan {} did not read: looked at again once every fan went back", unread.join(" and ")));
     }
     if wanted.is_empty() && !stuck {
         files.status("idle", None, log);
@@ -348,10 +354,15 @@ async fn go<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
     }
     let device = Device::new(sampler, Some(control.with_blind(BlindPolicy::Release)), Some(lease));
     log.unhush();
-    match follow(device, setup.interval, wanted, log, files, stop).await {
+    let from = Instant::now() + if std::mem::take(&mut past.was_stuck) { FIRST } else { Duration::ZERO };
+    let curves = Curves { wanted, from, until_back: !unread.is_empty() };
+    match follow(device, setup.interval, curves, log, files, stop).await {
         // What was stuck is back.
         None if unread.is_empty() => idle(setup, log, past, stop).await,
-        None => End::Again,
+        None => {
+            past.was_stuck = true;
+            End::Again
+        }
         Some(end) => end,
     }
 }
@@ -469,18 +480,27 @@ impl Drop for Running {
     }
 }
 
-/// Has the fans follow until told to end. `None` once there is nothing to follow and nothing stuck
-/// any more.
+/// What a session follows.
+struct Curves {
+    wanted: Vec<(u8, Curve)>,
+    /// From when.
+    from: Instant,
+    /// Only until what was stuck is back: then it is gone through anew, for a fan that did not read.
+    until_back: bool,
+}
+
+/// Has the fans follow until told to end. `None` once nothing is stuck any more, when there is
+/// nothing to follow or only until then.
 async fn follow<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
     device: Device<S>,
     interval: Duration,
-    wanted: Vec<(u8, Curve)>,
+    curves: Curves,
     log: &mut Log<'_>,
     files: &mut Files,
     stop: &mut Stop<'_, F>,
 ) -> Option<End> {
-    let nothing = wanted.is_empty();
-    let mut refollow = Refollow::new(wanted, Instant::now());
+    let until_back = curves.until_back || curves.wanted.is_empty();
+    let mut refollow = Refollow::new(curves.wanted, curves.from);
     let mut told = Told::default();
     let (mut running, mut messages) = match Running::start(device, interval) {
         Ok(started) => started,
@@ -503,7 +523,7 @@ async fn follow<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
                 if told.news(&status, &snapshot, log) {
                     files.status("running", Some(&told), log);
                 }
-                if nothing && !told.stuck {
+                if until_back && !told.stuck {
                     files.status("idle", None, log);
                     return if running.end() { None } else { Some(End::Over { back: false }) };
                 }
