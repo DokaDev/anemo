@@ -108,7 +108,7 @@ fn a_file_that_is_not_roots_alone_is_refused() {
     assert!(other.write(&Curves::default()).is_err());
     // Only the file is another's: the folders are fine.
     let meta = fs::metadata(&file).unwrap();
-    assert!(other.check(&file, true, &meta).is_err());
+    assert!(check(&file, true, &meta, other.owner).is_err());
 
     // A link, even to a file that would do.
     let target = s.top.join("target");

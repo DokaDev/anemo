@@ -13,7 +13,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Color;
 
 use super::render;
-use crate::app::{App, MOUSE_OFF, MOUSE_ON, Page, ReadOnly};
+use crate::app::{App, MOUSE_OFF, MOUSE_ON, Other, Page, ReadOnly};
 use crate::icons::Icons;
 use crate::mode::Mode;
 use crate::slider::Slides;
@@ -390,7 +390,7 @@ fn on_80_columns_the_status_line_keeps_its_action() {
     let smc = FakeSmc::m3_pro();
     smc.set_u8("F0Md", 1);
     let mut killed = app_from(smc, &[Duration::ZERO]);
-    killed.other_anemo = Some(false);
+    killed.other_anemo = Some(Other::Nobody);
     assert_shows(&draw(&killed, 80, 24), &["killed anemo? anemo --restore"]);
     let mut blind = with_control(app(), vec![(0, FanControl::Held { target: 5349.0 })], Some(Guard::Blind));
     assert_shows(&draw(&blind, 80, 24), &["a/A give them back"]);
@@ -1629,16 +1629,46 @@ fn a_fan_held_elsewhere_is_not_said_to_be_anyones_in_particular() {
         };
         app.set_control(state, false);
         for (other, words) in [
-            (Some(true), running),
-            (Some(false), "fan 0 held elsewhere · killed anemo? anemo --restore"),
+            (Some(Other::Anemo), running),
+            (Some(Other::Nobody), "fan 0 held elsewhere · killed anemo? anemo --restore"),
             (None, "fan 0 held elsewhere: by another app or anemo"),
         ] {
+            let nobody = other == Some(Other::Nobody);
             app.other_anemo = other;
             let screen = draw(&app, 80, 45);
             // Another anemo has the lock: that is known, whatever the processes say.
             assert_shows(&screen, &["held elsewhere", if waiting { ReadOnly::OtherAnemo.words() } else { words }]);
             assert!(!screen.contains("another app holds") && !screen.contains("not anemo's"));
-            assert_eq!(screen.contains("--restore"), !waiting && other == Some(false));
+            assert_eq!(screen.contains("--restore"), !waiting && nobody);
         }
     }
+}
+
+#[test]
+fn where_a_daemon_is_installed_the_words_do_not_send_to_restore() {
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("F0Md", 1);
+    let mut held = app_from(smc, &[Duration::ZERO]);
+    for (other, words) in [
+        (Other::Daemon(vec![0]), "fan 0 held elsewhere · the anemo daemon has it follow its curve"),
+        (Other::Daemon(vec![1]), "fan 0 held elsewhere · by another app: the anemo daemon leaves it"),
+    ] {
+        held.other_anemo = Some(other);
+        let screen = draw(&held, 80, 45);
+        assert_shows(&screen, &[words]);
+        assert!(!screen.contains("--restore"));
+    }
+    let mut stuck = with_control(app(), vec![(0, FanControl::NotBack)], None);
+    let mut unlock = app();
+    unlock.set_control(Ok(ControlStatus { fans: vec![], guard: None, unlock_not_back: true }), false);
+    for app in [&mut stuck, &mut unlock] {
+        app.daemon = true;
+        app.help = true;
+        let screen = draw(app, 80, 45);
+        assert_shows(&screen, &["did not go back · restart the Mac if it stays", "the anemo daemon hands it back"]);
+        assert!(!screen.contains("--restore"), "{screen}");
+    }
+    stuck.page = Page::Curve;
+    stuck.help = false;
+    assert_shows(&draw(&stuck, 140, 45), &["NOT BACK: restart the Mac"]);
 }

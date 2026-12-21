@@ -30,7 +30,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::lease;
 
-const SOCKET: &str = "control.sock";
+pub const SOCKET: &str = "control.sock";
 const REQUEST: &str = "aside 1";
 const ANSWER: &str = "aside";
 const REFUSAL: &str = "no: ";

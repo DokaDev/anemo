@@ -42,7 +42,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) -> Rect {
         .collect();
     lines.push(Line::raw(""));
     lines.push(Line::styled(stale_note(), theme.dim()));
-    lines.push(Line::styled(RESTORE_NOTE, theme.dim()));
+    lines.push(Line::styled(if app.daemon { DAEMON_NOTE } else { RESTORE_NOTE }, theme.dim()));
     let width = 60.min(area.width);
     let height = (lines.len() as u16 + 2).min(area.height);
     let popup = Rect { x: area.x + (area.width - width) / 2, y: area.y + (area.height - height) / 2, width, height };
@@ -53,6 +53,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) -> Rect {
 
 /// What to do when anemo could not hand a fan back.
 pub(crate) const RESTORE_NOTE: &str = " killed while holding a fan? anemo --restore";
+/// The same, where the daemon does it.
+pub(crate) const DAEMON_NOTE: &str = " a killed anemo's fan? the anemo daemon hands it back";
 
 /// What a `~` after a value means.
 pub(crate) fn stale_note() -> String {

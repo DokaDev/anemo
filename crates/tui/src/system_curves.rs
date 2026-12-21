@@ -69,27 +69,11 @@ impl Place {
     }
 
     fn text(&self) -> io::Result<Option<String>> {
-        let path = self.file();
-        let missing = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
         match self.check_folders() {
-            Err(e) if missing(&e) => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             checked => checked?,
         }
-        let file = match OpenOptions::new().read(true).custom_flags(OPEN_FLAGS).open(&path) {
-            Ok(file) => file,
-            Err(e) if missing(&e) => return Ok(None),
-            Err(e) => return Err(named(&path, e)),
-        };
-        let meta = file.metadata().map_err(|e| named(&path, e))?;
-        self.check(&path, meta.is_file(), &meta)?;
-        let mut bytes = Vec::new();
-        // One byte more than fits tells a file that grew since from one that is full.
-        file.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| named(&path, e))?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err(io::Error::other(format!("{} is too large for curves", path.display())));
-        }
-        let text = String::from_utf8(bytes).map_err(|_| io::Error::other(format!("{} is not text", path.display())))?;
-        Ok(Some(text))
+        read_trusted(&self.file(), self.owner)
     }
 
     /// Writes the curves in place of the file, whole or not at all, making its folder when that
@@ -107,29 +91,52 @@ impl Place {
         config::write_file(&self.file(), &text).map_err(|e| named(&self.file(), e))
     }
 
-    /// Checks the folder of the file and every one above it, down from `top`.
     fn check_folders(&self) -> io::Result<()> {
-        let mut folders: Vec<&Path> = self.dir.ancestors().take_while(|dir| dir.starts_with(&self.top)).collect();
-        folders.reverse();
-        for dir in folders {
-            let meta = fs::symlink_metadata(dir).map_err(|e| named(dir, e))?;
-            self.check(dir, meta.is_dir(), &meta)?;
-        }
-        Ok(())
+        check_folders(&self.top, &self.dir, self.owner)
     }
+}
 
-    fn check(&self, path: &Path, right_kind: bool, meta: &Metadata) -> io::Result<()> {
-        let wrong = if !right_kind {
-            "is a link or something else than it should be"
-        } else if meta.uid() != self.owner {
-            "does not belong to root"
-        } else if meta.mode() & OTHERS_WRITE != 0 {
-            "can be written by others than root"
-        } else {
-            return Ok(());
-        };
-        Err(io::Error::other(format!("{} {wrong}", path.display())))
+/// Checks `dir` and every folder above it, down from `top`.
+pub fn check_folders(top: &Path, dir: &Path, owner: u32) -> io::Result<()> {
+    let mut folders: Vec<&Path> = dir.ancestors().take_while(|dir| dir.starts_with(top)).collect();
+    folders.reverse();
+    for dir in folders {
+        let meta = fs::symlink_metadata(dir).map_err(|e| named(dir, e))?;
+        check(dir, meta.is_dir(), &meta, owner)?;
     }
+    Ok(())
+}
+
+/// The text of a file that is `owner`'s alone, `None` when there is none. Its folder is not looked
+/// at.
+pub fn read_trusted(path: &Path, owner: u32) -> io::Result<Option<String>> {
+    let file = match OpenOptions::new().read(true).custom_flags(OPEN_FLAGS).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(named(path, e)),
+    };
+    let meta = file.metadata().map_err(|e| named(path, e))?;
+    check(path, meta.is_file(), &meta, owner)?;
+    let mut bytes = Vec::new();
+    // One byte more than fits tells a file that grew since from one that is full.
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| named(path, e))?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(io::Error::other(format!("{} is too large for curves", path.display())));
+    }
+    String::from_utf8(bytes).map(Some).map_err(|_| io::Error::other(format!("{} is not text", path.display())))
+}
+
+fn check(path: &Path, right_kind: bool, meta: &Metadata, owner: u32) -> io::Result<()> {
+    let wrong = if !right_kind {
+        "is a link or something else than it should be"
+    } else if meta.uid() != owner {
+        "does not belong to root"
+    } else if meta.mode() & OTHERS_WRITE != 0 {
+        "can be written by others than root"
+    } else {
+        return Ok(());
+    };
+    Err(io::Error::other(format!("{} {wrong}", path.display())))
 }
 
 /// The same error, saying of what.
