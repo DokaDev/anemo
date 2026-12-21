@@ -119,7 +119,7 @@ fn main() -> ExitCode {
         say("it draws a full-screen view, and its output is not a terminal");
         return ExitCode::from(2);
     }
-    let mut sampler = match AppleSmc::open().and_then(Sampler::discover) {
+    let sampler = match AppleSmc::open().and_then(Sampler::discover) {
         Ok(sampler) => sampler,
         Err(e) => {
             say(describe(&e));
@@ -132,10 +132,48 @@ fn main() -> ExitCode {
         Ok(allowed) => allowed,
         Err(step) => return ask_or_say(step, "controlling the fans", &args),
     };
-    let boot = if allowed.is_ok() { system::boot_session() } else { None };
+    let mac = Mac {
+        lease_dir: lease::DIR.into(),
+        lease_owner: lease::OWNER,
+        boot: if allowed.is_ok() { system::boot_session() } else { None },
+        place: Place::system(),
+        curves,
+        machine: Machine::detect,
+        other_app: || system::running(OTHER_FAN_APP) == Some(true),
+        installed: || Places::system().installed(),
+    };
+    on_screen(sampler, allowed, opts, screen, mac)
+}
+
+/// What the screen uses of the Mac besides its SMC.
+struct Mac {
+    lease_dir: PathBuf,
+    lease_owner: u32,
+    boot: Option<String>,
+    /// Where the daemon's curves are.
+    place: Place,
+    /// The user's curves file.
+    curves: Option<PathBuf>,
+    machine: fn() -> Machine,
+    /// Whether another fan app runs.
+    other_app: fn() -> bool,
+    /// The daemon installed, and its version when that reads.
+    installed: fn() -> Option<Option<String>>,
+}
+
+/// From an SMC that is open to the end of the screen, with the fans handed back.
+fn on_screen<S: SmcIo + Send + 'static>(
+    mut sampler: Sampler<S>,
+    allowed: Result<(), ReadOnly>,
+    opts: cli::Opts,
+    screen: Screen,
+    mac: Mac,
+) -> ExitCode {
+    let Mac { lease_dir, lease_owner, boot, place, curves, machine, other_app, installed } = mac;
+    let has_fans = !sampler.read_fans().is_empty();
     // The daemon steps aside for as long as this is kept: until the fans are handed back below, or
     // until this process is gone, however it ends.
-    let link = Arc::new(Link::new(Path::new(lease::DIR), lease::OWNER));
+    let link = Arc::new(Link::new(&lease_dir, lease_owner));
     if allowed.is_ok()
         && has_fans
         && let Some(why) = link.ask(ASIDE_WITHIN, || {
@@ -145,16 +183,13 @@ fn main() -> ExitCode {
     {
         say(format!("the daemon does not step aside: {why}"));
     }
-    let place = Place::system();
-    let take = move |smc: &AppleSmc, found: fn()| {
-        Lease::take(smc, Path::new(lease::DIR), lease::OWNER, boot.clone(), |_| found())
-    };
+    let take = move |smc: &S, found: fn()| Lease::take(smc, &lease_dir, lease_owner, boot.clone(), |_| found());
     let (first, control, lease) = start(&mut sampler, allowed, |smc| {
         take(smc, || say("handing back the fans a killed anemo left held, which can take a few seconds…"))
     });
     let busy = matches!(control, Err(ReadOnly::OtherAnemo));
-    let other_app = system::running(OTHER_FAN_APP) == Some(true);
-    let mut app = App::new(Machine::detect(), opts.interval, Theme::new(screen.depth()));
+    let other_app = other_app();
+    let mut app = App::new(machine(), opts.interval, Theme::new(screen.depth()));
     if screen.no_color {
         crossterm::style::force_color_output(false);
     }
@@ -163,7 +198,7 @@ fn main() -> ExitCode {
     let files = CurveFiles { own: curves.as_deref(), daemon: &place };
     let edits = Edits::open(&mut app, files);
     app.on_snapshot(first, 0);
-    let installed = Places::system().installed();
+    let installed = installed();
     app.daemon = installed.is_some();
     app.notice = app.notice.take().or(other_version(installed, env!("CARGO_PKG_VERSION")));
     let has_daemon = app.daemon;
