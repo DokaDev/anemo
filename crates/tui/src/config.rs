@@ -111,7 +111,7 @@ pub fn save(path: &Path, curves: &Curves) -> io::Result<()> {
     }
 }
 
-fn parse(text: &str) -> Result<Curves, String> {
+pub fn parse(text: &str) -> Result<Curves, String> {
     let file: File = toml::from_str(text).map_err(|e| e.message().to_owned())?;
     let mut curves = Curves::default();
     for (key, fan) in file.fans {
@@ -127,7 +127,7 @@ fn parse(text: &str) -> Result<Curves, String> {
     Ok(curves)
 }
 
-fn render(curves: &Curves) -> String {
+pub fn render(curves: &Curves) -> String {
     let fans = curves
         .fans
         .iter()
