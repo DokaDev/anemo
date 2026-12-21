@@ -276,7 +276,7 @@ fn who_else_runs_goes_by_the_processes_and_by_what_the_daemon_says() {
 fn a_daemon_of_another_version_is_told_of_with_what_to_run() {
     assert_eq!(other_version(None, "2.0.0"), None);
     assert_eq!(other_version(Some(Some("2.0.0".into())), "2.0.0"), None);
-    for installed in [Some("1.0.0".into()), Some("3.0.0".into()), None] {
+    for installed in [Some("1.0.0".into()), Some("3.0.0".into()), Some("2.0.0-test.1".into()), None] {
         assert!(other_version(Some(installed), "2.0.0").unwrap().contains("anemo daemon install"));
     }
 }
