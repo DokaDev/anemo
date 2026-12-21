@@ -24,6 +24,7 @@ toml.workspace = true
 
 [dev-dependencies]
 anemo-core = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
