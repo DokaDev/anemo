@@ -631,7 +631,7 @@ fn fans_that_stop_let_the_screen_rest() {
 }
 
 #[test]
-fn only_the_overview_in_view_draws_the_fans_turning() {
+fn every_page_draws_the_fans_turning() {
     let mut app = app();
     app.advance_spin(Instant::now());
     draw(&app, 140, 45);
@@ -639,11 +639,245 @@ fn only_the_overview_in_view_draws_the_fans_turning() {
     for page in ['2', '3'] {
         press(&mut app, KeyCode::Char(page));
         draw(&app, 140, 45);
-        assert!(!app.spin_drawn(), "page {page}");
+        assert!(app.spin_drawn(), "page {page}");
+    }
+}
+
+/// The rows of the screen the strip draws in, below the header, as text.
+fn strip_lines(screen: &str) -> Vec<&str> {
+    screen.lines().skip(1).take_while(|l| l.contains(" Fan ") && !l.contains('╭')).map(str::trim_end).collect()
+}
+
+#[test]
+fn the_sensors_and_curve_pages_open_with_a_line_for_each_fan() {
+    let mut app = with_control(app(), vec![(0, FanControl::System), (1, FanControl::System)], None);
+    app.advance_spin(Instant::now());
+    for page in ['2', '3'] {
+        press(&mut app, KeyCode::Char(page));
+        for (w, h) in [(80, 24), (140, 45)] {
+            let screen = draw(&app, w, h);
+            // Fan 1 starts half a blade on, not yet an eighth of a turn.
+            assert_eq!(
+                strip_lines(&screen),
+                [" ⣷ Fan 0  1,349 rpm   Mac", " ⣷ Fan 1  1,495 rpm   Mac"],
+                "page {page} at {w}×{h}\n{screen}"
+            );
+        }
     }
     press(&mut app, KeyCode::Char('1'));
-    draw(&app, 140, 45);
-    assert!(app.spin_drawn());
+    assert_eq!(strip_lines(&draw(&app, 140, 45)), [""; 0]);
+}
+
+#[test]
+fn the_strip_says_how_each_fan_runs_as_the_overview_does() {
+    let theme = Theme::new(Depth::TrueColor);
+    let held = FanControl::Held { target: 2000.0 };
+    let following = FanControl::Following { target: 2000.0 };
+    for (manual, control, words, style) in [
+        (true, held, " Fixed", theme.badge()),
+        (true, following, " Curve", theme.badge()),
+        (false, FanControl::System, " Mac", theme.badge()),
+        (false, FanControl::Taking { target: 2000.0 }, " Fixed  taking…", theme.manual()),
+        (false, following, " Curve  taking…", theme.manual()),
+        (true, FanControl::System, "another app holds it", theme.manual()),
+        (true, FanControl::Failed(ControlError::Busy), "another app holds it", theme.manual()),
+        (false, FanControl::NotBack, "NOT BACK", theme.error()),
+        (false, FanControl::Failed(ControlError::Busy), " Mac  · not held", theme.badge()),
+    ] {
+        let smc = FakeSmc::m3_pro();
+        smc.set_u8("F0Md", u8::from(manual));
+        let mut app = with_control(app_from(smc, &[Duration::ZERO]), vec![(0, control)], None);
+        assert_shows(&draw(&app, 140, 45), &[words.split("  ").last().unwrap()]);
+        for page in ['2', '3'] {
+            press(&mut app, KeyCode::Char(page));
+            let buffer = draw_buffer(&app, 80, 24);
+            let screen = text(&buffer);
+            assert_eq!(strip_lines(&screen)[0], format!(" ⣷ Fan 0  1,349 rpm  {words}"), "{control:?}\n{screen}");
+            let cell = buffer.cell((22, 1)).unwrap();
+            assert_eq!((Some(cell.fg), cell.bg), (style.fg, style.bg.unwrap_or(Color::Reset)), "{control:?}");
+            if words.ends_with("not held") {
+                assert_eq!(Some(buffer.cell((29, 1)).unwrap().fg), theme.error().fg);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_strip_turns_with_its_fans_and_nothing_else_moves() {
+    let mut app = app();
+    let t0 = Instant::now();
+    app.advance_spin(t0);
+    for (i, page) in (0u32..).zip(['2', '3']) {
+        press(&mut app, KeyCode::Char(page));
+        let before = draw(&app, 80, 24);
+        assert_eq!(app.spin_area(), Some(Rect::new(1, 1, 1, 2)), "page {page}");
+        for step in 1..=20 {
+            app.advance_spin(t0 + FRAME * (i * 20 + step));
+        }
+        let after = draw(&app, 80, 24);
+        assert_ne!(strip_lines(&before), strip_lines(&after), "page {page}");
+        let still = |s: &str| {
+            s.lines()
+                .enumerate()
+                .map(|(r, l)| if r == 1 || r == 2 { l.chars().skip(2).collect() } else { l.to_owned() })
+                .collect::<Vec<String>>()
+        };
+        assert_eq!(still(&before), still(&after), "page {page}");
+    }
+}
+
+#[test]
+fn a_stopped_fan_is_still_in_the_strip_and_asks_for_no_frames() {
+    let smc = FakeSmc::m3_pro();
+    smc.set_flt("F0Ac", 0.0);
+    let mut one = app_from(smc, &[Duration::ZERO]);
+    let smc = FakeSmc::m3_pro();
+    smc.set_flt("F0Ac", 0.0);
+    smc.set_flt("F1Ac", 0.0);
+    let mut none = app_from(smc, &[Duration::ZERO]);
+    let t0 = Instant::now();
+    for page in ['2', '3'] {
+        for app in [&mut one, &mut none] {
+            press(app, KeyCode::Char(page));
+            app.advance_spin(t0);
+        }
+        let before = (draw(&one, 80, 24), draw(&none, 80, 24));
+        // Only fan 1 turns; then neither.
+        assert_eq!(one.spin_area(), Some(Rect::new(1, 2, 1, 1)));
+        assert!(!none.spin_drawn(), "a still screen is drawn again every frame");
+        for app in [&mut one, &mut none] {
+            for step in 1..=20 {
+                app.advance_spin(t0 + FRAME * step);
+            }
+        }
+        let after = (draw(&one, 80, 24), draw(&none, 80, 24));
+        assert_eq!(strip_lines(&before.0)[0], strip_lines(&after.0)[0]);
+        assert_eq!(before.1, after.1);
+    }
+}
+
+#[test]
+fn the_strip_gives_way_to_a_page_that_needs_its_rows() {
+    let mut app = app();
+    app.advance_spin(Instant::now());
+    // The header, the strip's two lines, the page's rows and the status line.
+    for (page, fewest) in [('2', 16), ('3', 22)] {
+        press(&mut app, KeyCode::Char(page));
+        let screen = draw(&app, 80, fewest);
+        assert_eq!(strip_lines(&screen).len(), 2, "{screen}");
+        assert!(app.spin_drawn());
+        let screen = draw(&app, 80, fewest - 1);
+        assert!(strip_lines(&screen).is_empty(), "{screen}");
+        assert!(screen.lines().nth(1).unwrap().starts_with('╭'), "{screen}");
+        assert!(!app.spin_drawn(), "a hidden strip asks for frames");
+    }
+}
+
+#[test]
+fn without_fans_there_is_no_strip() {
+    let smc = FakeSmc::m3_pro();
+    smc.remove("F0Ac");
+    smc.remove("F1Ac");
+    let mut app = app_from(smc, &[Duration::ZERO]);
+    assert!(app.snapshot().unwrap().fans.is_empty());
+    app.advance_spin(Instant::now());
+    press(&mut app, KeyCode::Char('2'));
+    let screen = draw(&app, 80, 24);
+    assert!(screen.lines().nth(1).unwrap().starts_with("╭ Sensors"), "{screen}");
+    assert!(!app.spin_drawn());
+    press(&mut app, KeyCode::Char('3'));
+    let screen = draw(&app, 80, 24);
+    assert!(screen.lines().nth(1).unwrap().starts_with("the SMC reports no fans"), "{screen}");
+    assert!(!app.spin_drawn());
+}
+
+#[test]
+fn the_strip_has_nothing_for_the_mouse() {
+    let mut app = with_control(app(), vec![(0, FanControl::System), (1, FanControl::System)], None);
+    for page in ['2', '3'] {
+        // From the overview, whose bars and words must not linger.
+        press(&mut app, KeyCode::Char('1'));
+        draw(&app, 80, 24);
+        assert!(!app.sliders().is_empty() && !app.choices().is_empty());
+        press(&mut app, KeyCode::Char(page));
+        assert_eq!(strip_lines(&draw(&app, 80, 24)).len(), 2);
+        assert!(app.sliders().is_empty() && app.choices().is_empty(), "page {page}");
+        for (x, y) in (1..3).flat_map(|y| (0..80).map(move |x| (x, y))) {
+            assert_eq!(app.on_mouse(down(x, y)), None);
+            assert_eq!(app.on_mouse(up(x, y)), None);
+        }
+        assert_eq!((app.selected, app.together), (0, false));
+    }
+}
+
+#[test]
+fn a_narrow_strip_drops_the_speeds_then_goes_but_never_cuts_how_a_fan_runs() {
+    let mut app = with_control(app(), vec![(0, FanControl::Failed(ControlError::Busy)), (1, FanControl::System)], None);
+    app.advance_spin(Instant::now());
+    for page in ['2', '3'] {
+        press(&mut app, KeyCode::Char(page));
+        assert_eq!(strip_lines(&draw(&app, 37, 24))[0], " ⣷ Fan 0  1,349 rpm   Mac  · not held");
+        for width in [36, 25] {
+            assert_eq!(strip_lines(&draw(&app, width, 24)), [" ⣷ Fan 0  Mac  · not held", " ⣷ Fan 1  Mac"]);
+        }
+        assert!(strip_lines(&draw(&app, 24, 24)).is_empty());
+        assert!(!app.spin_drawn());
+    }
+}
+
+#[test]
+fn the_fullest_curve_page_is_whole_under_the_strip() {
+    let mut app = with_control(app(), vec![(0, FanControl::System)], None);
+    press(&mut app, KeyCode::Char('3'));
+    let points = (0..8).map(|i| anemo_core::curve::Point::new(40.0 + f64::from(i) * 9.0, f64::from(i) / 7.0)).collect();
+    app.curves.fan_mut(0).curve = anemo_core::curve::Curve::new(points).unwrap();
+    app.curves.fan_mut(0).follow = true;
+    app.curves_problem = Some("curves.toml: not read".into());
+    // On 80×24, and at the least height the strip shows at.
+    for height in [24, 22] {
+        let screen = draw(&app, 80, height);
+        assert_eq!(strip_lines(&screen).len(), 2, "{screen}");
+        assert_shows(
+            &screen,
+            &[
+                " 1,350–5,349 rpm",
+                " curves file not used: see below",
+                " not following · Enter follows it",
+                " followed as anemo starts",
+                " now 87.8°",
+                "(hottest CPU/GPU, 5 s average)",
+                "   #     °C   place      rpm",
+                "▸ 1     40      0%    1,350",
+                "   8    103    100%    5,349",
+                " Fan 0 curve ",
+                "110°",
+                " curves.toml: not read",
+            ],
+        );
+        // The panels close below their last line.
+        assert!(screen.lines().nth(usize::from(height) - 2).unwrap().ends_with('╯'), "{screen}");
+    }
+}
+
+#[test]
+fn the_sensors_scroll_to_the_last_one_under_the_strip() {
+    let mut app = app();
+    press(&mut app, KeyCode::Char('2'));
+    draw(&app, 40, 16);
+    press(&mut app, KeyCode::Char('G'));
+    let screen = draw(&app, 40, 16);
+    assert_eq!(strip_lines(&screen).len(), 2, "{screen}");
+    assert_shows(&screen, &["TaXX"]);
+}
+
+#[test]
+fn the_strip_turns_without_a_nerd_font_and_shows_its_mode_icon_with_one() {
+    let mut app = app();
+    press(&mut app, KeyCode::Char('2'));
+    app.icons = Icons::NONE;
+    assert_eq!(strip_lines(&draw(&app, 80, 24))[0], " ⣷ Fan 0  1,349 rpm   Mac");
+    app.icons = Icons::NERD;
+    assert_eq!(strip_lines(&draw(&app, 80, 24))[0], " ⣷ Fan 0  1,349 rpm   \u{F0035} Mac");
 }
 
 #[test]

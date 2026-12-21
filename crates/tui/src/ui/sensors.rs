@@ -38,6 +38,9 @@ const GAP: usize = 3;
 const BARS: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 const BAR_COOL: f64 = 20.0;
 const BAR_HOT: f64 = 100.0;
+/// The fewest rows the page keeps under the fan strip: the border and ten lines, so `^d`, which
+/// moves by ten, passes over none.
+pub(super) const ROWS: u16 = 2 + 10;
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
     let theme = &app.theme;

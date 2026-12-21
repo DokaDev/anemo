@@ -139,12 +139,7 @@ fn fan_lines(
     let shown = app.shown(fan);
     let mut second = vec![Span::raw(" ".repeat(NAME_W))];
     let words = mode_words(&mut second, Some(shown), icons, theme);
-    // Why anemo did not get it, in short; the status line says it in full. (Another app's fan
-    // says so instead of the modes.)
-    let failure = match control {
-        Some(FanControl::Failed(_)) if shown != Shown::OtherApp => Some((" · not held".to_owned(), theme.error())),
-        _ => None,
-    };
+    let failure = failure(control, shown, theme);
     let target = match shown {
         Shown::In(_, Some(t)) => Some(format!(" → {}", format::rpm(t))),
         _ => None,
@@ -152,6 +147,26 @@ fn fan_lines(
     let range = fan.min.zip(fan.max).map(|(min, max)| format!(" · {}–{}", format::rpm(min), format::rpm(max)));
     after_words(&mut second, width, matches!(shown, Shown::Going(_)), failure, target, range, theme);
     ([Line::from(first), Line::from(second)], words)
+}
+
+/// Why anemo did not get a fan, in short; the status line says it in full. (Another app's fan says
+/// so instead of the modes.)
+fn failure(control: Option<FanControl>, shown: Shown, theme: &Theme) -> Option<(String, Style)> {
+    match control {
+        Some(FanControl::Failed(_)) if shown != Shown::OtherApp => Some((" · not held".to_owned(), theme.error())),
+        _ => None,
+    }
+}
+
+/// How a fan runs, as its line shows it but without the modes to pick: the lit one, and why it is
+/// not anemo's or that it is on its way.
+pub(super) fn mode_now(fan: &FanReading, app: &App) -> Vec<Span<'static>> {
+    let (theme, icons) = (&app.theme, app.icons);
+    let shown = app.shown(fan);
+    let going = matches!(shown, Shown::Going(_));
+    let state = no_mode(shown, icons, theme).or_else(|| shown.mode().map(|m| lit_word(m, going, icons, theme)));
+    let note = failure(app.fan_control(fan.index), shown, theme).or_else(|| going.then(|| taking(theme)));
+    state.into_iter().chain(note.map(|(n, style)| Span::styled(n, style))).collect()
 }
 
 /// The fans together: a gauge over the range they share, filled to their average speed, the
@@ -197,38 +212,50 @@ pub(crate) type Word = (Mode, usize, usize);
 /// and the one it is on its way to in the manual colour, none when `shown` is `None`; for a fan
 /// another app holds, or one that did not go back, that instead. Says where each word went.
 fn mode_words(line: &mut Vec<Span<'static>>, shown: Option<Shown>, icons: Icons, theme: &Theme) -> Vec<Word> {
-    match shown {
-        Some(Shown::OtherApp) => {
-            line.push(Span::styled("another app holds it", theme.manual()));
-            return Vec::new();
-        }
-        Some(Shown::NotBack) => {
-            line.push(Span::styled(format!("{}NOT BACK", icons.alert()), theme.error()));
-            return Vec::new();
-        }
-        _ => {}
+    if let Some(instead) = shown.and_then(|s| no_mode(s, icons, theme)) {
+        line.push(instead);
+        return Vec::new();
     }
     let lit = shown.and_then(Shown::mode);
     let going = matches!(shown, Some(Shown::Going(_)));
     let mut x: usize = line.iter().map(Span::width).sum();
     let mut words = Vec::new();
     for mode in Mode::ALL {
-        let icon = match mode {
-            Mode::Mac => icons.machine(),
-            Mode::Fixed => icons.held(),
-            Mode::Curve => icons.curve(),
+        let word = if lit == Some(mode) {
+            lit_word(mode, going, icons, theme)
+        } else {
+            Span::styled(format!(" {} ", mode.label()), theme.dim())
         };
-        let (text, style) = match lit {
-            Some(m) if m == mode && going => (format!(" {icon}{} ", mode.label()), theme.manual()),
-            Some(m) if m == mode => (format!(" {icon}{} ", mode.label()), theme.badge()),
-            _ => (format!(" {} ", mode.label()), theme.dim()),
-        };
-        let w = Line::raw(text.as_str()).width();
+        let w = word.width();
         words.push((mode, x, w));
         x += w;
-        line.push(Span::styled(text, style));
+        line.push(word);
     }
     words
+}
+
+/// What stands in place of the modes: another app holds the fan, or it did not go back.
+fn no_mode(shown: Shown, icons: Icons, theme: &Theme) -> Option<Span<'static>> {
+    match shown {
+        Shown::OtherApp => Some(Span::styled("another app holds it", theme.manual())),
+        Shown::NotBack => Some(Span::styled(format!("{}NOT BACK", icons.alert()), theme.error())),
+        Shown::In(..) | Shown::Going(_) => None,
+    }
+}
+
+/// The word of the mode a fan runs in, or is on its way to, with its icon.
+fn lit_word(mode: Mode, going: bool, icons: Icons, theme: &Theme) -> Span<'static> {
+    let icon = match mode {
+        Mode::Mac => icons.machine(),
+        Mode::Fixed => icons.held(),
+        Mode::Curve => icons.curve(),
+    };
+    Span::styled(format!(" {icon}{} ", mode.label()), if going { theme.manual() } else { theme.badge() })
+}
+
+/// Said of a fan on its way to a mode.
+fn taking(theme: &Theme) -> (String, Style) {
+    (" taking…".to_owned(), theme.manual())
 }
 
 /// After the mode words, whole parts by priority: why it is not anemo's or that it is on its way,
@@ -242,7 +269,7 @@ fn after_words(
     range: Option<String>,
     theme: &Theme,
 ) {
-    let going = going.then(|| (" taking…".to_owned(), theme.manual()));
+    let going = going.then(|| taking(theme));
     let note = failure.or(going);
     let mut room = width.saturating_sub(line.iter().map(Span::width).sum());
     let mut keep = |w: usize| {

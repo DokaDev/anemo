@@ -4,7 +4,7 @@
 //! what anemo does with the fan and the points as figures. The keys are on the status line.
 
 use anemo_core::control::FanControl;
-use anemo_core::curve::{HIGHEST, LOWEST};
+use anemo_core::curve::{HIGHEST, LOWEST, MAX_POINTS};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -19,6 +19,10 @@ use crate::theme::{PINK, PURPLE, YELLOW};
 
 /// The side panel's width.
 const SIDE: u16 = 38;
+/// The rows the side panel takes at its fullest: the border, eight lines above the points (the
+/// range, the curves file, the state, followed at start, now and its note, a blank, the heading)
+/// and every point.
+pub(super) const ROWS: u16 = 2 + 8 + MAX_POINTS as u16;
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let theme = &app.theme;

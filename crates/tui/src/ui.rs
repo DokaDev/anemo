@@ -10,7 +10,8 @@
 //! ╰───────────────────────────╯╰─────────────────────────────────────────────────╯
 //! ```
 //!
-//! The sensors page is one panel: every sensor, by group, coloured by heat; it scrolls.
+//! The sensors page is one panel: every sensor, by group, coloured by heat; it scrolls. Above it,
+//! and above the curve page, a line for each fan (`strip`) when there is room.
 
 mod chart;
 mod curve;
@@ -18,6 +19,7 @@ mod fan_art;
 mod fans;
 pub(crate) mod help;
 mod sensors;
+mod strip;
 mod temps;
 #[cfg(test)]
 mod tests;
@@ -39,7 +41,7 @@ use crate::theme::Theme;
 const LEFT: u16 = 46;
 
 pub fn render(frame: &mut Frame, app: &App) {
-    // The fans panel says where it draws fans that turn, and where its bars are.
+    // The fans panel or the strip says where it draws fans that turn; the panel, where its bars are.
     app.set_spin_area(None);
     app.set_sliders(Vec::new());
     app.set_choices(Vec::new());
@@ -51,11 +53,13 @@ pub fn render(frame: &mut Frame, app: &App) {
         (Some(snapshot), Page::Overview) => render_overview(frame, body, app, snapshot),
         (Some(snapshot), Page::Sensors) => {
             let [page, status] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(body);
+            let page = strip::render(frame, page, app, snapshot, sensors::ROWS);
             sensors::render(frame, page, app, snapshot);
             render_status(frame, status, app);
         }
-        (Some(_), Page::Curve) => {
+        (Some(snapshot), Page::Curve) => {
             let [page, status] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(body);
+            let page = strip::render(frame, page, app, snapshot, curve::ROWS);
             curve::render(frame, page, app);
             render_status(frame, status, app);
         }
