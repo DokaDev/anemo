@@ -149,7 +149,7 @@ impl Mac {
         (done.err().unwrap_or_default(), said.join("\n"))
     }
 
-    fn back(&self) -> Result<&'static str, String> {
+    fn back(&self) -> Result<Back, String> {
         hand_back(&self.places, Some("boot".into()), || Ok(self.smc.borrow().clone()))
     }
 
@@ -614,4 +614,27 @@ fn when_launchd_does_not_say_the_daemon_is_taken_to_be_there_and_its_socket_tell
     mac.does_not_stop.set(false);
     assert_eq!(mac.uninstall(&smc()).0, Vec::<String>::new());
     assert!(!mac.places.folder().exists());
+}
+
+#[test]
+fn a_daemon_that_may_be_there_still_with_the_fans_is_not_taken_for_an_anemo() {
+    let mac = Mac::new("maybe");
+    mac.install("1.0.0").unwrap();
+    // launchd says nothing and stops nothing, and the socket is gone; the daemon has the fans.
+    mac.does_not_say.set(true);
+    mac.does_not_stop.set(true);
+    mac.runs.take();
+    let mut lease = mac.acquire().unwrap();
+    lease.mark().unwrap();
+    let (wrong, _) = mac.uninstall(&smc());
+    assert!(
+        wrong[0].contains("not certain that the daemon ended") && wrong[0].contains("restart the Mac"),
+        "{wrong:?}"
+    );
+    assert!(wrong[1].contains("anemo daemon uninstall"), "{wrong:?}");
+    assert!(!mac.places.plist.exists() && mac.places.anemo.exists(), "the rest is kept");
+    // Stopped for certain, whoever has the fans is an anemo with a screen.
+    mac.does_not_stop.set(false);
+    assert_eq!(mac.uninstall(&smc()).0, Vec::<String>::new());
+    drop(lease);
 }

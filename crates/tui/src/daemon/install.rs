@@ -229,7 +229,7 @@ pub fn install(
     launchd: &impl Launchd,
     (source, version): (&Path, &str),
     own: &Curves,
-    back: impl FnOnce() -> Result<&'static str, String>,
+    back: impl FnOnce() -> Result<Back, String>,
     say: &mut dyn FnMut(String),
 ) -> Result<(), String> {
     // All that can be found wrong is, before anything is changed.
@@ -275,7 +275,7 @@ pub fn install(
     };
     if let Err(why) = replace() {
         return Err(match back() {
-            Ok(words) => format!("{why} · {words}"),
+            Ok(back) => format!("{why} · {}", back.words()),
             Err(held) => format!("{why} · {held}"),
         });
     }
@@ -316,18 +316,19 @@ fn wait(within: Duration, mut done: impl FnMut() -> bool) -> Option<()> {
 
 /// Has launchd stop the daemon and forget it, and waits for that. When launchd does not say whether
 /// it has it, the daemon's socket tells: it answers for as long as the process is there, one that
-/// hangs too.
-fn stop(places: &Places, launchd: &impl Launchd) -> Result<(), String> {
+/// hangs too. Whether it is certain: launchd stopped it, or says that it does not have it.
+fn stop(places: &Places, launchd: &impl Launchd) -> Result<bool, String> {
     let told = launchd.stop();
     let gone = || match launchd.has_it() {
         Some(has) => !has,
         None => !aside::runs(&places.lease_dir, places.owner),
     };
     // It may say that it could not, and be at it still.
-    wait(places.ends_within, gone).ok_or_else(|| match told {
-        Err(why) => format!("the daemon could not be stopped: {why}"),
-        Ok(()) => "the daemon does not end".into(),
-    })
+    match (wait(places.ends_within, gone), told) {
+        (Some(()), told) => Ok(told.is_ok() || launchd.has_it() == Some(false)),
+        (None, Err(why)) => Err(format!("the daemon could not be stopped: {why}")),
+        (None, Ok(())) => Err("the daemon does not end".into()),
+    }
 }
 
 /// Takes away all that `install` put there, and what the daemon wrote. First the daemon is stopped,
@@ -337,13 +338,17 @@ fn stop(places: &Places, launchd: &impl Launchd) -> Result<(), String> {
 pub fn uninstall(
     places: &Places,
     launchd: &impl Launchd,
-    back: impl FnOnce() -> Result<&'static str, String>,
+    back: impl FnOnce() -> Result<Back, String>,
     say: &mut dyn FnMut(String),
 ) -> Result<(), Vec<String>> {
     let mut wrong = Vec::new();
+    let mut ended = true;
     if launchd.has_it() != Some(false) {
         say("stopping the daemon, which hands the fans back first…".into());
-        wrong.extend(stop(places, launchd).err());
+        match stop(places, launchd) {
+            Ok(certain) => ended = certain,
+            Err(why) => wrong.push(why),
+        }
     }
     // Nothing is removed through a folder that somebody else could have put there. `/var` is a link
     // of the Mac's own: of the lease's folder only itself is looked at.
@@ -368,7 +373,12 @@ pub fn uninstall(
     take_away(&[places.plist.clone(), new_name(&places.plist)], &mut wrong);
     if wrong.is_empty() {
         match back() {
-            Ok(words) => say(words.into()),
+            // Whoever has the fans may be the daemon.
+            Ok(Back::Busy) if !ended => wrong.push(
+                "it is not certain that the daemon ended, and an anemo holds the fans: quit anemo if it is open, else restart the Mac"
+                    .into(),
+            ),
+            Ok(back) => say(back.words().into()),
             Err(why) => wrong.push(why),
         }
     }
@@ -396,25 +406,45 @@ pub fn uninstall(
     if wrong.is_empty() { Ok(()) } else { Err(wrong) }
 }
 
+/// What became of the fans of a daemon that ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Back {
+    /// It had none.
+    NoneHeld,
+    Returned,
+    /// Another anemo has the lease.
+    Busy,
+}
+
+impl Back {
+    fn words(self) -> &'static str {
+        match self {
+            Back::NoneHeld => "no fan is held by the daemon",
+            Back::Returned => "the fans are handed back, and read so",
+            Back::Busy => "an anemo controls the fans, and hands them back as it ends",
+        }
+    }
+}
+
 /// Makes sure that no fan is held any more by a daemon that ended.
 pub fn hand_back<S: SmcIo>(
     places: &Places,
     boot: Option<String>,
     open: impl FnOnce() -> Result<S, SmcError>,
-) -> Result<&'static str, String> {
+) -> Result<Back, String> {
     if !places.lease_dir.join(lease::MARKER).exists() {
-        return Ok("no fan is held by the daemon");
+        return Ok(Back::NoneHeld);
     }
     let still = "a fan may be held still: run anemo --restore, or restart the Mac";
     let smc = open().map_err(|e| format!("{}; {still}", crate::describe(&e)))?;
     match Lease::take(&smc, &places.lease_dir, places.owner, boot, |_| {}) {
-        Ok(taken) if taken.stuck.is_empty() => Ok("the fans are handed back, and read so"),
+        Ok(taken) if taken.stuck.is_empty() => Ok(Back::Returned),
         Ok(taken) => {
             let keys: Vec<String> = taken.stuck.iter().map(|(key, e)| format!("{key} ({e})")).collect();
             Err(format!("{} did not go back; {still}", keys.join(", ")))
         }
         // The marker is its own.
-        Err(Refused::Busy) => Ok("an anemo controls the fans, and hands them back as it ends"),
+        Err(Refused::Busy) => Ok(Back::Busy),
         Err(Refused::Unusable(e)) => Err(format!("{e}; {still}")),
     }
 }
