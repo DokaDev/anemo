@@ -22,6 +22,9 @@
 //!   of the CPU's does, whatever the GPU's say: [`Snapshot::hottest`]), every fan anemo
 //!   owns goes to its maximum and stays there until the user lowers it after it cools (with
 //!   [`BlindPolicy::Release`], when none can be read it goes back to the system instead);
+//! - while `Ftst` is set the system runs no fan, and the firmware keeps one nobody holds at its
+//!   minimum: when the guard acts then, it takes those too, but for another program's, and hands
+//!   them back once it lets go;
 //! - the unlock is written only when the fan's mode reads 3, the firmware holding it; any other
 //!   refusal is not answered with a write to `Ftst`;
 //! - a fan another program takes while anemo waits for it is left to that one, with no write;
@@ -227,6 +230,9 @@ struct Slot {
     min: f64,
     max: f64,
     state: FanControl,
+    /// It was asked for. One that is held without that is so only along with one that was
+    /// ([`Slot::along`]).
+    chosen: bool,
     /// The speed it turned at in the last sample.
     actual: Option<f64>,
     /// When the mode was last written or retried.
@@ -255,6 +261,16 @@ struct Slot {
 }
 
 impl Slot {
+    /// anemo holds it, or is taking it: unlike one that would not go back, it is not on its way out.
+    fn kept(&self) -> bool {
+        self.state.target().is_some()
+    }
+
+    /// Held only along with a fan that was asked for.
+    fn along(&self) -> bool {
+        self.kept() && !self.chosen
+    }
+
     /// anemo handed it back less than [`RECHECK_FOR`] ago.
     fn rechecking(&self, now: Instant) -> bool {
         self.handed_back.is_some_and(|t| now.saturating_duration_since(t) < RECHECK_FOR)
@@ -268,6 +284,11 @@ impl Slot {
         read_u8(smc, self.mode) == Ok(1)
             && read_f32(smc, self.target)
                 .is_ok_and(|t| at(t, 0.0) || at(t, self.min) || self.written.is_some_and(|w| at(t, w)))
+    }
+
+    /// It is not anemo's, for this reason.
+    fn fail(&mut self, why: ControlError) {
+        (self.state, self.curve, self.chosen) = (FanControl::Failed(why), None, false);
     }
 
     fn clamp(&self, rpm: f64) -> f64 {
@@ -361,6 +382,7 @@ impl Controller {
                     min,
                     max,
                     state: FanControl::System,
+                    chosen: false,
                     actual: f.actual,
                     last_try: now,
                     taking_since: now,
@@ -500,6 +522,7 @@ impl Controller {
                 }
             }
         }
+        self.keep_together(smc);
         if !self.owns_any() {
             self.guard = None;
         }
@@ -536,8 +559,7 @@ impl Controller {
                     // While the system took it back, another program took it: that is not anemo's
                     // to hand back, so nothing is written.
                     if !slot.unlocking && read_u8(smc, slot.mode) == Ok(1) && !slot.late_write(smc) {
-                        self.slots[i].state = FanControl::Failed(ControlError::Busy);
-                        self.slots[i].curve = None;
+                        self.slots[i].fail(ControlError::Busy);
                         continue;
                     }
                     self.slots[i].last_try = now;
@@ -593,7 +615,22 @@ impl Controller {
             self.unlocked = true;
             self.ftst_reclaimed = true;
         }
+        self.keep_together(smc);
         self.settle(smc, Some(now));
+    }
+
+    /// Hands back the fans held only along with others, once the guard they were taken for lets
+    /// go, or once anemo has no other: none that was asked for, and none that did not go back.
+    fn keep_together<S: SmcIo>(&mut self, smc: &S) {
+        let others = !self.left.is_empty() || self.slots.iter().any(|s| s.state.owned() && !s.along());
+        if self.guard.is_some() && others {
+            return;
+        }
+        for i in 0..self.slots.len() {
+            if self.slots[i].along() {
+                self.release(smc, i, false);
+            }
+        }
     }
 
     /// The Mac woke from sleep: held fans the system took back wait [`RETAKE_EVERY`] from now
@@ -652,13 +689,13 @@ impl Controller {
         let slot = &mut self.slots[i];
         // While the guard acts, fans stay at their maximum.
         let rpm = if self.guard.is_some() { slot.max.floor() } else { slot.clamp(rpm) };
+        slot.chosen = slot.state != FanControl::NotBack;
         match slot.state {
             FanControl::Held { .. } | FanControl::Following { .. } => self.hold_at(smc, i, rpm),
             FanControl::Taking { .. } => slot.state = FanControl::Taking { target: rpm },
             FanControl::NotBack => {}
             FanControl::System | FanControl::Failed(_) if self.hottest.is_none() => {
-                slot.state = FanControl::Failed(ControlError::Blind);
-                slot.curve = None;
+                slot.fail(ControlError::Blind);
             }
             FanControl::System | FanControl::Failed(_) => {
                 slot.retakes.clear();
@@ -675,7 +712,7 @@ impl Controller {
         // another program's.
         let just_back = slot.rechecking(now) && slot.late_write(smc);
         if check_owner && !just_back && read_u8(smc, slot.mode) == Ok(1) {
-            slot.state = FanControl::Failed(ControlError::Busy);
+            slot.fail(ControlError::Busy);
             return;
         }
         // anemo's from here: whatever happens next, it is handed back.
@@ -698,7 +735,7 @@ impl Controller {
         // when the unlock was dropped (a sleep, another app).
         let held = read_u8(smc, self.slots[i].mode) == Ok(3);
         // An unlock made for another fan serves this one too.
-        let unlocked = self.ftst.is_some_and(|info| read_u8(smc, (FTST, info)) == Ok(1));
+        let unlocked = self.unlock_on(smc);
         let slot = &mut self.slots[i];
         if held && !slot.unlocking {
             slot.unlocking = true;
@@ -735,6 +772,11 @@ impl Controller {
         }
         slot.retakes.push(now);
         self.take(smc, i, target, now, false);
+    }
+
+    /// Whether `Ftst` is set, by anemo or by another program.
+    fn unlock_on<S: SmcIo>(&self, smc: &S) -> bool {
+        self.ftst.is_some_and(|info| read_u8(smc, (FTST, info)) == Ok(1))
     }
 
     /// Makes sure `Ftst` reads 1. When it already does, someone (anemo, or another program)
@@ -824,14 +866,13 @@ impl Controller {
     /// when it already reads automatic (a refused write), nothing is written. When it will not
     /// go back, the fan stays owned as [`FanControl::NotBack`].
     fn give_up<S: SmcIo>(&mut self, smc: &S, i: usize, why: ControlError) {
-        self.slots[i].state = match release_field(smc, self.slots[i].mode, &[0, 3]) {
-            Ok(_) => {
-                self.slots[i].handed_back = Some(self.now);
-                FanControl::Failed(why)
-            }
-            Err(_) => self.not_back(smc, i),
-        };
-        self.slots[i].curve = None;
+        let back = release_field(smc, self.slots[i].mode, &[0, 3]).is_ok();
+        self.slots[i].fail(why);
+        if back {
+            self.slots[i].handed_back = Some(self.now);
+        } else {
+            self.slots[i].state = self.not_back(smc, i);
+        }
     }
 
     /// A fan whose mode would not go back stays manual at the last target anemo wrote: make that
@@ -849,6 +890,7 @@ impl Controller {
     /// stall the device thread; `wait` (the last hand-back) waits up to about 2 s.
     fn release<S: SmcIo>(&mut self, smc: &S, i: usize, wait: bool) -> bool {
         let slot = &mut self.slots[i];
+        slot.chosen = false;
         match slot.state {
             FanControl::Held { .. }
             | FanControl::Following { .. }
@@ -875,7 +917,8 @@ impl Controller {
         }
     }
 
-    /// The guard: every fan anemo owns goes to its maximum while the smoothed hottest CPU or GPU
+    /// The guard: every fan anemo owns, and while `Ftst` is set every one that no other program
+    /// holds, goes to its maximum while the smoothed hottest CPU or GPU
     /// sensor is at [`GUARD_CELSIUS`], a single reading at [`GUARD_SPIKE_CELSIUS`], or none
     /// reads; it lets go once the smoothed hottest is [`GUARD_HYSTERESIS`] below. The fans stay
     /// where they are then: curves ease down, held fans wait for the user. With
@@ -902,6 +945,8 @@ impl Controller {
         if let Some(trip) = trip {
             self.guard = Some(trip);
             let hand_back = trip == Guard::Blind && self.blind_policy == BlindPolicy::Release;
+            // Those that are not anemo's then have nobody else who would speed them up.
+            let parked = !hand_back && self.unlock_on(smc);
             for i in 0..self.slots.len() {
                 let max = self.slots[i].max.floor();
                 match self.slots[i].state {
@@ -915,6 +960,11 @@ impl Controller {
                     FanControl::Taking { .. } => self.slots[i].state = FanControl::Taking { target: max },
                     FanControl::NotBack => {
                         let _ = write_f32(smc, self.slots[i].target, max);
+                    }
+                    FanControl::System | FanControl::Failed(_)
+                        if parked && read_u8(smc, self.slots[i].mode) != Ok(1) =>
+                    {
+                        self.take(smc, i, max, self.now, true)
                     }
                     _ => {}
                 }

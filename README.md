@@ -95,6 +95,9 @@ The SMC enforces nothing, so anemo does:
   held fans stay at max after that for you to lower, and followed curves ease back down. When
   none of the Mac's CPU sensors reads, anemo counts that as no temperature, even if the GPU's
   do. While there is no temperature, no fan is newly taken.
+- On Macs whose firmware holds the fans itself, such as the M3 Pro, holding one means unlocking them
+  all, and macOS then runs none: a fan nobody holds stays at its minimum. When it gets that hot,
+  anemo takes that one to its maximum too, until it cools.
 - While anemo holds a fan, the guard looks every second, whatever `--interval` is.
 - A held fan the system took back (after sleep) is taken again 5 seconds later, at most three
   times in two minutes; then the system keeps it.
