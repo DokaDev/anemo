@@ -46,7 +46,7 @@ fn owns() -> Curves {
 
 fn controls() -> Result<ControlStatus, ReadOnly> {
     let fans = [0, 1].map(|fan| (fan, FanControl::System)).to_vec();
-    Ok(ControlStatus { fans, guard: None, unlock_not_back: false })
+    Ok(ControlStatus { fans, guard: None, unlock_not_back: false, ..ControlStatus::default() })
 }
 
 const BROKEN: &str = "broken [";
@@ -112,7 +112,15 @@ impl Rig {
     fn take_over(&mut self, up: Duration) -> Vec<u8> {
         self.app.set_control(controls(), false);
         let requests = self.with(|edits, app, files| edits.take_over(app, files, up));
-        requests.iter().map(|r| if let Request::Follow { fan, .. } = r { *fan } else { panic!("{r:?}") }).collect()
+        self.followed(&requests)
+    }
+
+    /// The fans that requests have follow. First they tell the curve each fan is shown with.
+    fn followed(&self, requests: &[Request]) -> Vec<u8> {
+        let own = [0, 1].map(|fan| Request::Curve { fan, curve: self.app.curves.fan(fan).curve });
+        assert_eq!(requests[..2], own);
+        let follows = |r: &Request| if let Request::Follow { fan, .. } = r { *fan } else { panic!("{r:?}") };
+        requests[2..].iter().map(follows).collect()
     }
 
     /// Another preset for a fan, as `p` on the curve page has it.
@@ -146,7 +154,7 @@ fn opening_it_shows_and_goes_on_with_what_the_daemon_does_and_changes_nothing() 
         let mut r = Rig::prepared(name, prepare);
         let before = [&r.own, &r.place.file()].map(|path| fs::read(path).ok());
         assert_eq!(r.app.curves, theirs(), "{name}");
-        assert_eq!(saved_curves(&r.app).len(), 1, "{name}: fan 0 goes on following");
+        assert_eq!(r.followed(&saved_curves(&r.app)), [0], "{name}: fan 0 goes on following");
         r.end().unwrap();
         assert_eq!([&r.own, &r.place.file()].map(|path| fs::read(path).ok()), before, "{name}");
     }

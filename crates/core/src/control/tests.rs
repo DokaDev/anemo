@@ -258,6 +258,8 @@ fn an_unlock_written_back_just_after_it_was_made_stays_back() {
     r.request(Request::Release { fan: 0 }, 5);
     r.smc.land_writes();
     assert_eq!(r.smc.u8_of("Ftst"), Some(0));
+    r.step(1100);
+    assert_eq!(r.smc.u8_of("Ftst"), Some(0));
     assert!(!r.control.status().unlock_not_back);
 }
 
@@ -604,22 +606,23 @@ fn a_fan_another_program_takes_while_the_system_takes_it_back_is_left_to_it() {
 }
 
 #[test]
-fn a_fan_asked_for_while_another_is_being_unlocked_is_waited_for_as_long() {
+fn a_fan_taken_while_another_is_being_unlocked_is_waited_for_as_long() {
     let smc = FakeSmc::m3_pro();
-    smc.lock_manual(4);
+    smc.lock_manual(u32::MAX);
+    // Another program's for now.
+    smc.set_u8("F1Md", 1);
+    smc.set_flt("F1Tg", 4000.0);
     let mut r = rig(smc);
     r.request(hold(0, 3000.0), 0);
-    assert_eq!(r.smc.u8_of("Ftst"), Some(1));
+    assert_eq!((r.smc.u8_of("Ftst"), r.fan(1)), (Some(1), FanControl::System));
     // The firmware lets go of both, and refuses for some seconds more.
     r.smc.set_u8("F0Md", 0);
     r.smc.set_u8("F1Md", 0);
-    r.request(hold(1, 3000.0), 1000);
-    assert_eq!(r.fan(1), FanControl::Taking { target: 3000.0 });
+    r.step(1000);
+    assert!(matches!(r.fan(1), FanControl::Taking { .. }));
     let late = 1000 + RECLAIM_TIMEOUT.as_millis() as u64 + 1000;
     r.step(late);
-    assert_eq!(r.fan(1), FanControl::Taking { target: 3000.0 }, "Ftst is set: it gets the time of an unlock");
-    r.step(late + 100);
-    assert_eq!(r.fan(1), held(3000.0));
+    assert!(matches!(r.fan(1), FanControl::Taking { .. }), "Ftst is set: it gets the time of an unlock");
 }
 
 #[test]
@@ -701,10 +704,9 @@ fn the_unlock_is_undone_only_when_the_last_fan_goes_back() {
     r.request(hold(1, 2000.0), 150);
     assert_eq!((r.fan(0), r.fan(1)), (held(2000.0), held(2000.0)));
     r.request(Request::Release { fan: 0 }, 200);
-    assert_eq!(r.fan(0), FanControl::System);
-    assert_eq!((r.smc.u8_of("F0Md"), r.smc.u8_of("Ftst")), (Some(0), Some(1)));
+    assert_eq!((r.smc.u8_of("F0Md"), r.smc.u8_of("Ftst")), (Some(1), Some(1)), "the system runs none");
     r.request(Request::Release { fan: 1 }, 300);
-    assert_eq!((r.smc.u8_of("F1Md"), r.smc.u8_of("Ftst")), (Some(3), Some(0)), "back with the firmware");
+    assert_eq!(modes(&r), [Some(3), Some(3), Some(0)], "back with the firmware");
 }
 
 #[test]
@@ -961,16 +963,32 @@ fn a_spike_sends_every_held_fan_to_its_max_until_it_cools() {
     assert_eq!(r.fan(0), held(2000.0));
 }
 
-/// Fan 0 held at 2,000 rpm by the unlock, which leaves fan 1 with nobody.
-fn one_held_by_the_unlock() -> Rig {
+/// Fan 0 held at 2,000 rpm by the unlock; the firmware lets go of every fan then. What fan 1 does
+/// is up to `before`.
+fn one_held_by_the_unlock(before: impl FnOnce(&FakeSmc)) -> Rig {
     let smc = FakeSmc::m3_pro();
     smc.lock_manual(0);
+    smc.set_u8("F1Md", 0);
+    before(&smc);
     let mut r = rig(smc);
     r.request(hold(0, 2000.0), 0);
     r.step(100);
     assert_eq!((r.fan(0), r.smc.u8_of("Ftst")), (held(2000.0), Some(1)));
-    // The firmware lets go of every fan.
-    r.smc.set_u8("F1Md", 0);
+    r
+}
+
+/// The same, with fan 1 refused so far: nobody runs it.
+fn one_nobody_runs() -> Rig {
+    let r = one_held_by_the_unlock(|smc| smc.refuse("F1Md", 0x86));
+    assert!(matches!(r.fan(1), FanControl::Failed(ControlError::Refused(_))), "{:?}", r.fan(1));
+    r
+}
+
+/// The same, with fan 1 along on its curve.
+fn one_along() -> Rig {
+    let r = one_held_by_the_unlock(|_| {});
+    assert_eq!((r.fan(1), modes(&r)), (following(balanced_rpm(&r)), [Some(1); 3]));
+    assert_eq!(r.control.status().along, [(1, 0)]);
     r
 }
 
@@ -978,37 +996,36 @@ fn modes(r: &Rig) -> [Option<u8>; 3] {
     ["F0Md", "F1Md", "Ftst"].map(|key| r.smc.u8_of(key))
 }
 
-#[test]
-fn the_guard_covers_a_fan_nobody_runs_while_the_unlock_is_on_and_lets_it_go_when_it_cools() {
-    let mut r = one_held_by_the_unlock();
-    r.smc.set_flt("Tp0b", 101.0);
-    r.tick(1000);
-    assert_eq!((r.fan(0), r.fan(1)), (held(5349.0), held(5777.0)));
-    assert_eq!((modes(&r), r.smc.flt_of("F1Tg")), ([Some(1); 3], Some(5777.0)));
-    r.smc.set_flt("Tp0b", 83.8);
-    tick_until_guard_lets_go(&mut r, 1000);
-    assert_eq!(r.fan(0), held(5349.0), "the user's, for the user to lower");
-    assert_eq!((r.fan(1), modes(&r)), (FanControl::System, [Some(1), Some(0), Some(1)]));
+/// Every fan with the firmware again.
+const BACK: [Option<u8>; 3] = [Some(3), Some(3), Some(0)];
+
+/// What Balanced asks of fan 1 at the start.
+fn balanced_rpm(r: &Rig) -> f64 {
+    let hottest = f64::from(r.smc.flt_of("Tp0c").unwrap());
+    (1458.0 + crate::curve::Preset::Balanced.curve().fraction_at(hottest) * (5777.0 - 1458.0)).round()
 }
 
 #[test]
-fn the_guard_covers_a_fan_that_was_refused() {
-    let mut r = one_held_by_the_unlock();
-    r.smc.refuse("F1Md", 0x86);
-    r.request(hold(1, 2000.0), 200);
-    assert!(matches!(r.fan(1), FanControl::Failed(ControlError::Refused(_))));
+fn the_guard_covers_a_fan_nobody_runs_while_the_unlock_is_on() {
+    let mut r = one_nobody_runs();
     r.smc.set_flt("Tp0b", 101.0);
     r.tick(1000);
     assert!(matches!(r.fan(1), FanControl::Failed(_)), "refused still");
     r.smc.allow("F1Md");
     r.tick(2000);
-    assert_eq!(r.fan(1), held(5777.0), "tried again as long as it is hot");
+    assert_eq!((r.fan(0), r.fan(1)), (held(5349.0), following(5777.0)), "tried as long as it is hot");
+    assert_eq!((modes(&r), r.smc.flt_of("F1Tg")), ([Some(1); 3], Some(5777.0)));
+    r.smc.set_flt("Tp0b", 83.8);
+    let t = tick_until_guard_lets_go(&mut r, 2000);
+    r.tick(t + 1000);
+    assert_eq!(r.fan(0), held(5349.0), "the user's, for the user to lower");
+    assert!(r.fan(1).target().unwrap() < 5777.0 && r.fan(1).owned(), "on its curve from then: {:?}", r.fan(1));
 }
 
 #[test]
 fn the_guard_has_every_fan_at_its_max_as_soon_as_the_firmware_lets_go() {
     let smc = FakeSmc::m3_pro();
-    smc.lock_manual(6);
+    smc.lock_manual(3);
     let mut r = rig(smc);
     r.request(hold(0, 2000.0), 0);
     r.smc.set_flt("Tp0b", 101.0);
@@ -1017,7 +1034,7 @@ fn the_guard_has_every_fan_at_its_max_as_soon_as_the_firmware_lets_go() {
     for ms in [1100, 1200, 1300] {
         r.step(ms);
     }
-    assert_eq!((r.fan(0), r.fan(1)), (held(5349.0), held(5777.0)));
+    assert_eq!((r.fan(0), r.fan(1)), (held(5349.0), following(5777.0)));
 }
 
 #[test]
@@ -1029,63 +1046,258 @@ fn the_guard_leaves_a_fan_that_the_system_or_another_program_runs() {
     r.tick(1000);
     assert_eq!((r.fan(0), r.fan(1), modes(&r)), (held(5349.0), FanControl::System, [Some(1), Some(0), Some(0)]));
     // Another program has it.
-    let mut r = one_held_by_the_unlock();
-    r.smc.set_u8("F1Md", 1);
-    r.smc.set_flt("F1Tg", 3000.0);
+    let mut r = one_held_by_the_unlock(|smc| {
+        smc.set_u8("F1Md", 1);
+        smc.set_flt("F1Tg", 3000.0);
+    });
     r.smc.set_flt("Tp0b", 101.0);
     r.tick(1000);
     assert_eq!((r.fan(1), r.smc.flt_of("F1Tg")), (FanControl::System, Some(3000.0)));
 }
 
 #[test]
-fn a_fan_the_guard_took_goes_back_with_the_one_it_was_taken_along_with() {
-    let hot = || {
-        let mut r = one_held_by_the_unlock();
-        r.smc.set_flt("Tp0b", 101.0);
-        r.tick(1000);
-        assert_eq!(modes(&r), [Some(1); 3]);
-        r
-    };
-    let back = [Some(3), Some(3), Some(0)];
-    let mut r = hot();
-    r.request(Request::Release { fan: 0 }, 1500);
-    assert_eq!((modes(&r), r.control.owns_any()), (back, false), "given back");
-    let mut r = hot();
-    assert!(r.control.release_all(&*r.smc));
-    assert_eq!(modes(&r), back, "as anemo ends");
-    let mut r = hot();
-    r.smc.refuse("F0Tg", 0x86);
-    r.request(hold(0, 3000.0), 1500);
-    assert!(matches!(r.fan(0), FanControl::Failed(ControlError::Refused(_))));
-    assert_eq!((modes(&r), r.control.owns_any()), (back, false), "refused");
-}
-
-#[test]
 fn the_guard_covers_the_other_fan_while_one_does_not_go_back_too() {
-    let mut r = one_held_by_the_unlock();
+    let mut r = one_along();
     r.smc.refuse("F0Md", 0x86);
     r.request(Request::Release { fan: 0 }, 1000);
-    assert_eq!(r.fan(0), FanControl::NotBack);
+    assert_eq!((r.fan(0), r.fan(1)), (FanControl::NotBack, FanControl::System));
     r.smc.set_flt("Tp0b", 101.0);
     r.tick(4000);
-    assert_eq!((r.fan(1), r.smc.u8_of("F1Md")), (held(5777.0), Some(1)));
+    assert_eq!((r.fan(1), r.smc.u8_of("F1Md")), (following(5777.0), Some(1)));
+    assert_eq!(r.control.status().along, [(1, 0)]);
     r.smc.allow("F0Md");
     r.tick(6000);
-    assert_eq!(modes(&r), [Some(3), Some(3), Some(0)], "and goes back once that one has");
+    assert_eq!(modes(&r), BACK, "and goes back once that one has");
 }
 
 #[test]
-fn a_guard_that_releases_when_blind_takes_no_other_fan() {
+fn a_fan_that_is_asked_for_takes_the_other_along_while_the_system_runs_none() {
+    for request in [hold(0, 2000.0), follow(0, crate::curve::Preset::Cool)] {
+        let smc = FakeSmc::m3_pro();
+        smc.lock_manual(1);
+        let mut r = rig(smc);
+        r.request(Request::Curve { fan: 1, curve: ramp() }, 0);
+        assert!(r.smc.writes().is_empty(), "a curve to go by takes no fan");
+        r.request(request, 0);
+        r.step(100);
+        r.step(200);
+        let ramp = (1458.0 + ramp().fraction_at(87.8) * (5777.0 - 1458.0)).round();
+        assert!((r.fan(1).target().unwrap() - ramp).abs() <= 1.0, "on its own curve: {:?}", r.fan(1));
+        assert!(matches!((r.fan(0), r.fan(1)), (f, FanControl::Following { .. }) if f.owned()));
+        assert_eq!(modes(&r), [Some(1); 3]);
+        let status = r.control.status();
+        assert_eq!((status.with(1), status.with(0), status.unlocked), (Some(0), None, true));
+    }
+}
+
+#[test]
+fn whether_the_system_runs_none_goes_by_the_unlock_whoever_made_it_but_not_one_on_its_way_back() {
+    let smc = FakeSmc::m3_pro();
+    smc.lock_manual(0);
+    let mut r = rig(smc);
+    r.request(hold(0, 2000.0), 0);
+    r.step(100);
+    assert!(r.control.status().unlocked);
+    r.smc.lag_writes("Ftst", 3);
+    r.request(Request::Release { fan: 0 }, 1000);
+    let status = r.control.status();
+    assert_eq!((status.unlock_not_back, status.unlocked), (true, false), "a read still shows it set");
+    r.smc.land_writes();
+    r.step(2100);
+    assert_eq!((r.control.status().unlock_not_back, r.control.status().unlocked), (false, false));
+    // Another program's, long after.
+    r.smc.land_writes();
+    r.smc.set_u8("Ftst", 1);
+    r.tick(20_000);
+    assert!(r.control.status().unlocked && !r.control.owns_any());
+}
+
+#[test]
+fn where_no_unlock_is_needed_each_fan_is_its_own() {
+    let mut r = rig(FakeSmc::m3_pro());
+    r.request(hold(0, 2000.0), 0);
+    r.tick(1000);
+    let status = r.control.status();
+    assert_eq!((r.fan(1), status.along, status.unlocked), (FanControl::System, vec![], false));
+    r.request(hold(1, 2000.0), 1500);
+    r.request(Request::Release { fan: 0 }, 2000);
+    assert_eq!((r.fan(0), modes(&r)), (FanControl::System, [Some(0), Some(1), Some(0)]));
+    // Until the system takes them back, as it does when it cools: from then on it is all or none.
+    r.smc.lock_manual(0);
+    r.smc.set_u8("F1Md", 3);
+    for ms in [7000, 7100, 7200] {
+        r.tick(ms);
+    }
+    assert_eq!((r.fan(1), modes(&r)), (held(2000.0), [Some(1); 3]));
+    assert_eq!(r.control.status().along, [(0, 1)]);
+}
+
+#[test]
+fn a_mac_with_one_fan_has_none_to_take_along() {
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("FNum", 1);
+    smc.lock_manual(0);
+    let mut r = rig(smc);
+    r.request(hold(0, 2000.0), 0);
+    r.step(100);
+    assert_eq!((r.fan(0), r.control.status().along), (held(2000.0), vec![]));
+    r.request(Request::Release { fan: 0 }, 1000);
+    assert_eq!(modes(&r), BACK);
+}
+
+#[test]
+fn a_fan_given_back_while_another_is_held_goes_along_without_a_stop() {
+    let mut r = one_along();
+    r.request(hold(1, 4000.0), 200);
+    assert_eq!((r.fan(1), r.control.status().along), (held(4000.0), vec![]), "asked for now");
+    let before = r.smc.writes().len();
+    r.request(Request::Release { fan: 0 }, 300);
+    assert!(matches!(r.fan(0), FanControl::Following { .. }));
+    assert_eq!(r.control.status().along, [(0, 1)]);
+    assert!(r.written()[before..].iter().all(|w| w.starts_with("F0Tg")), "{:?}", r.written());
+    r.request(Request::Release { fan: 0 }, 400);
+    assert_eq!(r.control.status().along, [(0, 1)], "it stays so");
+    r.request(Request::Release { fan: 1 }, 500);
+    assert_eq!((modes(&r), r.control.owns_any()), (BACK, false), "none that was asked for is left");
+}
+
+#[test]
+fn however_the_last_fan_asked_for_goes_the_other_goes_too() {
+    type Goes = fn(&mut Rig);
+    let ways: [(&str, Goes); 6] = [
+        ("given back", |r| r.request(Request::Release { fan: 0 }, 1000)),
+        ("all given back", |r| r.request(Request::ReleaseAll, 1000)),
+        ("anemo ends", |r| assert!(r.control.release_all(&*r.smc))),
+        ("a target is refused", |r| {
+            r.smc.refuse("F0Tg", 0x86);
+            r.request(hold(0, 3000.0), 1000);
+        }),
+        ("its last speed is refused by a curve", |r| {
+            r.request(follow(0, crate::curve::Preset::Cool), 900);
+            r.smc.refuse("F0Tg", 0x86);
+            r.smc.set_flt("Tp0b", 94.0);
+            r.tick(2000);
+            r.tick(3000);
+        }),
+        ("the system keeps taking it back", |r| {
+            for n in 1..=MAX_RETAKES as u64 + 1 {
+                r.smc.set_u8("F0Md", 0);
+                r.tick(1000 + n * 5000);
+            }
+            assert_eq!(r.fan(0), FanControl::Failed(ControlError::TakenBack));
+        }),
+    ];
+    for (how, goes) in ways {
+        let mut r = one_along();
+        goes(&mut r);
+        assert_eq!((modes(&r), r.control.owns_any()), (BACK, false), "{how}: {:?}", r.control.status());
+        assert!(r.control.status().along.is_empty(), "{how}");
+    }
+}
+
+#[test]
+fn a_fan_asked_for_that_is_refused_for_good_does_not_leave_the_other_held() {
+    let smc = FakeSmc::m3_pro();
+    smc.lock_manual(u32::MAX);
+    let mut r = rig(smc);
+    r.request(hold(0, 2000.0), 0);
+    // The firmware lets go of the other alone.
+    r.smc.set_u8("F1Md", 1);
+    r.step(100);
+    assert!(matches!((r.fan(0), r.fan(1)), (FanControl::Taking { .. }, FanControl::Taking { .. })));
+    r.smc.set_u8("F1Md", 0);
+    r.step(15_100);
+    assert_eq!(r.fan(0), FanControl::Failed(ControlError::Timeout));
+    assert!(!r.control.owns_any());
+    assert_eq!((r.smc.u8_of("F1Md"), r.smc.u8_of("Ftst")), (Some(3), Some(0)));
+}
+
+#[test]
+fn when_no_temperature_reads_a_fan_taken_along_goes_back_with_the_other() {
     let smc = FakeSmc::m3_pro();
     smc.lock_manual(0);
     let mut r = rig_releasing(smc);
     r.request(hold(0, 2000.0), 0);
     r.step(100);
+    assert_eq!(modes(&r), [Some(1); 3]);
     blind(&r);
     r.tick(1000);
     r.tick(2000);
-    assert_eq!((modes(&r), r.control.owns_any()), ([Some(3), Some(3), Some(0)], false));
-    assert!(!r.written().contains(&"F1Md=1".to_string()));
+    assert_eq!((modes(&r), r.control.owns_any()), (BACK, false));
+    r.tick(10_000);
+    assert_eq!(modes(&r), BACK, "and is not taken again");
+}
+
+#[test]
+fn a_fan_that_cannot_go_along_does_not_cost_the_other_and_is_tried_ever_later() {
+    let mut r = one_nobody_runs();
+    let tries = |r: &Rig| r.smc.refused_writes("F1Md");
+    let first = tries(&r);
+    let status = r.control.status();
+    assert_eq!((r.fan(0), status.unlocked, status.with(1)), (held(2000.0), true, None));
+    let again = |r: &mut Rig, from: u64, to: u64| {
+        let before = tries(r);
+        for s in from..to {
+            r.tick(s * 1000);
+        }
+        tries(r) - before
+    };
+    assert!(first > 0);
+    assert_eq!(again(&mut r, 1, 60), 0, "not before ALONG_AGAIN");
+    assert!(again(&mut r, 60, 62) > 0);
+    assert_eq!(again(&mut r, 62, 170), 0, "then twice as long");
+    r.smc.allow("F1Md");
+    again(&mut r, 170, 183);
+    assert!(matches!(r.fan(1), FanControl::Following { .. }), "{:?}", r.fan(1));
+}
+
+#[test]
+fn another_programs_fan_is_not_taken_along_until_it_is_free() {
+    let mut r = one_held_by_the_unlock(|smc| {
+        smc.set_u8("F1Md", 1);
+        smc.set_flt("F1Tg", 3000.0);
+    });
+    r.tick(1000);
+    assert_eq!((r.fan(1), r.smc.flt_of("F1Tg")), (FanControl::System, Some(3000.0)));
+    // Asked for, it is said to be another's; that is no reason to wait once it is free.
+    r.request(hold(1, 2000.0), 1500);
+    assert_eq!(r.fan(1), FanControl::Failed(ControlError::Busy));
+    r.smc.set_u8("F1Md", 0);
+    r.tick(2000);
+    assert!(matches!(r.fan(1), FanControl::Following { .. }));
+}
+
+#[test]
+fn a_fan_that_goes_along_follows_an_edit_of_its_curve_and_goes_on_when_it_is_asked_for() {
+    let mut r = one_along();
+    r.request(Request::Curve { fan: 1, curve: ramp() }, 200);
+    let hot = r.fan(1).target().unwrap();
+    assert!(hot > balanced_rpm(&r) + 500.0, "at once: {hot}");
+    // It eases down, and following that same curve from here on does not cut that short.
+    for k in GUARDED_KEYS {
+        r.smc.set_flt(k, 40.0);
+    }
+    for s in 1..=10 {
+        r.tick(s * 1000);
+    }
+    let easing = r.fan(1).target().unwrap();
+    assert!(easing < hot && easing > 2000.0, "{easing}");
+    r.request(Request::Follow { fan: 1, curve: ramp() }, 10_100);
+    assert_eq!((r.fan(1), r.control.status().along), (following(easing), vec![]));
+    r.request(Request::Release { fan: 0 }, 10_200);
+    assert_eq!(r.control.status().along, [(0, 1)], "now the first goes with it");
+}
+
+#[test]
+fn without_a_temperature_no_fan_is_taken_along() {
+    let mut r = one_nobody_runs();
+    r.smc.allow("F1Md");
+    cpu_gone(&r.smc);
+    r.request(hold(0, 2500.0), 200);
+    let before = r.smc.writes().len();
+    let snap = r.sampler.sample(r.at(61_000));
+    r.control.step(&*r.smc, Some(&snap), r.t0 + Duration::from_millis(61_000));
+    assert!(!r.written()[before..].contains(&"F1Md=1".to_string()), "nothing could guard it");
 }
 
 #[test]

@@ -159,6 +159,7 @@ impl Edits {
             | Request::Follow { fan, .. } => vec![*fan],
             Request::ReleaseAll | Request::HoldAll { .. } | Request::StepAll { .. } | Request::FixAll => every(),
             Request::FollowAll { curves } => curves.iter().map(|(fan, _)| *fan).collect(),
+            Request::Curve { .. } => Vec::new(),
         };
         for fan in fans {
             // In both: once there is no daemon any more, the user's own file says it.
@@ -187,7 +188,8 @@ impl Edits {
     /// anemo has just got the lease it waited for: the files are read anew, since the anemo that
     /// had it may have changed them. What has the fans follow them, when that is so soon (`up`)
     /// after it started that it is starting still: another only handed back a killed one's fans,
-    /// say. Later on it is the user's to ask, who has looked at another anemo's fans until now.
+    /// say. Later on it is the user's to ask, who has looked at another anemo's fans until now, and
+    /// what comes back is only what each fan goes by when it goes along with another.
     pub fn take_over(&mut self, app: &mut App, files: CurveFiles<'_>, up: Duration) -> Vec<Request> {
         self.look(app);
         let own = self.read_own(app, files);
@@ -197,11 +199,11 @@ impl Edits {
             // followed on a guess, and what was changed here is still to get there.
             Err(why) => {
                 app.notice = Some(format!("the daemon's curves cannot be read: {why}"));
-                return Vec::new();
+                return curves_to_go_by(app);
             }
         };
         if !own && daemons.is_none() {
-            return Vec::new();
+            return curves_to_go_by(app);
         }
         // What another anemo made of a fan later than it was changed here counts.
         let written = files.daemon.modified();
@@ -220,7 +222,7 @@ impl Edits {
         app.curves = curves;
         app.point = 0;
         self.seen = app.curves.clone();
-        if up < STARTING { saved_curves(app) } else { Vec::new() }
+        if up < STARTING { saved_curves(app) } else { curves_to_go_by(app) }
     }
 
     /// Reads the user's own file again. Whether it can be gone by; when not, nothing is saved to it
@@ -324,12 +326,22 @@ fn daemons(app: &mut App, files: CurveFiles<'_>) -> Option<Curves> {
     })
 }
 
-/// What has every fan follow whose curve is saved as followed.
-pub fn saved_curves(app: &App) -> Vec<Request> {
+/// What tells the controller each fan's curve, to go by when it goes along with another.
+fn curves_to_go_by(app: &App) -> Vec<Request> {
     let fans = app.snapshot().map_or(&[][..], |s| &s.fans);
-    fans.iter()
-        .map(|f| (f.index, app.curves.fan(f.index)))
-        .filter(|(_, fan)| fan.follow)
-        .map(|(fan, curve)| Request::Follow { fan, curve: curve.curve })
-        .collect()
+    fans.iter().map(|f| Request::Curve { fan: f.index, curve: app.curves.fan(f.index).curve }).collect()
+}
+
+/// What has every fan follow whose curve is saved as followed. Each one's curve comes first: the
+/// others may go along from the first request on.
+pub fn saved_curves(app: &App) -> Vec<Request> {
+    let mut requests = curves_to_go_by(app);
+    let fans = app.snapshot().map_or(&[][..], |s| &s.fans);
+    requests.extend(
+        fans.iter()
+            .map(|f| (f.index, app.curves.fan(f.index)))
+            .filter(|(_, fan)| fan.follow)
+            .map(|(fan, curve)| Request::Follow { fan, curve: curve.curve }),
+    );
+    requests
 }

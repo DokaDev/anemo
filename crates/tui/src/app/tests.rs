@@ -172,6 +172,7 @@ fn app_with_fans(root: bool) -> App {
             fans: vec![(0, FanControl::System), (1, FanControl::System)],
             guard: None,
             unlock_not_back: false,
+            ..ControlStatus::default()
         };
         app.set_control(Ok(status), false);
     }
@@ -237,7 +238,7 @@ fn a_sample_without_control_keeps_the_last_state() {
 }
 
 fn status(fans: Vec<(u8, FanControl)>) -> ControlStatus {
-    ControlStatus { fans, guard: None, unlock_not_back: false }
+    ControlStatus { fans, guard: None, unlock_not_back: false, ..ControlStatus::default() }
 }
 
 #[test]
@@ -323,7 +324,9 @@ fn curve_keys_pick_and_move_points() {
     assert_eq!(a.curves.fan(0).curve, Preset::Balanced.curve());
     key(&mut a, KeyCode::Char('l'));
     assert_eq!(a.point, 1);
-    assert_eq!(key(&mut a, KeyCode::Char('L')), None, "not following: nothing to tell the device");
+    let edited = key(&mut a, KeyCode::Char('L'));
+    let curve = a.curves.fan(0).curve;
+    assert_eq!(edited, Some(Request::Curve { fan: 0, curve }), "not following: only what to go by along with another");
     key(&mut a, KeyCode::Char('k'));
     key(&mut a, KeyCode::Char('J'));
     assert_eq!(a.curves.fan(0).curve.points()[1], Point::new(81.0, 0.24));
@@ -362,6 +365,89 @@ fn enter_follows_the_curve_and_a_stops() {
     assert!(a.curves.fan(0).follow);
     assert_eq!(key(&mut a, KeyCode::Char('a')), Some(Request::Release { fan: 0 }));
     assert!(!a.curves.fan(0).follow);
+}
+
+/// Fan 0 held at 2,000 rpm on a Mac that runs every fan or none, and fan 1 so.
+fn with_the_first_held(a: &mut App, fan1: FanControl) {
+    let along = if fan1.owned() { vec![(1, 0)] } else { Vec::new() };
+    let fans = vec![(0, FanControl::Held { target: 2000.0 }), (1, fan1)];
+    a.on_message(Message::Control(ControlStatus { fans, along, unlocked: true, ..ControlStatus::default() }));
+}
+
+const ALONG: FanControl = FanControl::Following { target: 1500.0 };
+
+#[test]
+fn a_fan_that_goes_along_is_explained_and_nothing_of_it_is_saved() {
+    let mut a = app_with_fans(true);
+    a.on_message(Message::Control(status(vec![(0, FanControl::System), (1, FanControl::System)])));
+    with_the_first_held(&mut a, FanControl::Taking { target: 1500.0 });
+    let why = "fan 1 goes along with fan 0 on its curve: the Mac runs every fan or none";
+    assert_eq!(a.notice.as_deref(), Some(why));
+    a.notice = None;
+    with_the_first_held(&mut a, ALONG);
+    assert_eq!(a.notice, None, "said once");
+    assert!(a.curves.fans.is_empty());
+    // Mac is where it is already, as far as it can be.
+    key(&mut a, KeyCode::Char('j'));
+    for page in ['1', '3'] {
+        key(&mut a, KeyCode::Char(page));
+        assert_eq!(key(&mut a, KeyCode::Char('a')), Some(Request::Release { fan: 1 }));
+        let why = "fan 1 goes with fan 0: the Mac runs every fan or none · give fan 0 back too";
+        assert_eq!(a.notice.as_deref(), Some(why), "on page {page}");
+        assert!(why.len() < 80, "whole on 80 columns");
+    }
+}
+
+#[test]
+fn with_both_curves_followed_as_it_starts_neither_is_said_to_go_along() {
+    let mut a = app_with_fans(true);
+    for fan in [0, 1] {
+        a.curves.fan_mut(fan).follow = true;
+    }
+    a.on_message(Message::Control(status(vec![(0, FanControl::System), (1, FanControl::System)])));
+    // One request after the other: between them fan 1 is only along.
+    with_the_first_held(&mut a, FanControl::Taking { target: 1500.0 });
+    assert_eq!(a.notice, None);
+}
+
+#[test]
+fn a_fan_that_goes_along_is_asked_for_like_one_of_the_macs() {
+    let mut a = app_with_fans(true);
+    with_the_first_held(&mut a, ALONG);
+    key(&mut a, KeyCode::Char('j'));
+    assert_eq!(key(&mut a, KeyCode::Char(' ')), Some(Request::Step { fan: 1, by: 0.0 }), "Fixed comes after Mac");
+    let fan1 = Slides::Fan { position: 1, index: 1 };
+    let follow = a.choose(fan1, Mode::Curve);
+    assert!(matches!(follow, Some(Request::Follow { fan: 1, .. })), "{follow:?}");
+    assert!(a.curves.fan(1).follow, "that is saved");
+    assert_eq!(a.choose(fan1, Mode::Mac), Some(Request::Release { fan: 1 }));
+    assert!(!a.curves.fan(1).follow);
+}
+
+#[test]
+fn an_edit_to_the_curve_of_a_fan_that_goes_along_does_not_ask_for_the_fan() {
+    let mut a = on_curve_page(true);
+    with_the_first_held(&mut a, ALONG);
+    key(&mut a, KeyCode::Char(']'));
+    let edited = key(&mut a, KeyCode::Char('k'));
+    let curve = a.curves.fan(1).curve;
+    assert_eq!(edited, Some(Request::Curve { fan: 1, curve }));
+    assert!(!a.curves.fan(1).follow);
+}
+
+#[test]
+fn a_fan_nobody_runs_says_why_the_mac_does_not() {
+    let mut a = app_with_fans(true);
+    with_the_first_held(&mut a, FanControl::System);
+    key(&mut a, KeyCode::Char('j'));
+    assert_eq!(key(&mut a, KeyCode::Char('a')), Some(Request::Release { fan: 1 }));
+    let why = "fan 1 stays at its minimum: the Mac runs no fan while fan 0 is held";
+    assert_eq!(a.notice.as_deref(), Some(why));
+    assert_eq!(key(&mut a, KeyCode::Char(' ')), Some(Request::Step { fan: 1, by: 0.0 }));
+    // The Mac's own needs no word.
+    a.on_message(Message::Control(status(vec![(0, FanControl::System), (1, FanControl::System)])));
+    key(&mut a, KeyCode::Char('a'));
+    assert_eq!(a.notice, None);
 }
 
 #[test]

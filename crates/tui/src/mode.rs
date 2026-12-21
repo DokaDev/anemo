@@ -70,6 +70,9 @@ pub enum Shown {
     Elsewhere,
     /// anemo could not hand it back.
     NotBack,
+    /// Nobody holds it, and the Mac does not run it either, since it runs none while another is
+    /// held: it stays at its minimum.
+    Parked,
 }
 
 impl Shown {
@@ -77,14 +80,14 @@ impl Shown {
     pub fn mode(self) -> Option<Mode> {
         match self {
             Shown::In(mode, _) | Shown::Going(mode) => Some(mode),
-            Shown::Elsewhere | Shown::NotBack => None,
+            Shown::Elsewhere | Shown::NotBack | Shown::Parked => None,
         }
     }
 }
 
 /// How a fan runs, from what anemo does with it (`None` when anemo only reads), the mode its
-/// SMC reads, and whether it is to follow its curve.
-pub fn shown(control: Option<FanControl>, mode: Option<FanMode>, follows: bool) -> Shown {
+/// SMC reads, whether it is to follow its curve, and whether the Mac runs no fan now.
+pub fn shown(control: Option<FanControl>, mode: Option<FanMode>, follows: bool, runs_none: bool) -> Shown {
     let manual = mode == Some(FanMode::Manual);
     match control {
         Some(FanControl::NotBack) => Shown::NotBack,
@@ -95,6 +98,7 @@ pub fn shown(control: Option<FanControl>, mode: Option<FanMode>, follows: bool) 
         Some(FanControl::Held { .. }) => Shown::Going(Mode::Fixed),
         Some(FanControl::Following { .. }) => Shown::Going(Mode::Curve),
         _ if manual => Shown::Elsewhere,
+        _ if runs_none => Shown::Parked,
         _ => Shown::In(Mode::Mac, None),
     }
 }

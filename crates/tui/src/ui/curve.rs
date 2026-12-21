@@ -15,6 +15,7 @@ use ratatui::widgets::{Axis, Chart, Dataset, GraphType, Paragraph};
 use super::{panel, panel_titled};
 use crate::app::{App, control_error, preset_of};
 use crate::format;
+use crate::mode::Shown;
 use crate::theme::{PINK, PURPLE, YELLOW};
 
 /// The side panel's width.
@@ -113,13 +114,16 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     if app.curves_problem.is_some() {
         lines.push(Line::styled(" curves file not used: see below", theme.manual()));
     }
+    let along = app.along_with(index).map(|other| format!(" along with fan {other}"));
     let state = match (app.read_only(), app.fan_control(index)) {
         (Some(_), _) => Line::styled(" read-only: nothing follows it here", theme.dim()),
         (None, Some(FanControl::Following { target })) => Line::from(vec![
-            Span::styled(" following", theme.manual()),
+            Span::styled(along.unwrap_or_else(|| " following".into()), theme.manual()),
             Span::styled(format!(" · at {} rpm", format::rpm(target)), theme.dim()),
         ]),
-        (None, Some(FanControl::Taking { .. })) => Line::styled(" taking the fan…", theme.manual()),
+        (None, Some(FanControl::Taking { .. })) => {
+            Line::styled(format!(" taking the fan…{}", along.unwrap_or_default()), theme.manual())
+        }
         (None, Some(FanControl::Held { target })) => Line::from(vec![
             Span::styled(format!(" held at {} rpm", format::rpm(target)), theme.manual()),
             Span::styled(" · Enter follows", theme.dim()),
@@ -128,6 +132,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             Line::styled(format!(" NOT BACK: {}", super::if_it_stays(app)), theme.error())
         }
         (None, Some(FanControl::Failed(e))) => Line::styled(format!(" not held: {}", control_error(e)), theme.error()),
+        (None, Some(FanControl::System)) if app.shown(fan) == Shown::Parked => {
+            Line::styled(" at its minimum · Enter follows it", theme.manual())
+        }
         (None, Some(FanControl::System)) => Line::styled(" not following · Enter follows it", theme.dim()),
         (None, None) => Line::styled(" anemo cannot control this fan", theme.dim()),
     };

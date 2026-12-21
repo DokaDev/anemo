@@ -231,7 +231,8 @@ impl<S: SmcIo> Device<S> {
     /// recovered by the next anemo. When it cannot be marked, the request must not be carried out.
     fn mark_for(&mut self, request: &Request) -> io::Result<()> {
         let Some(control) = &self.control else { return Ok(()) };
-        if matches!(request, Request::Release { .. } | Request::ReleaseAll) || control.status().fans.is_empty() {
+        let takes_none = matches!(request, Request::Release { .. } | Request::ReleaseAll | Request::Curve { .. });
+        if takes_none || control.status().fans.is_empty() {
             return Ok(());
         }
         match &mut self.lease {

@@ -182,6 +182,16 @@ fn a_rescue_without_the_marker_touches_no_fan() {
 }
 
 #[test]
+fn a_rescue_hands_back_a_fan_that_only_went_along_and_the_unlock_with_it() {
+    let dir = lease_dir("along", true);
+    let (smc, pulse) = (held(), Pulse::default());
+    smc.set_u8("Ftst", 1);
+    assert_eq!(rescued(&pulse, &dir, &smc), Rescue::Back);
+    assert_eq!(["F0Md", "F1Md", "Ftst"].map(|key| smc.u8_of(key)), [Some(0); 3]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_rescue_without_the_lease_leaves_the_fans_of_the_anemo_that_has_it() {
     let dir = lease_dir("theirs", true);
     let (smc, pulse) = (held(), Arc::new(Pulse::default()));

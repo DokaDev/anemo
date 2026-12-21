@@ -9,36 +9,50 @@ const SYSTEM: Option<FanMode> = Some(FanMode::System);
 
 #[test]
 fn the_mac_runs_a_fan_anemo_does_not_hold_automatic_or_held_by_the_system() {
-    assert_eq!(shown(None, AUTO, false), Shown::In(Mode::Mac, None));
-    assert_eq!(shown(Some(FanControl::System), SYSTEM, false), Shown::In(Mode::Mac, None));
-    assert_eq!(shown(Some(FanControl::System), None, false), Shown::In(Mode::Mac, None));
-    assert_eq!(shown(Some(FanControl::Failed(ControlError::Timeout)), AUTO, false), Shown::In(Mode::Mac, None));
+    assert_eq!(shown(None, AUTO, false, false), Shown::In(Mode::Mac, None));
+    assert_eq!(shown(Some(FanControl::System), SYSTEM, false, false), Shown::In(Mode::Mac, None));
+    assert_eq!(shown(Some(FanControl::System), None, false, false), Shown::In(Mode::Mac, None));
+    assert_eq!(shown(Some(FanControl::Failed(ControlError::Timeout)), AUTO, false, false), Shown::In(Mode::Mac, None));
 }
 
 #[test]
 fn a_held_fan_is_fixed_and_a_following_one_is_on_its_curve() {
-    assert_eq!(shown(Some(FanControl::Held { target: 2000.0 }), MANUAL, false), Shown::In(Mode::Fixed, Some(2000.0)));
     assert_eq!(
-        shown(Some(FanControl::Following { target: 2100.0 }), MANUAL, true),
+        shown(Some(FanControl::Held { target: 2000.0 }), MANUAL, false, false),
+        Shown::In(Mode::Fixed, Some(2000.0))
+    );
+    assert_eq!(
+        shown(Some(FanControl::Following { target: 2100.0 }), MANUAL, true, false),
         Shown::In(Mode::Curve, Some(2100.0))
     );
 }
 
 #[test]
+fn a_fan_nobody_holds_is_not_the_macs_while_that_runs_none() {
+    for control in [None, Some(FanControl::System), Some(FanControl::Failed(ControlError::Timeout))] {
+        assert_eq!(shown(control, AUTO, false, true), Shown::Parked, "{control:?}");
+    }
+    assert_eq!(shown(Some(FanControl::System), MANUAL, false, true), Shown::Elsewhere);
+    let following = FanControl::Following { target: 2100.0 };
+    assert_eq!(shown(Some(following), MANUAL, true, true), Shown::In(Mode::Curve, Some(2100.0)));
+    assert_eq!(together(&[Shown::Parked, Shown::Parked]), None);
+}
+
+#[test]
 fn a_fan_being_taken_is_on_its_way_to_what_was_picked() {
-    assert_eq!(shown(Some(FanControl::Taking { target: 2000.0 }), AUTO, false), Shown::Going(Mode::Fixed));
-    assert_eq!(shown(Some(FanControl::Taking { target: 2000.0 }), SYSTEM, true), Shown::Going(Mode::Curve));
+    assert_eq!(shown(Some(FanControl::Taking { target: 2000.0 }), AUTO, false, false), Shown::Going(Mode::Fixed));
+    assert_eq!(shown(Some(FanControl::Taking { target: 2000.0 }), SYSTEM, true, false), Shown::Going(Mode::Curve));
     // Taken back by the system: anemo takes it again.
-    assert_eq!(shown(Some(FanControl::Held { target: 2000.0 }), AUTO, false), Shown::Going(Mode::Fixed));
-    assert_eq!(shown(Some(FanControl::Following { target: 2000.0 }), SYSTEM, true), Shown::Going(Mode::Curve));
+    assert_eq!(shown(Some(FanControl::Held { target: 2000.0 }), AUTO, false, false), Shown::Going(Mode::Fixed));
+    assert_eq!(shown(Some(FanControl::Following { target: 2000.0 }), SYSTEM, true, false), Shown::Going(Mode::Curve));
 }
 
 #[test]
 fn a_manual_fan_anemo_does_not_hold_is_another_apps() {
-    assert_eq!(shown(None, MANUAL, false), Shown::Elsewhere);
-    assert_eq!(shown(Some(FanControl::System), MANUAL, false), Shown::Elsewhere);
-    assert_eq!(shown(Some(FanControl::Failed(ControlError::Busy)), MANUAL, false), Shown::Elsewhere);
-    assert_eq!(shown(Some(FanControl::NotBack), MANUAL, false), Shown::NotBack);
+    assert_eq!(shown(None, MANUAL, false, false), Shown::Elsewhere);
+    assert_eq!(shown(Some(FanControl::System), MANUAL, false, false), Shown::Elsewhere);
+    assert_eq!(shown(Some(FanControl::Failed(ControlError::Busy)), MANUAL, false, false), Shown::Elsewhere);
+    assert_eq!(shown(Some(FanControl::NotBack), MANUAL, false, false), Shown::NotBack);
 }
 
 #[test]

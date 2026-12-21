@@ -3,6 +3,12 @@
 #[cfg(test)]
 mod tests;
 
+use crate::smc::Key;
+
+/// Unlocks the fans that the firmware holds, every one of them (mode 3): while it is 1 the system
+/// runs none.
+pub(crate) const FTST: Key = Key::from_static("Ftst");
+
 /// The mode a fan reports (`F{n}Md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FanMode {
