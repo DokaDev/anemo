@@ -126,7 +126,10 @@ fn main() -> ExitCode {
     let link = Arc::new(Link::new(Path::new(lease::DIR), lease::OWNER));
     if allowed.is_ok()
         && has_fans
-        && let Some(why) = link.ask(ASIDE_WITHIN)
+        && let Some(why) = link.ask(ASIDE_WITHIN, || {
+            let most = ASIDE_WITHIN.as_secs();
+            say(format!("waiting for the anemo daemon to hand the fans over, {most} s at most…"));
+        })
     {
         say(format!("the daemon does not step aside: {why}"));
     }
@@ -145,17 +148,8 @@ fn main() -> ExitCode {
     }
     app.icons = if opts.icons { Icons::NERD } else { Icons::NONE };
     app.set_control(control.as_ref().map(Controller::status).map_err(|r| *r), other_app);
-    let mut curves_file = curves;
-    if let Some(path) = &curves_file {
-        match config::load(path) {
-            Ok(curves) => app.curves = curves,
-            Err(why) => {
-                // Not saved over this session: the user's file stays as it is, to be fixed.
-                app.curves_problem = Some(format!("{why} · default curves, edits not saved"));
-                curves_file = None;
-            }
-        }
-    }
+    let files = CurveFiles { own: curves.as_deref(), daemon: &place };
+    let edits = Edits::open(&mut app, files);
     app.on_snapshot(first, 0);
     // In control, the fans whose curve is followed as anemo starts.
     let follow = if control.is_ok() { saved_curves(&app) } else { Vec::new() };
@@ -170,7 +164,7 @@ fn main() -> ExitCode {
             // Whoever has it may be a daemon that started since. Its answer is not waited for long:
             // the next try finds the lease free.
             if matches!(taken, Err(Refused::Busy)) {
-                link.ask(Duration::from_secs(1));
+                link.ask(Duration::from_secs(1), || {});
             }
             taken
         }));
@@ -190,8 +184,7 @@ fn main() -> ExitCode {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
     let outcome = match runtime {
         Ok(runtime) => panic::catch_unwind(AssertUnwindSafe(|| {
-            let files = CurveFiles { own: curves_file.as_deref(), daemon: Some((&place, &|| link.daemon())) };
-            runtime.block_on(run(app, messages, commands.clone(), files))
+            runtime.block_on(run(app, messages, commands.clone(), files, edits))
         })),
         Err(e) => Ok(Ended { result: Err(e), owned: false, no_lease: None, not_handed: None }),
     };
@@ -209,7 +202,10 @@ fn main() -> ExitCode {
     link.end();
     if let Ok(ended) = &outcome {
         ended.no_lease.iter().for_each(say);
-        ended.not_handed.iter().for_each(|e| say(format!("the daemon goes on with the curves it had: {e}")));
+        ended
+            .not_handed
+            .iter()
+            .for_each(|e| say(format!("the daemon goes on as before, not knowing what was changed here: {e}")));
     }
     match outcome.map(|ended| ended.result) {
         Err(panic) => panic::resume_unwind(panic),
@@ -557,8 +553,8 @@ async fn run(
     mut messages: mpsc::Receiver<Message>,
     commands: std_mpsc::Sender<Command>,
     files: CurveFiles<'_>,
+    mut edits: Edits,
 ) -> Ended {
-    let mut edits = Edits::new(&app);
     let result = match open_terminal() {
         // Never dropped: ratatui's Terminal prints from its drop when it cannot show the cursor,
         // and printing to a dead terminal panics (see install_panic_hook).
@@ -569,7 +565,7 @@ async fn run(
         Err(e) => Err(e),
     };
     restore_terminal();
-    let not_handed = edits.for_daemon(&app, files).err();
+    let not_handed = edits.last(&app, files).err();
     Ended { result, owned: app.owns_any(), no_lease: app.no_lease, not_handed }
 }
 
@@ -646,7 +642,7 @@ async fn event_loop(
     frames.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut others = Others::new();
     let result = loop {
-        edits.hand_on(app, files);
+        edits.hand_on(app, files, Instant::now());
         others.look(app, Instant::now(), || system::root_others_named("anemo").map(|pids| !pids.is_empty()));
         app.advance_spin(Instant::now());
         if let Err(e) = terminal.draw(|frame| ui::render(frame, app)) {
@@ -672,13 +668,11 @@ async fn event_loop(
             event = events.next() => match event {
                 Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
                     let request = app.on_key(key);
-                    request.iter().for_each(|request| edits.asked(app, request));
-                    edits.hand_on(app, files);
-                    if let Some(request) = request {
-                        // The device thread outlives this loop; a failed send means it died,
-                        // which the next message reports.
+                    // The device thread outlives this loop; a failed send means it died, which the
+                    // next message reports.
+                    edits.carry_out(app, files, request, |request| {
                         let _ = commands.send(Command::Control(request));
-                    }
+                    });
                     unsaved |= app.take_curves_changed();
                     if app.mouse != mouse_on {
                         mouse_on = app.mouse;
@@ -687,11 +681,11 @@ async fn event_loop(
                 }
                 Some(Ok(Event::Mouse(mouse))) => {
                     let request = app.on_mouse(mouse);
-                    request.iter().for_each(|request| edits.asked(app, request));
-                    edits.hand_on(app, files);
-                    if let Some(request) = request {
+                    // The device thread outlives this loop; a failed send means it died, which the
+                    // next message reports.
+                    edits.carry_out(app, files, request, |request| {
                         let _ = commands.send(Command::Control(request));
-                    }
+                    });
                     unsaved |= app.take_curves_changed();
                 }
                 Some(Ok(_)) => {}
@@ -727,8 +721,6 @@ async fn event_loop(
             saved_at = Instant::now();
         }
     };
-    if unsaved {
-        edits.save(app, files);
-    }
+    edits.save(app, files);
     result
 }

@@ -1077,7 +1077,7 @@ fn an_anemo<T: Send + 'static>(s: &Scratch, with: impl FnOnce(aside::Held) -> T 
             assert!(Instant::now() < until, "no daemon listens");
             thread::sleep(Duration::from_millis(5));
         }
-        match aside::ask(&setup.lease_dir, setup.owner, Duration::from_secs(10)) {
+        match aside::ask(&setup.lease_dir, setup.owner, Duration::from_secs(10), || {}) {
             aside::Asked::Aside(held) => with(held),
             other => panic!("{other:?}"),
         }
@@ -1228,7 +1228,7 @@ fn it_goes_on_only_when_the_last_anemo_is_gone_and_ends_when_told_to_meanwhile()
                 let top = s.0.clone();
                 anemos = Some(an_anemo(&s, move |first| {
                     let setup = setup(&top);
-                    let second = aside::ask(&setup.lease_dir, setup.owner, Duration::from_secs(10));
+                    let second = aside::ask(&setup.lease_dir, setup.owner, Duration::from_secs(10), || {});
                     assert!(matches!(second, aside::Asked::Aside(_)), "{second:?}");
                     drop(first);
                     thread::sleep(Duration::from_millis(300));
@@ -1295,7 +1295,7 @@ const ANEMO: &str = "ANEMO_TEST_ASKS_IN";
 fn an_anemo_in_a_process() {
     let Some(top) = std::env::var_os(ANEMO).map(PathBuf::from) else { return };
     let setup = setup(&top);
-    let _held = aside::ask(&setup.lease_dir, setup.owner, Duration::from_secs(10));
+    let _held = aside::ask(&setup.lease_dir, setup.owner, Duration::from_secs(10), || {});
     Lease::acquire(&setup.lease_dir, setup.owner, setup.boot)
         .map(|mut lease| {
             lease.mark().unwrap();
