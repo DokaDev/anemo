@@ -367,7 +367,7 @@ fn enter_follows_the_curve_and_a_stops() {
     assert!(!a.curves.fan(0).follow);
 }
 
-/// Fan 0 held at 2,000 rpm on a Mac that runs every fan or none, and fan 1 so.
+/// Fan 0 held at 2,000 rpm on a Mac that runs none therefore, and fan 1 so.
 fn with_the_first_held(a: &mut App, fan1: FanControl) {
     let along = if fan1.owned() { vec![(1, 0)] } else { Vec::new() };
     let fans = vec![(0, FanControl::Held { target: 2000.0 }), (1, fan1)];
@@ -381,8 +381,9 @@ fn a_fan_that_goes_along_is_explained_and_nothing_of_it_is_saved() {
     let mut a = app_with_fans(true);
     a.on_message(Message::Control(status(vec![(0, FanControl::System), (1, FanControl::System)])));
     with_the_first_held(&mut a, FanControl::Taking { target: 1500.0 });
-    let why = "fan 1 goes along with fan 0 on its curve: the Mac runs every fan or none";
+    let why = "to hold fan 0 the Mac must now let go of all fans: fan 1 follows its curve";
     assert_eq!(a.notice.as_deref(), Some(why));
+    assert!(why.len() < 80, "whole on 80 columns");
     a.notice = None;
     with_the_first_held(&mut a, ALONG);
     assert_eq!(a.notice, None, "said once");
@@ -392,7 +393,7 @@ fn a_fan_that_goes_along_is_explained_and_nothing_of_it_is_saved() {
     for page in ['1', '3'] {
         key(&mut a, KeyCode::Char(page));
         assert_eq!(key(&mut a, KeyCode::Char('a')), Some(Request::Release { fan: 1 }));
-        let why = "fan 1 goes with fan 0: the Mac runs every fan or none · give fan 0 back too";
+        let why = "fan 1 goes with fan 0: the Mac runs none until fan 0 is given back too";
         assert_eq!(a.notice.as_deref(), Some(why), "on page {page}");
         assert!(why.len() < 80, "whole on 80 columns");
     }
