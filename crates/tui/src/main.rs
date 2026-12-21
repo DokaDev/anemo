@@ -36,7 +36,7 @@ use std::mem::ManuallyDrop;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
 use anemo_core::control::{Controller, Request};
@@ -56,10 +56,13 @@ use tokio::time::{self, MissedTickBehavior};
 
 use crate::app::{App, ReadOnly};
 use crate::cli::Parsed;
+use crate::config::Curves;
+use crate::daemon::aside::{self, Link};
 use crate::device::{Command, Device, Message};
 use crate::elevate::{Screen, Step, Want};
 use crate::icons::Icons;
 use crate::lease::{Lease, Refused, Taken};
+use crate::system_curves::Place;
 use crate::theme::Theme;
 
 /// SIGCONT on macOS: the process was stopped and goes on, so the screen needs drawing again.
@@ -120,6 +123,16 @@ fn main() -> ExitCode {
         Err(step) => return ask_or_say(step, "controlling the fans", &args),
     };
     let boot = if allowed.is_ok() { system::boot_session() } else { None };
+    // The daemon steps aside for as long as this is kept: until the fans are handed back below, or
+    // until this process is gone, however it ends.
+    let link = Arc::new(Link::new(Path::new(lease::DIR), lease::OWNER));
+    if allowed.is_ok()
+        && has_fans
+        && let Some(why) = link.ask(ASIDE_WITHIN)
+    {
+        say(format!("the daemon does not step aside: {why}"));
+    }
+    let place = Place::system();
     let take =
         move |smc: &AppleSmc, found: fn()| Lease::take(smc, Path::new(lease::DIR), lease::OWNER, boot.clone(), found);
     let (first, control, lease) = start(&mut sampler, allowed, |smc| {
@@ -152,7 +165,16 @@ fn main() -> ExitCode {
     let (commands, inbox) = std_mpsc::channel();
     let mut device = Device::new(sampler, control.ok(), lease);
     if busy {
-        device = device.waiting(Box::new(move |smc| take(smc, || {})));
+        let link = link.clone();
+        device = device.waiting(Box::new(move |smc| {
+            let taken = take(smc, || {});
+            // Whoever has it may be a daemon that started since. Its answer is not waited for long:
+            // the next try finds the lease free.
+            if matches!(taken, Err(Refused::Busy)) {
+                link.ask(Duration::from_secs(1));
+            }
+            taken
+        }));
     }
     for request in follow {
         let _ = commands.send(Command::Control(request));
@@ -169,13 +191,21 @@ fn main() -> ExitCode {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
     let outcome = match runtime {
         Ok(runtime) => panic::catch_unwind(AssertUnwindSafe(|| {
-            runtime.block_on(run(app, messages, commands.clone(), curves_file.as_deref()))
+            let files = CurveFiles { own: curves_file.as_deref(), daemon: Some((&place, &|| link.daemon())) };
+            runtime.block_on(run(app, messages, commands.clone(), files))
         })),
-        Err(e) => Ok((Err(e), false, None)),
+        Err(e) => Ok(Ended { result: Err(e), owned: false, no_lease: None, curves: None }),
     };
     // Ending the device thread hands back every fan anemo holds: wait for it, whatever happened.
-    if outcome.as_ref().map_or(true, |(_, owned, _)| *owned) {
+    if outcome.as_ref().map_or(true, |ended| ended.owned) {
         say("handing the fans back to the system…");
+    }
+    // Before the lease is let go: a daemon that started meanwhile waits for it, and reads them then.
+    if let Ok(Ended { curves: Some(curves), .. }) = &outcome
+        && link.daemon()
+        && let Err(e) = place.write(curves)
+    {
+        say(format!("the daemon goes on with the curves it had: {e}"));
     }
     let _ = commands.send(Command::Quit);
     drop(commands);
@@ -183,17 +213,19 @@ fn main() -> ExitCode {
     if !all_back {
         say("not every fan went back to the system: run `anemo --restore`, or restart the Mac");
     }
-    if let Ok((_, _, Some(why))) = &outcome {
+    // Now the daemon goes on.
+    link.end();
+    if let Ok(Ended { no_lease: Some(why), .. }) = &outcome {
         say(why);
     }
-    match outcome {
+    match outcome.map(|ended| ended.result) {
         Err(panic) => panic::resume_unwind(panic),
-        Ok((Err(e), ..)) => {
+        Ok(Err(e)) => {
             say(e);
             ExitCode::FAILURE
         }
-        Ok((Ok(()), ..)) if !all_back => ExitCode::FAILURE,
-        Ok((Ok(()), ..)) => ExitCode::SUCCESS,
+        Ok(Ok(())) if !all_back => ExitCode::FAILURE,
+        Ok(Ok(())) => ExitCode::SUCCESS,
     }
 }
 
@@ -433,12 +465,24 @@ fn daemon(root: bool) -> ExitCode {
     }
 }
 
+/// Why the fans are not handed back now: who may hold them, and would take them again.
+fn in_the_way(daemon: bool, others: &[u32]) -> Option<String> {
+    if daemon {
+        let why = "the anemo daemon runs, and hands back by itself what a killed anemo held";
+        Some(format!("{why}; to have a fan it follows a curve with back, set it to Mac in anemo"))
+    } else if !others.is_empty() {
+        Some(format!("another anemo runs as root (pid {others:?}) and may hold the fans: quit it first"))
+    } else {
+        None
+    }
+}
+
 /// `--restore`: hands every fan back to the system, for when anemo was killed holding one.
 fn restore() -> ExitCode {
     // anemo 0.2.0 takes no lease; without root (a view) it cannot take a fan.
     let others = system::root_others_named("anemo").unwrap_or_default();
-    if !others.is_empty() {
-        say(format!("another anemo runs as root (pid {others:?}) and may hold the fans: quit it first"));
+    if let Some(why) = in_the_way(aside::runs(Path::new(lease::DIR), lease::OWNER), &others) {
+        say(why);
         return ExitCode::from(2);
     }
     let lease = Lease::acquire(Path::new(lease::DIR), lease::OWNER, system::boot_session());
@@ -498,25 +542,76 @@ fn restore_with<S: SmcIo>(
     0
 }
 
-/// Runs the UI. Whether anemo owned a fan when it ended, so the caller can say it hands them back,
-/// and why the control lease could not be taken meanwhile, when it could not.
+/// How long anemo waits for the daemon to step aside: longer than handing back two fans that refuse
+/// takes it. If it takes longer still, anemo waits for the lease with its screen open.
+const ASIDE_WITHIN: Duration = Duration::from_secs(15);
+
+/// Where the curves are saved.
+#[derive(Clone, Copy)]
+struct CurveFiles<'a> {
+    /// The user's, when it can be used.
+    own: Option<&'a Path>,
+    /// The daemon's, and whether there is a daemon to read it.
+    daemon: Option<(&'a Place, &'a dyn Fn() -> bool)>,
+}
+
+/// How the UI ended.
+struct Ended {
+    result: io::Result<()>,
+    /// anemo owned a fan: the caller says that it hands them back.
+    owned: bool,
+    /// Why the control lease could not be taken meanwhile, when it could not.
+    no_lease: Option<String>,
+    /// The curves a daemon is to go on with, when they are anemo's to say.
+    curves: Option<Curves>,
+}
+
+/// The curves the daemon is to have: those of an anemo that controls the fans, read from the
+/// user's file and saved there. A fan set to Mac, or to a fixed speed, follows none.
+fn for_daemon(app: &App, own: Option<&Path>) -> Option<Curves> {
+    let theirs = app.control().is_some() && own.is_some() && app.curves_problem.is_none();
+    theirs.then(|| app.curves.clone())
+}
+
+/// Writes the daemon's curves at once when what is to follow changed since it was last `handed`
+/// on: were anemo killed, no fan may come back under a curve it was taken off.
+fn hand_on(app: &mut App, files: CurveFiles<'_>, handed: &mut Option<Vec<u8>>) {
+    let Some(curves) = for_daemon(app, files.own) else { return };
+    let follow: Vec<u8> = curves.fans.iter().filter(|(_, fan)| fan.follow).map(|(fan, _)| *fan).collect();
+    if handed.as_ref() != Some(&follow) {
+        *handed = Some(follow);
+        write_daemons(app, files, &curves);
+    }
+}
+
+fn write_daemons(app: &mut App, files: CurveFiles<'_>, curves: &Curves) {
+    if let Some((place, there)) = files.daemon
+        && there()
+        && let Err(e) = place.write(curves)
+    {
+        app.notice = Some(format!("the daemon does not get these curves: {e}"));
+    }
+}
+
+/// Runs the UI.
 async fn run(
     mut app: App,
     mut messages: mpsc::Receiver<Message>,
     commands: std_mpsc::Sender<Command>,
-    curves_file: Option<&Path>,
-) -> (io::Result<()>, bool, Option<String>) {
+    files: CurveFiles<'_>,
+) -> Ended {
     let result = match open_terminal() {
         // Never dropped: ratatui's Terminal prints from its drop when it cannot show the cursor,
         // and printing to a dead terminal panics (see install_panic_hook).
         Ok(terminal) => {
             let mut terminal = ManuallyDrop::new(terminal);
-            event_loop(&mut terminal, &mut app, &mut messages, &commands, curves_file).await
+            event_loop(&mut terminal, &mut app, &mut messages, &commands, files).await
         }
         Err(e) => Err(e),
     };
     restore_terminal();
-    (result, app.owns_any(), app.no_lease)
+    let curves = for_daemon(&app, files.own);
+    Ended { result, owned: app.owns_any(), no_lease: app.no_lease, curves }
 }
 
 /// The full-screen terminal, set up without ratatui's panic hook (see `install_panic_hook`).
@@ -587,6 +682,8 @@ fn take_over(app: &mut App, curves_file: Option<&Path>, unsaved: bool, up: Durat
             }
             Err(why) => {
                 app.notice = Some(format!("{why} · no curve is followed"));
+                // Neither saved over nor handed on.
+                app.curves_problem = Some(format!("{why} · edits not saved"));
                 return Vec::new();
             }
         }
@@ -599,7 +696,7 @@ async fn event_loop(
     app: &mut App,
     messages: &mut mpsc::Receiver<Message>,
     commands: &std_mpsc::Sender<Command>,
-    curves_file: Option<&Path>,
+    files: CurveFiles<'_>,
 ) -> io::Result<()> {
     let began = Instant::now();
     let mut events = EventStream::new();
@@ -621,7 +718,9 @@ async fn event_loop(
     let mut frames = time::interval(spin::FRAME);
     frames.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut others = Others::new();
+    let mut handed = None;
     let result = loop {
+        hand_on(app, files, &mut handed);
         others.look(app, Instant::now(), || system::root_others_named("anemo").map(|pids| !pids.is_empty()));
         app.advance_spin(Instant::now());
         if let Err(e) = terminal.draw(|frame| ui::render(frame, app)) {
@@ -637,7 +736,7 @@ async fn event_loop(
                         app.on_message(message);
                     }
                     if waited && app.control().is_some() {
-                        for request in take_over(app, curves_file, unsaved, began.elapsed()) {
+                        for request in take_over(app, files.own, unsaved, began.elapsed()) {
                             let _ = commands.send(Command::Control(request));
                         }
                     }
@@ -646,7 +745,9 @@ async fn event_loop(
             },
             event = events.next() => match event {
                 Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
-                    if let Some(request) = app.on_key(key) {
+                    let request = app.on_key(key);
+                    hand_on(app, files, &mut handed);
+                    if let Some(request) = request {
                         // The device thread outlives this loop; a failed send means it died,
                         // which the next message reports.
                         let _ = commands.send(Command::Control(request));
@@ -658,7 +759,9 @@ async fn event_loop(
                     }
                 }
                 Some(Ok(Event::Mouse(mouse))) => {
-                    if let Some(request) = app.on_mouse(mouse) {
+                    let request = app.on_mouse(mouse);
+                    hand_on(app, files, &mut handed);
+                    if let Some(request) = request {
                         let _ = commands.send(Command::Control(request));
                     }
                     unsaved |= app.take_curves_changed();
@@ -691,21 +794,24 @@ async fn event_loop(
             break Ok(());
         }
         if unsaved && saved_at.elapsed() >= Duration::from_secs(1) {
-            save_curves(app, curves_file);
+            save_curves(app, files);
             unsaved = false;
             saved_at = Instant::now();
         }
     };
     if unsaved {
-        save_curves(app, curves_file);
+        save_curves(app, files);
     }
     result
 }
 
 /// Saves the curves, leaving a notice when it cannot.
-fn save_curves(app: &mut App, curves_file: Option<&Path>) {
-    let Some(path) = curves_file else { return };
+fn save_curves(app: &mut App, files: CurveFiles<'_>) {
+    let Some(path) = files.own.filter(|_| app.curves_problem.is_none()) else { return };
     if let Err(e) = config::save(path, &app.curves) {
         app.notice = Some(format!("cannot save the curves to {}: {e}", path.display()));
+    }
+    if let Some(curves) = for_daemon(app, files.own) {
+        write_daemons(app, files, &curves);
     }
 }

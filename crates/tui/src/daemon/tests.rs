@@ -15,7 +15,7 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(name: &str) -> Scratch {
-        let top = std::env::temp_dir().join(format!("anemo-daemon-{}-{name}", std::process::id()));
+        let top = std::env::temp_dir().join(format!("anemo-d-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&top);
         fs::create_dir_all(top.join("Support")).unwrap();
         Scratch(top)
@@ -1063,4 +1063,267 @@ fn whenever_it_writes_the_watchdog_knows_that_the_lease_is_its_own() {
     let pulse = setup.pulse.clone();
     let idles = |log: &str| log.contains("\nidle\n") && !pulse.has_lease();
     assert_eq!(s.run_as(setup, false, || Ok(smc.clone()), idles).0, 0);
+}
+
+/// An anemo with a screen, on a thread of its own: it asks the daemon in `s` to step aside, then
+/// does `with` what it got.
+fn an_anemo<T: Send + 'static>(s: &Scratch, with: impl FnOnce(aside::Held) -> T + Send + 'static) -> JoinHandle<T> {
+    let setup = setup(&s.0);
+    thread::spawn(move || {
+        // The daemon may only just start.
+        let until = Instant::now() + Duration::from_secs(10);
+        while !aside::runs(&setup.lease_dir, setup.owner) {
+            assert!(Instant::now() < until, "no daemon listens");
+            thread::sleep(Duration::from_millis(5));
+        }
+        match aside::ask(&setup.lease_dir, setup.owner, Duration::from_secs(10)) {
+            aside::Asked::Aside(held) => with(held),
+            other => panic!("{other:?}"),
+        }
+    })
+}
+
+#[test]
+fn it_steps_aside_for_an_anemo_and_goes_on_with_the_curves_that_one_left() {
+    let s = Scratch::following("aside", &[0, 1]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let mut anemo = None;
+    let mut done = false;
+    let (code, log) = s.run(
+        || Ok(smc.clone()),
+        |log| {
+            if anemo.is_none() && log.matches("following its curve").count() == 2 {
+                let (smc, top) = (smc.clone(), s.0.clone());
+                anemo = Some(an_anemo(&s, move |held| {
+                    let setup = setup(&top);
+                    assert_eq!(modes(&smc), BACK, "handed back by the time it answers");
+                    let taken = Lease::take(&smc, &setup.lease_dir, setup.owner, setup.boot, || panic!("no mark"));
+                    let lease = taken.unwrap().lease;
+                    assert!(fs::read_to_string(top.join("run/status.toml")).unwrap().contains("state = \"aside\""));
+                    let written = smc.writes().len();
+                    thread::sleep(Duration::from_millis(300));
+                    assert_eq!(smc.writes().len(), written, "and nothing is written while it is aside");
+                    // Fan 0 is the Mac's from now on.
+                    let mut curves = Curves::default();
+                    curves.fan_mut(1).follow = true;
+                    setup.curves.write(&curves).unwrap();
+                    drop(lease);
+                    drop(held);
+                    written
+                }));
+            }
+            done |= anemo.as_ref().is_some_and(JoinHandle::is_finished);
+            done && log.matches("fan 1: following").count() == 2
+        },
+    );
+    let written = anemo.unwrap().join().unwrap();
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+    assert!(smc.writes()[written..].iter().all(|(key, _)| !key.starts_with("F0")), "taken off its curve: {log}");
+    assert!(log.contains("standing aside") && log.contains("it ended: going on"));
+}
+
+#[test]
+fn whatever_it_does_it_steps_aside_and_afterwards_reads_the_curves_anew() {
+    // Idle; waiting for another's lease; waiting to try again.
+    for state in ["idle", "waits", "retries"] {
+        let s = Scratch::new(&format!("a-{state}"));
+        let smc = Arc::new(FakeSmc::m3_pro());
+        let mut lease = None;
+        match state {
+            "idle" => {}
+            "waits" => lease = Some(s.acquire().unwrap()),
+            _ => {}
+        }
+        let broken = Arc::new(AtomicBool::new(state == "retries"));
+        let setup = Setup { retry_first: Duration::from_secs(600), ..setup(&s.0) };
+        let (mut anemo, mut lease) = (None, lease);
+        let (smc2, broken2) = (smc.clone(), broken.clone());
+        let open = move || if broken2.load(Ordering::SeqCst) { Err(SmcError::NoService) } else { Ok(smc2.clone()) };
+        let (code, log) = s.run_as(setup, false, open, |log| {
+            let there = ["\nidle\n", "waiting until it ends", "trying again"].iter().any(|words| log.contains(words));
+            if anemo.is_none() && there {
+                lease = None;
+                broken.store(false, Ordering::SeqCst);
+                let top = s.0.clone();
+                anemo = Some(an_anemo(&s, move |held| {
+                    let mut curves = Curves::default();
+                    curves.fan_mut(0).follow = true;
+                    self::setup(&top).curves.write(&curves).unwrap();
+                    drop(held);
+                }));
+            }
+            log.contains("fan 0: following")
+        });
+        anemo.unwrap().join().unwrap();
+        assert_eq!((code, modes(&smc)), (0, BACK), "{state}: {log}");
+    }
+}
+
+#[test]
+fn an_anemo_killed_while_it_is_aside_has_its_fans_handed_back() {
+    let s = Scratch::following("a-killed", &[1]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let mut anemo = None;
+    let (code, log) = s.run(
+        || Ok(smc.clone()),
+        |log| {
+            if anemo.is_none() && log.contains("fan 1: following") {
+                let (smc, top) = (smc.clone(), s.0.clone());
+                anemo = Some(an_anemo(&s, move |held| {
+                    let setup = setup(&top);
+                    let mut lease = Lease::acquire(&setup.lease_dir, setup.owner, setup.boot).unwrap();
+                    lease.mark().unwrap();
+                    smc.set_u8("F0Md", 1);
+                    // Killed: the kernel closes both, in whatever order, and the mark stays.
+                    drop(held);
+                    thread::sleep(Duration::from_millis(50));
+                    drop(lease);
+                }));
+            }
+            log.matches("fan 1: following").count() == 2
+        },
+    );
+    anemo.unwrap().join().unwrap();
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+    assert!(log.contains("left its mark"), "{log}");
+}
+
+#[test]
+fn a_fan_that_refuses_is_left_to_the_anemo_it_steps_aside_for() {
+    let s = Scratch::following("a-stuck", &[0]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let mut anemo = None;
+    let (code, log) = s.run(
+        || Ok(smc.clone()),
+        |log| {
+            if anemo.is_none() && log.contains("fan 0: following") {
+                smc.refuse("F0Md", 0x86);
+                let (smc, top) = (smc.clone(), s.0.clone());
+                anemo = Some(an_anemo(&s, move |held| {
+                    let setup = setup(&top);
+                    let taken = Lease::take(&smc, &setup.lease_dir, setup.owner, setup.boot, || {}).unwrap();
+                    let stuck = taken.stuck.len();
+                    smc.allow("F0Md");
+                    drop((taken, held));
+                    stuck
+                }));
+            }
+            anemo.as_ref().is_some_and(JoinHandle::is_finished) && log.matches("fan 0: following").count() == 2
+        },
+    );
+    assert_eq!(anemo.unwrap().join().unwrap(), 1, "it finds the mark, and the fan");
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+}
+
+#[test]
+fn it_goes_on_only_when_the_last_anemo_is_gone_and_ends_when_told_to_meanwhile() {
+    let s = Scratch::following("a-two", &[0]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let mut anemos: Option<JoinHandle<Instant>> = None;
+    let (code, log) = s.run(
+        || Ok(smc.clone()),
+        |log| {
+            if anemos.is_none() && log.contains("fan 0: following") {
+                let top = s.0.clone();
+                anemos = Some(an_anemo(&s, move |first| {
+                    let setup = setup(&top);
+                    let second = aside::ask(&setup.lease_dir, setup.owner, Duration::from_secs(10));
+                    assert!(matches!(second, aside::Asked::Aside(_)), "{second:?}");
+                    drop(first);
+                    thread::sleep(Duration::from_millis(300));
+                    assert!(!fs::read_to_string(top.join("run/status.toml")).unwrap().contains("running"));
+                    drop(second);
+                    Instant::now()
+                }));
+            }
+            log.matches("fan 0: following").count() == 2
+        },
+    );
+    anemos.unwrap().join().unwrap();
+    assert_eq!(code, 0, "{log}");
+    assert_eq!(log.matches("going on").count(), 1, "{log}");
+    // Told to end while it is aside.
+    let mut anemo = None;
+    let (code, log) = s.run(
+        || Ok(smc.clone()),
+        |log| {
+            if anemo.is_none() && log.contains("fan 0: following") {
+                anemo = Some(an_anemo(&s, |held| held));
+            }
+            anemo.as_ref().is_some_and(JoinHandle::is_finished)
+        },
+    );
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+    assert!(!s.run_dir("control.sock").exists() && !s.run_dir("status.toml").exists());
+}
+
+#[test]
+fn a_second_daemon_ends_and_leaves_the_first_its_socket() {
+    let s = Scratch::following("a-second", &[0]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let mut second = None;
+    let (code, _) = s.run(
+        || Ok(smc.clone()),
+        |log| {
+            if second.is_none() && log.contains("fan 0: following") {
+                let (smc, top) = (smc.clone(), s.0.clone());
+                second = Some(thread::spawn(move || {
+                    let mut said = String::new();
+                    let mut log = Log::new(|line| said.push_str(line));
+                    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                    let code =
+                        runtime.block_on(run(&setup(&top), || Ok(smc.clone()), &mut log, std::future::pending()));
+                    drop(log);
+                    (code, said)
+                }));
+            }
+            second.as_ref().is_some_and(JoinHandle::is_finished)
+        },
+    );
+    let (second, said) = second.unwrap().join().unwrap();
+    assert_eq!((code, second), (0, 1));
+    assert!(said.contains("another daemon runs"), "{said}");
+}
+
+/// Set for an anemo in a process of its own: the folder of the daemon it asks.
+const ANEMO: &str = "ANEMO_TEST_ASKS_IN";
+
+/// Not a test of itself: an anemo that has the daemon step aside, takes the lease and a fan, and
+/// hangs, for the test that kills it.
+#[test]
+fn an_anemo_in_a_process() {
+    let Some(top) = std::env::var_os(ANEMO).map(PathBuf::from) else { return };
+    let setup = setup(&top);
+    let _held = aside::ask(&setup.lease_dir, setup.owner, Duration::from_secs(10));
+    Lease::acquire(&setup.lease_dir, setup.owner, setup.boot)
+        .map(|mut lease| {
+            lease.mark().unwrap();
+            fs::write(top.join("aside"), "").unwrap();
+            thread::sleep(Duration::from_secs(60));
+        })
+        .unwrap();
+}
+
+#[test]
+fn killing_the_anemo_has_the_daemon_go_on() {
+    let s = Scratch::following("a-kill9", &[0, 1]);
+    let daemon = Child::start(&s, false);
+    let mut process = Process::new(std::env::current_exe().unwrap());
+    process.args(["--exact", "daemon::tests::an_anemo_in_a_process"]).env(ANEMO, &s.0).stdout(Stdio::null());
+    let anemo = Child(process.stderr(Stdio::null()).spawn().unwrap());
+    let until = Instant::now() + Duration::from_secs(20);
+    let wait_for = |what: &dyn Fn() -> bool| {
+        while !what() {
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_for(&|| s.0.join("aside").exists());
+    assert!(!follows(&s.0));
+    anemo.signal("KILL");
+    wait_for(&|| follows(&s.0));
+    daemon.signal("TERM");
+    let (code, log) = daemon.end();
+    assert_eq!(code, Some(40), "{log}");
+    assert!(log.contains("left its mark") && log.contains("it ended: going on"), "{log}");
 }

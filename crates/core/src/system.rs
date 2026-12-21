@@ -1,17 +1,34 @@
 //! Which Mac this is, for the header: its model identifier and chip; whether anemo runs as
-//! root (writes to the SMC need it); whether another fan app runs; which boot this is.
+//! root (writes to the SMC need it); who is at the other end of a socket; whether another fan app
+//! runs; which boot this is.
 #![allow(unsafe_code)]
 
+use std::io;
+use std::os::fd::AsRawFd as _;
+use std::os::unix::net::UnixStream;
 use std::process::Command;
 
 unsafe extern "C" {
     fn geteuid() -> u32;
+    fn getpeereid(socket: i32, uid: *mut u32, gid: *mut u32) -> i32;
 }
 
 /// Whether this process runs as root, which writes to the SMC need.
 pub fn is_root() -> bool {
     // SAFETY: geteuid has no preconditions and cannot fail.
     unsafe { geteuid() == 0 }
+}
+
+/// The user the process at the other end of a connected socket runs as, as the kernel knows it.
+pub fn peer_uid(socket: &UnixStream) -> io::Result<u32> {
+    let (mut uid, mut gid) = (0, 0);
+    // SAFETY: the socket is open for as long as it is borrowed, and both pointers are to values
+    // that outlive the call.
+    if unsafe { getpeereid(socket.as_raw_fd(), &mut uid, &mut gid) } == 0 {
+        Ok(uid)
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// The processes of exactly this name that run as root, other than this one (`pgrep -x -u 0`).
@@ -74,5 +91,12 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(listed, is_root());
+    }
+
+    #[test]
+    fn the_other_end_of_a_socket_is_known() {
+        let (one, _other) = UnixStream::pair().unwrap();
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        assert_eq!(peer_uid(&one).unwrap(), unsafe { geteuid() });
     }
 }
