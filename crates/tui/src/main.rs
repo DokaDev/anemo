@@ -22,6 +22,8 @@ mod lease;
 mod mode;
 mod slider;
 mod spin;
+#[cfg_attr(not(test), expect(dead_code, reason = "what follows these curves, the daemon, is the next step"))]
+mod system_curves;
 mod theme;
 mod ui;
 
