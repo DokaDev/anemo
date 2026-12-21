@@ -31,3 +31,16 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+
+  # The workflows (with the shell of their steps) and the scripts they run.
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: actionlint
+        run: bash .github/scripts/check-tools.sh actionlint
+      - run: actionlint -color
+      - run: shellcheck .github/scripts/*.sh scripts/*.sh
