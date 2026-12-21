@@ -527,6 +527,101 @@ fn a_fan_the_firmware_never_lets_go_of_is_handed_back() {
     assert_eq!(r.smc.u8_of("F0Md"), Some(3), "the firmware holds it again");
 }
 
+/// A Mac whose fans another anemo handed back just now: the system has not taken them back yet.
+/// They read 0, and refuse all the same; once unlocked, for `tries` more tries.
+fn just_handed_back(tries: u32) -> Rig {
+    let smc = FakeSmc::m3_pro();
+    smc.lock_manual(tries);
+    smc.reclaim_late();
+    smc.set_u8("F0Md", 0);
+    smc.set_u8("F1Md", 0);
+    rig(smc)
+}
+
+#[test]
+fn a_fan_asked_for_just_after_it_was_handed_back_is_waited_for() {
+    let mut r = rig(FakeSmc::m3_pro());
+    r.smc.lock_manual(0);
+    r.smc.reclaim_late();
+    r.request(hold(0, 2000.0), 0);
+    r.step(100);
+    assert_eq!(r.fan(0), held(2000.0));
+    r.request(Request::Release { fan: 0 }, 1000);
+    let before = r.smc.writes().len();
+    r.request(hold(0, 2500.0), 2500);
+    assert_eq!(r.fan(0), FanControl::Taking { target: 2500.0 }, "refused, but not for good");
+    r.step(2600);
+    r.step(2700);
+    assert_eq!(r.fan(0), FanControl::Taking { target: 2500.0 });
+    assert_eq!(r.smc.writes().len(), before, "no unlock for a fan whose mode reads 0");
+    r.smc.reclaim();
+    r.step(2800);
+    assert_eq!(r.smc.u8_of("Ftst"), Some(1), "the system has it, so it is unlocked");
+    r.step(2900);
+    assert_eq!(r.fan(0), held(2500.0));
+    r.request(Request::Release { fan: 0 }, 5000);
+    assert_eq!((r.smc.u8_of("F0Md"), r.smc.u8_of("Ftst")), (Some(0), Some(0)));
+}
+
+#[test]
+fn the_wait_for_the_system_is_not_taken_off_the_unlock() {
+    let mut r = just_handed_back(u32::MAX);
+    r.request(hold(0, 3000.0), 0);
+    let reclaimed = RECLAIM_TIMEOUT.as_millis() as u64 - 100;
+    r.step(reclaimed - 100);
+    r.smc.reclaim();
+    r.step(reclaimed);
+    r.step(reclaimed + 14_900);
+    assert_eq!(r.fan(0), FanControl::Taking { target: 3000.0 });
+    r.step(reclaimed + 15_000);
+    assert_eq!(r.fan(0), FanControl::Failed(ControlError::Timeout));
+    assert_eq!(r.smc.u8_of("Ftst"), Some(0), "the unlock is undone");
+}
+
+#[test]
+fn a_fan_that_goes_on_refusing_without_being_held_is_given_up_as_refused() {
+    let mut r = just_handed_back(0);
+    r.request(hold(0, 3000.0), 0);
+    let limit = RECLAIM_TIMEOUT.as_millis() as u64;
+    r.step(limit - 100);
+    assert_eq!(r.fan(0), FanControl::Taking { target: 3000.0 });
+    r.step(limit);
+    assert_eq!(r.fan(0), FanControl::Failed(ControlError::Refused(SmcError::Result(0x82))));
+    assert_eq!(r.written(), ["F0Md=0"], "never an unlock");
+}
+
+#[test]
+fn a_fan_another_program_takes_while_the_system_takes_it_back_is_left_to_it() {
+    let mut r = just_handed_back(0);
+    r.request(follow(0, crate::curve::Preset::Balanced), 0);
+    r.smc.set_u8("F0Md", 1);
+    r.smc.set_flt("F0Tg", 4000.0);
+    r.step(100);
+    assert_eq!(r.fan(0), FanControl::Failed(ControlError::Busy));
+    r.step(200);
+    assert!(r.control.release_all(&*r.smc));
+    assert!(r.smc.writes().is_empty(), "nothing is written to its fan");
+}
+
+#[test]
+fn a_fan_asked_for_while_another_is_being_unlocked_is_waited_for_as_long() {
+    let smc = FakeSmc::m3_pro();
+    smc.lock_manual(4);
+    let mut r = rig(smc);
+    r.request(hold(0, 3000.0), 0);
+    assert_eq!(r.smc.u8_of("Ftst"), Some(1));
+    // The firmware lets go of both, and refuses for some seconds more.
+    r.smc.set_u8("F0Md", 0);
+    r.smc.set_u8("F1Md", 0);
+    r.request(hold(1, 3000.0), 1000);
+    assert_eq!(r.fan(1), FanControl::Taking { target: 3000.0 });
+    let late = 1000 + RECLAIM_TIMEOUT.as_millis() as u64 + 1000;
+    r.step(late);
+    assert_eq!(r.fan(1), FanControl::Taking { target: 3000.0 }, "Ftst is set: it gets the time of an unlock");
+    r.step(late + 100);
+    assert_eq!(r.fan(1), held(3000.0));
+}
+
 #[test]
 fn a_resting_fan_that_reads_manual_again_just_after_it_was_handed_back_is_handed_back_again() {
     let mut r = rig(FakeSmc::m3_pro());

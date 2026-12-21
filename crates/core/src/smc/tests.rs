@@ -93,7 +93,7 @@ fn a_locked_smc_wants_the_unlock_then_some_tries() {
     smc.lock_manual(2);
     let (md, ftst) = (Key::from_static("F0Md"), Key::from_static("Ftst"));
     let (md_info, ftst_info) = (smc.key_info(md).unwrap(), smc.key_info(ftst).unwrap());
-    assert_eq!(smc.write_with(md, md_info, &[1]), Err(SmcError::Result(fake::RESULT_LOCKED)));
+    assert_eq!(smc.write_with(md, md_info, &[1]), Err(SmcError::Result(RESULT_LOCKED)));
     smc.write_with(ftst, ftst_info, &[1]).unwrap();
     assert!(smc.write_with(md, md_info, &[1]).is_err());
     assert!(smc.write_with(md, md_info, &[1]).is_err());
@@ -101,4 +101,11 @@ fn a_locked_smc_wants_the_unlock_then_some_tries() {
     assert_eq!(smc.u8_of("F0Md"), Some(1));
     // Handing back is never refused.
     smc.write_with(md, md_info, &[0]).unwrap();
+    // The system may take its time to have the fan again.
+    smc.reclaim_late();
+    smc.write_with(ftst, ftst_info, &[0]).unwrap();
+    assert_eq!(smc.u8_of("F0Md"), Some(0));
+    assert_eq!(smc.write_with(md, md_info, &[1]), Err(SmcError::Result(RESULT_LOCKED)));
+    smc.reclaim();
+    assert_eq!(smc.u8_of("F0Md"), Some(3));
 }

@@ -3,7 +3,9 @@
 //! A fan is held by writing its mode, `F{n}Md=1`, then its target, `F{n}Tg`. Where the firmware
 //! holds the fans itself (mode 3, on some chips), the mode write is refused until `Ftst=1`
 //! unlocks it, which can take seconds: the fan is then *taking*, and [`Controller::step`]
-//! retries every [`RETRY_EVERY`] for up to [`UNLOCK_TIMEOUT`]. Handing back writes the mode to 0
+//! retries every [`RETRY_EVERY`] for up to [`UNLOCK_TIMEOUT`]. For some seconds after a hand-back
+//! the mode write is refused the same way while the mode reads 0, until the system has the fan
+//! again: that is waited for first, up to [`RECLAIM_TIMEOUT`]. Handing back writes the mode to 0
 //! and, once no fan is held, `Ftst=0` if anemo set it; both are read back. Writes need root.
 //!
 //! A fan is anemo's ([`FanControl::owned`]) from just before its mode is written until it reads
@@ -22,6 +24,7 @@
 //!   [`BlindPolicy::Release`], when none can be read it goes back to the system instead);
 //! - the unlock is written only when the fan's mode reads 3, the firmware holding it; any other
 //!   refusal is not answered with a write to `Ftst`;
+//! - a fan another program takes while anemo waits for it is left to that one, with no write;
 //! - while no CPU or GPU sensor reads, no fan is newly taken: nothing could guard it;
 //! - a mode key must be a one-byte `ui8 ` and a target a four-byte `flt `, else the fan is left
 //!   alone.
@@ -50,8 +53,11 @@ use crate::value;
 
 /// How often a mode write is retried while the firmware has not let go.
 pub const RETRY_EVERY: Duration = Duration::from_millis(100);
-/// How long to wait for the firmware to let go before giving up.
+/// How long to wait for the firmware to let go, once unlocked, before giving up.
 pub const UNLOCK_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long to wait for the system to have a fan again that was handed back just before, by this
+/// anemo or another: until then it refuses it as if it held it, and there is nothing to unlock.
+pub const RECLAIM_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long after it was last taken a held fan that the system took back is taken again.
 pub const RETAKE_EVERY: Duration = Duration::from_secs(5);
 /// How many retakes within [`RETAKE_WINDOW`] before anemo lets the system have the fan.
@@ -225,8 +231,10 @@ struct Slot {
     actual: Option<f64>,
     /// When the mode was last written or retried.
     last_try: Instant,
-    /// When taking began (for the unlock timeout).
+    /// When taking began, or the unlock for it, for the timeouts.
     taking_since: Instant,
+    /// The firmware was seen to hold it since taking began, so it is being unlocked.
+    unlocking: bool,
     /// When the system's takings back were answered, for the cap.
     retakes: Vec<Instant>,
     /// The curve it follows, when it does.
@@ -356,6 +364,7 @@ impl Controller {
                     actual: f.actual,
                     last_try: now,
                     taking_since: now,
+                    unlocking: false,
                     retakes: Vec::new(),
                     curve: None,
                     curve_at: now,
@@ -524,24 +533,17 @@ impl Controller {
             let since_try = now.saturating_duration_since(slot.last_try);
             match slot.state {
                 FanControl::Taking { target } if since_try >= RETRY_EVERY => {
+                    // While the system took it back, another program took it: that is not anemo's
+                    // to hand back, so nothing is written.
+                    if !slot.unlocking && read_u8(smc, slot.mode) == Ok(1) && !slot.late_write(smc) {
+                        self.slots[i].state = FanControl::Failed(ControlError::Busy);
+                        self.slots[i].curve = None;
+                        continue;
+                    }
                     self.slots[i].last_try = now;
                     match write_u8(smc, self.slots[i].mode, 1) {
                         Ok(()) => self.hold_at(smc, i, target),
-                        Err(SmcError::Result(_))
-                            if now.saturating_duration_since(self.slots[i].taking_since) >= UNLOCK_TIMEOUT =>
-                        {
-                            self.give_up(smc, i, ControlError::Timeout);
-                        }
-                        // The firmware still holds it: it may have dropped the unlock (a sleep,
-                        // another app). When the mode does not read 3, just try again.
-                        Err(SmcError::Result(_)) => {
-                            if read_u8(smc, self.slots[i].mode) == Ok(3)
-                                && let Err(e) = self.unlock(smc)
-                            {
-                                self.give_up(smc, i, e.into());
-                            }
-                        }
-                        Err(e) => self.give_up(smc, i, e.into()),
+                        Err(e) => self.refused(smc, i, e, now),
                     }
                 }
                 FanControl::NotBack if since_try >= NOT_BACK_RETRY => {
@@ -679,20 +681,47 @@ impl Controller {
         // anemo's from here: whatever happens next, it is handed back.
         slot.state = FanControl::Taking { target: rpm };
         slot.taking_since = now;
+        slot.unlocking = false;
         slot.handed_back = None;
         slot.reclaimed = false;
         let mode = slot.mode;
         match write_u8(smc, mode, 1) {
             Ok(()) => self.hold_at(smc, i, rpm),
-            // The firmware holds the fan (its mode reads 3): unlock, and keep trying from step().
-            Err(SmcError::Result(_)) if read_u8(smc, mode) == Ok(3) => {
+            Err(e) => self.refused(smc, i, e, now),
+        }
+    }
+
+    /// The mode write for fan `i`, being taken, was refused: unlocks it, leaves it to
+    /// [`step`](Self::step) to try again, or gives it up.
+    fn refused<S: SmcIo>(&mut self, smc: &S, i: usize, e: SmcError, now: Instant) {
+        // The firmware holds the fan while its mode reads 3, and then it is to be unlocked, again
+        // when the unlock was dropped (a sleep, another app).
+        let held = read_u8(smc, self.slots[i].mode) == Ok(3);
+        // An unlock made for another fan serves this one too.
+        let unlocked = self.ftst.is_some_and(|info| read_u8(smc, (FTST, info)) == Ok(1));
+        let slot = &mut self.slots[i];
+        if held && !slot.unlocking {
+            slot.unlocking = true;
+            slot.taking_since = now;
+        }
+        let waited = now.saturating_duration_since(slot.taking_since);
+        let (limit, too_long) = if slot.unlocking || unlocked {
+            (UNLOCK_TIMEOUT, ControlError::Timeout)
+        } else {
+            (RECLAIM_TIMEOUT, e.into())
+        };
+        match e {
+            SmcError::Result(_) if waited >= limit => self.give_up(smc, i, too_long),
+            SmcError::Result(_) if held => {
                 if let Err(e) = self.unlock(smc) {
                     self.give_up(smc, i, e.into());
                 }
             }
-            // Anything else (refused by IOKit, a result byte from a fan the firmware does not
-            // hold, a value the request cannot carry): no unlock is written for it.
-            Err(e) => self.give_up(smc, i, e.into()),
+            // The mode reads 0 while the system lets go of the fan, and while it takes it back.
+            SmcError::Result(_) if slot.unlocking || e.is_locked() => {}
+            // Anything else (refused by IOKit, another result byte from a fan the firmware does
+            // not hold, a value the request cannot carry): no unlock is written for it.
+            _ => self.give_up(smc, i, e.into()),
         }
     }
 
