@@ -166,16 +166,21 @@ pub fn recover<S: SmcIo>(smc: &S) -> Vec<(Key, Result<u8, SmcError>)> {
     hand_back_everything(smc)
 }
 
-/// Opens the lock file, making it and its folder when they are missing. `/var/run` can be
-/// written by more than root, so a folder that was already there is used only when it is a real
-/// one, `owner`'s, that nobody else can write.
-fn open_lock(dir: &Path, owner: u32) -> io::Result<File> {
+/// Makes the lease's folder when it is missing. `/var/run` can be written by more than root, so
+/// one that was already there is used only when it is a real one, `owner`'s, that nobody else can
+/// write.
+pub fn folder(dir: &Path, owner: u32) -> io::Result<()> {
     match DirBuilder::new().mode(0o755).create(dir) {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
         _ => {}
     }
     let meta = fs::symlink_metadata(dir)?;
-    check(dir, meta.is_dir(), &meta, owner)?;
+    check(dir, meta.is_dir(), &meta, owner)
+}
+
+/// Opens the lock file, making it and its folder when they are missing.
+fn open_lock(dir: &Path, owner: u32) -> io::Result<File> {
+    folder(dir, owner)?;
     let path = dir.join("control.lock");
     let file = OpenOptions::new()
         .read(true)
@@ -190,7 +195,8 @@ fn open_lock(dir: &Path, owner: u32) -> io::Result<File> {
     Ok(file)
 }
 
-fn check(path: &Path, right_kind: bool, meta: &fs::Metadata, owner: u32) -> io::Result<()> {
+/// Whether what is at `path` is of the right kind, `owner`'s, and writable by nobody else.
+pub fn check(path: &Path, right_kind: bool, meta: &fs::Metadata, owner: u32) -> io::Result<()> {
     let wrong = if !right_kind {
         "is not what anemo made"
     } else if meta.uid() != owner {

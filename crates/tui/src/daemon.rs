@@ -8,6 +8,9 @@
 //! fans go back to the Mac rather than to their maximum, and a fan that stopped following is
 //! asked for again later (`refollow`).
 //!
+//! An anemo with a screen that starts has it step aside, and it goes on, with the curves that one
+//! left it, once that is gone (`aside`).
+//!
 //! A thread of its own watches that it gets on (`watchdog`), and hands the fans back if it hangs.
 //!
 //! It keeps files beside the lease. Two are written only while it has it: `status.toml`, what it
@@ -18,6 +21,7 @@
 #[cfg(test)]
 mod tests;
 
+pub mod aside;
 mod refollow;
 mod watchdog;
 
@@ -38,13 +42,13 @@ use anemo_core::smc::{SmcError, SmcIo};
 use serde::Serialize;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
-use tokio::time::timeout;
 
 use crate::app::control_error;
 use crate::config;
 use crate::device::{Command, Device, Message};
 use crate::lease::{self, Lease, Refused, Taken};
 use crate::system_curves::Place;
+use aside::{Ask, Server};
 use refollow::{FIRST, LONGEST, Refollow};
 use watchdog::{Leased, Link, Pulse, Rescue};
 
@@ -209,9 +213,23 @@ enum End {
     Retry { why: String, soon: bool },
     /// Gone through anew at once.
     Again,
+    /// It is to step aside, with no fan held any more and no lease.
+    Aside,
 }
 
 impl End {
+    /// What waiting ended with. `back`: whether no fan is held then.
+    fn woken(woken: Woken, log: &mut Log<'_>, back: impl FnOnce() -> bool) -> End {
+        match woken {
+            Woken::Signal(signal) => {
+                log.say(format!("{signal}: ending"));
+                End::Over { back: back() }
+            }
+            Woken::Aside => End::Aside,
+            Woken::Alone => End::Again,
+        }
+    }
+
     fn later(why: impl Into<String>) -> End {
         End::Retry { why: why.into(), soon: false }
     }
@@ -239,11 +257,74 @@ fn marked(setup: &Setup) -> bool {
     setup.lease_dir.join(lease::MARKER).exists()
 }
 
-type Stop<'a, F> = Pin<&'a mut F>;
+/// What the daemon is woken by, whatever it waits for.
+struct Wake<'a, F> {
+    signal: Pin<&'a mut F>,
+    asks: mpsc::UnboundedReceiver<Ask>,
+    /// The anemo it is to be aside for.
+    clients: BTreeSet<u64>,
+    /// Those that wait to hear that it is.
+    waiting: Vec<std_mpsc::Sender<()>>,
+}
 
-/// The signal that said to end, when one does within `wait`.
-async fn stops_within<F: Future<Output = &'static str>>(stop: &mut Stop<'_, F>, wait: Duration) -> Option<F::Output> {
-    timeout(wait, stop.as_mut()).await.ok()
+enum Woken {
+    /// A signal says to end.
+    Signal(&'static str),
+    /// It is to step aside.
+    Aside,
+    /// The last anemo it was aside for is gone.
+    Alone,
+}
+
+impl<F: Future<Output = &'static str>> Wake<'_, F> {
+    /// The next thing that wakes it. When this is dropped before, nothing is lost.
+    async fn next(&mut self) -> Woken {
+        loop {
+            let ask = tokio::select! {
+                signal = self.signal.as_mut() => return Woken::Signal(signal),
+                Some(ask) = self.asks.recv() => ask,
+            };
+            match ask {
+                Ask::Aside { client, done } => {
+                    self.clients.insert(client);
+                    self.waiting.push(done);
+                    return Woken::Aside;
+                }
+                Ask::Gone { client } => {
+                    if self.clients.remove(&client) && self.clients.is_empty() {
+                        return Woken::Alone;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same, when it comes within `wait`. That an anemo is gone again is no news here: it was
+    /// not stepped aside for.
+    async fn within(&mut self, wait: Duration) -> Option<Woken> {
+        let until = tokio::time::Instant::now() + wait;
+        loop {
+            match tokio::time::timeout_at(until, self.next()).await {
+                Ok(Woken::Alone) => {}
+                woken => return woken.ok(),
+            }
+        }
+    }
+
+    /// Stays aside until every anemo that asked for it is gone. The signal, when one ends it.
+    async fn aside(&mut self, log: &mut Log<'_>) -> Option<&'static str> {
+        log.say("an anemo with a screen controls the fans: standing aside until it ends");
+        while !self.clients.is_empty() {
+            for done in self.waiting.drain(..) {
+                let _ = done.send(());
+            }
+            if let Woken::Signal(signal) = self.next().await {
+                return Some(signal);
+            }
+        }
+        log.say("it ended: going on");
+        None
+    }
 }
 
 async fn run<S: SmcIo + Send + 'static>(
@@ -252,7 +333,19 @@ async fn run<S: SmcIo + Send + 'static>(
     log: &mut Log<'_>,
     stop: impl Future<Output = &'static str>,
 ) -> u8 {
-    let mut stop = pin!(stop);
+    let (tell, asks) = mpsc::unbounded_channel();
+    let _server = match Server::start(&setup.lease_dir, setup.owner, tell.clone()) {
+        Ok(server) => Some(server),
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+            log.say("another daemon runs: ending");
+            return 1;
+        }
+        Err(e) => {
+            log.say(format!("an anemo with a screen cannot have it step aside: {e}"));
+            None
+        }
+    };
+    let mut wake = Wake { signal: pin!(stop), asks, clients: BTreeSet::new(), waiting: Vec::new() };
     let mut files = Files::new(&setup.lease_dir);
     let mut wait = setup.retry_first;
     let mut past = Past::default();
@@ -262,13 +355,26 @@ async fn run<S: SmcIo + Send + 'static>(
     if hangs > 0 && !left_behind(setup) {
         let pause = (FIRST * 2u32.saturating_pow(hangs - 1)).min(LONGEST);
         log.say(format!("it hung {hangs} times in a row with no fan held: waiting {} s first", pause.as_secs()));
-        end = watch(setup, log, &mut stop, Some(pause)).await;
+        end = watch(setup, log, &mut wake, Some(pause)).await;
     }
     let end = loop {
-        if let Some(end) = end {
-            break end;
-        }
-        match go(setup, &open, log, &mut files, &mut past, &mut stop).await {
+        let ended = match end.take() {
+            Some(end) => end,
+            None => go(setup, &open, log, &mut files, &mut past, &mut wake).await,
+        };
+        match ended {
+            End::Aside => match wake.aside(log).await {
+                Some(signal) => {
+                    log.say(format!("{signal}: ending"));
+                    break End::Over { back: !left_behind(setup) };
+                }
+                // The curves are read anew.
+                None => {
+                    log.unhush();
+                    past = Past::default();
+                    wait = setup.retry_first;
+                }
+            },
             End::Again => {
                 log.unhush();
                 wait = setup.retry_first;
@@ -287,11 +393,9 @@ async fn run<S: SmcIo + Send + 'static>(
                     wait = (wait * 2).min(LONGEST);
                     pause
                 };
-                if let Some(ended) = watch(setup, log, &mut stop, Some(pause)).await {
-                    end = Some(ended);
-                }
+                end = watch(setup, log, &mut wake, Some(pause)).await;
             }
-            ended => end = Some(ended),
+            ended => break ended,
         }
     };
     let well = matches!(end, End::Over { back: true });
@@ -310,7 +414,7 @@ async fn go<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
     log: &mut Log<'_>,
     files: &mut Files,
     past: &mut Past,
-    stop: &mut Stop<'_, F>,
+    wake: &mut Wake<'_, F>,
 ) -> End {
     let smc = match open() {
         Ok(smc) => smc,
@@ -326,7 +430,7 @@ async fn go<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
         Ok(count) => count,
         Err(e) => return End::later(crate::describe(&e)),
     };
-    let (taken, leased) = match lease(setup, &smc, log, stop).await {
+    let (taken, leased) = match lease(setup, &smc, log, wake).await {
         Ok(taken) => taken,
         Err(end) => return end,
     };
@@ -334,9 +438,8 @@ async fn go<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
         log.say(format!("a killed anemo left {key} held, and it did not come back at once: {e}"));
     }
     // Handing back takes seconds in which a signal may have come: it is seen once this waits.
-    if let Some(signal) = stops_within(stop, Duration::from_millis(10)).await {
-        log.say(format!("{signal}: ending"));
-        return End::Over { back: taken.stuck.is_empty() };
+    if let Some(woken) = wake.within(Duration::from_millis(10)).await {
+        return End::woken(woken, log, || taken.stuck.is_empty());
     }
     // The SMC answered all along: whatever hung before is over.
     files.answered();
@@ -354,7 +457,7 @@ async fn go<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
     if wanted.is_empty() && !stuck {
         files.status("idle", None, log);
         drop((taken, leased));
-        return idle(setup, log, past, stop).await;
+        return idle(setup, log, past, wake).await;
     }
     let mut sampler = match Sampler::discover(smc) {
         Ok(sampler) => sampler,
@@ -395,17 +498,17 @@ async fn go<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
     if wanted.is_empty() && !stuck {
         files.status("idle", None, log);
         drop((lease, leased));
-        return idle(setup, log, past, stop).await;
+        return idle(setup, log, past, wake).await;
     }
     let device = Device::new(sampler, Some(control.with_blind(BlindPolicy::Release)), Some(lease));
     log.unhush();
     let from = Instant::now() + if std::mem::take(&mut past.was_stuck) { FIRST } else { Duration::ZERO };
     let curves = Curves { wanted, from, until_back: !unread.is_empty() };
-    match follow(device, setup, curves, log, files, stop).await {
+    match follow(device, setup, curves, log, files, wake).await {
         // What was stuck is back.
         None if unread.is_empty() => {
             drop(leased);
-            idle(setup, log, past, stop).await
+            idle(setup, log, past, wake).await
         }
         None => {
             past.was_stuck = true;
@@ -421,7 +524,7 @@ async fn lease<S: SmcIo, F: Future<Output = &'static str>>(
     setup: &Setup,
     smc: &S,
     log: &mut Log<'_>,
-    stop: &mut Stop<'_, F>,
+    wake: &mut Wake<'_, F>,
 ) -> Result<(Taken, Leased), End> {
     let mut waiting = false;
     loop {
@@ -440,9 +543,8 @@ async fn lease<S: SmcIo, F: Future<Output = &'static str>>(
             }
             Err(Refused::Busy) => {}
         }
-        if let Some(signal) = stops_within(stop, setup.lock_every).await {
-            log.say(format!("{signal}: ending"));
-            return Err(End::Over { back: !left_behind(setup) });
+        if let Some(woken) = wake.within(setup.lock_every).await {
+            return Err(End::woken(woken, log, || !left_behind(setup)));
         }
     }
 }
@@ -474,11 +576,11 @@ async fn idle<F: Future<Output = &'static str>>(
     setup: &Setup,
     log: &mut Log<'_>,
     past: &mut Past,
-    stop: &mut Stop<'_, F>,
+    wake: &mut Wake<'_, F>,
 ) -> End {
     past.idled = true;
     log.say("idle");
-    watch(setup, log, stop, None).await.unwrap_or(End::Again)
+    watch(setup, log, wake, None).await.unwrap_or(End::Again)
 }
 
 /// Waits for the signal, whose end this is then, for as long as `pause` when there is one; or
@@ -486,15 +588,14 @@ async fn idle<F: Future<Output = &'static str>>(
 async fn watch<F: Future<Output = &'static str>>(
     setup: &Setup,
     log: &mut Log<'_>,
-    stop: &mut Stop<'_, F>,
+    wake: &mut Wake<'_, F>,
     pause: Option<Duration>,
 ) -> Option<End> {
     let began = tokio::time::Instant::now();
     loop {
         let left = pause.map_or(setup.soon, |pause| pause.saturating_sub(began.elapsed()));
-        if let Some(signal) = stops_within(stop, left.min(setup.soon)).await {
-            log.say(format!("{signal}: ending"));
-            return Some(End::Over { back: !left_behind(setup) });
+        if let Some(woken) = wake.within(left.min(setup.soon)).await {
+            return Some(End::woken(woken, log, || !left_behind(setup)));
         }
         if pause.is_some_and(|pause| began.elapsed() >= pause) || left_behind(setup) {
             return None;
@@ -555,7 +656,7 @@ async fn follow<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
     curves: Curves,
     log: &mut Log<'_>,
     files: &mut Files,
-    stop: &mut Stop<'_, F>,
+    wake: &mut Wake<'_, F>,
 ) -> Option<End> {
     let until_back = curves.until_back || curves.wanted.is_empty();
     let mut refollow = Refollow::new(curves.wanted, curves.from);
@@ -566,10 +667,19 @@ async fn follow<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
     };
     loop {
         let message = tokio::select! {
-            signal = stop.as_mut() => {
-                log.say(format!("{signal}: handing the fans back"));
-                return Some(End::Over { back: running.end() });
-            }
+            woken = wake.next() => match woken {
+                Woken::Signal(signal) => {
+                    log.say(format!("{signal}: handing the fans back"));
+                    return Some(End::Over { back: running.end() });
+                }
+                Woken::Aside => {
+                    files.status("aside", None, log);
+                    // What does not go back is the other's to go on with, which finds the marker.
+                    running.end();
+                    return Some(End::Aside);
+                }
+                Woken::Alone => continue,
+            },
             message = messages.recv() => message,
         };
         match message {
@@ -645,7 +755,7 @@ fn words(state: FanControl, manual: bool) -> String {
 struct StatusFile<'a> {
     version: &'a str,
     pid: u32,
-    /// `running`, or `idle`: nothing to follow.
+    /// `running`; `idle`: nothing to follow; or `aside`, for an anemo with a screen.
     state: &'a str,
     /// A CPU or GPU sensor is too hot, and every followed fan at its maximum.
     hot: bool,
