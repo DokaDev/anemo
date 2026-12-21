@@ -13,7 +13,7 @@ usage: anemo [--view] [--interval SECONDS] [--no-icons]
 Controlling the fans needs root: anemo runs itself through sudo, which asks for your
 password. sudo anemo does the same. A Mac without fans is not asked.
 
-  --view         only read, with no password
+  --view         only read, with no password (not with --restore)
   --interval S   seconds between reads (default 1, from 0.25 to 10)
   --no-icons     no Nerd Font icons, for a font without them
   --restore      hand every fan back to the system and exit, after anemo was killed
@@ -47,12 +47,13 @@ pub enum Parsed {
 
 pub fn parse(args: impl IntoIterator<Item = String>) -> Parsed {
     let mut opts = Opts { interval: Duration::from_secs(1), view: false, icons: true };
+    let mut restore = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Parsed::Exit(USAGE.into()),
             "-V" | "--version" => return Parsed::Exit(format!("anemo {}", env!("CARGO_PKG_VERSION"))),
-            "--restore" => return Parsed::Restore,
+            "--restore" => restore = true,
             "--view" => opts.view = true,
             "--no-icons" => opts.icons = false,
             flag @ (crate::config::READ_FLAG | crate::config::WRITE_FLAG) => {
@@ -72,5 +73,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Parsed {
             other => return Parsed::Fail(format!("unknown argument {other}")),
         }
     }
-    Parsed::Run(opts)
+    match (restore, opts.view) {
+        // Handing the fans back writes to them, which a view never does.
+        (true, true) => Parsed::Fail("--view only reads, and --restore does not: pick one".into()),
+        (true, false) => Parsed::Restore,
+        (false, _) => Parsed::Run(opts),
+    }
 }

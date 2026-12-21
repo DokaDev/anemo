@@ -91,7 +91,7 @@ fn home() -> Option<PathBuf> {
 /// breaks the rules, is an error in words, and the caller goes on with the defaults.
 pub fn load(path: &Path) -> Result<Curves, String> {
     let text = match invoking_user() {
-        Some(user) => user.read(path),
+        Some(user) => std::env::current_exe().map_err(|e| e.to_string()).and_then(|anemo| user.read(&anemo, path)),
         None => read_file(path).map_err(|e| e.to_string()),
     };
     match text {
@@ -106,7 +106,7 @@ pub fn load(path: &Path) -> Result<Curves, String> {
 pub fn save(path: &Path, curves: &Curves) -> io::Result<()> {
     let text = render(curves);
     match invoking_user() {
-        Some(user) => user.write(path, &text),
+        Some(user) => user.write(&std::env::current_exe()?, path, &text),
         None => write_file(path, &text),
     }
 }
@@ -179,6 +179,13 @@ pub fn write_file(path: &Path, text: &str) -> io::Result<()> {
     fs::rename(&partial, path)
 }
 
+/// Writes curves another anemo, maybe of another version, rendered: only when this one
+/// understands them, else the file stays as it is.
+pub fn write_text(path: &Path, text: &str) -> io::Result<()> {
+    parse(text).map_err(io::Error::other)?;
+    write_file(path, text)
+}
+
 /// The user who ran anemo with sudo, when this process is root because of it.
 struct Invoker {
     uid: u32,
@@ -197,15 +204,18 @@ fn invoking_user() -> Option<Invoker> {
 pub const NO_FILE: i32 = 3;
 
 impl Invoker {
-    /// anemo itself, run as this user, with its environment cleared.
-    fn command(&self, flag: &str, path: &Path) -> io::Result<Command> {
-        let mut command = Command::new(std::env::current_exe()?);
+    /// anemo itself, run as this user, with its environment cleared. `anemo` is the path it was
+    /// started by, a link left as one: when an upgrade takes this version away meanwhile, the link
+    /// leads to the new one. A version that does not know the flag ends with an error, and one
+    /// that does not understand the curves does not write them ([`write_text`]).
+    fn command(&self, anemo: &Path, flag: &str, path: &Path) -> Command {
+        let mut command = Command::new(anemo);
         command.arg(flag).arg(path).env_clear().uid(self.uid).gid(self.gid);
-        Ok(command)
+        command
     }
 
-    fn read(&self, path: &Path) -> Result<Option<String>, String> {
-        let out = self.command(READ_FLAG, path).and_then(|mut c| c.output()).map_err(|e| e.to_string())?;
+    fn read(&self, anemo: &Path, path: &Path) -> Result<Option<String>, String> {
+        let out = self.command(anemo, READ_FLAG, path).output().map_err(|e| e.to_string())?;
         match out.status.code() {
             Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned())),
             Some(NO_FILE) => Ok(None),
@@ -213,9 +223,9 @@ impl Invoker {
         }
     }
 
-    fn write(&self, path: &Path, text: &str) -> io::Result<()> {
+    fn write(&self, anemo: &Path, path: &Path, text: &str) -> io::Result<()> {
         use std::io::Write as _;
-        let mut child = self.command(WRITE_FLAG, path)?.stdin(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        let mut child = self.command(anemo, WRITE_FLAG, path).stdin(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(text.as_bytes())?;
         }

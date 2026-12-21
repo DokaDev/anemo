@@ -9,7 +9,10 @@ use anemo_core::smc::SmcError;
 use anemo_core::smc::fake::FakeSmc;
 use crossterm::Command;
 
-use super::{Lease, MouseOff, MouseOn, ReadOnly, Refused, give_back_mouse, restore_with, start};
+use super::elevate::{Screen, Step, step};
+use super::{
+    Lease, MouseOff, MouseOn, Parsed, ReadOnly, Refused, allowed, config, give_back_mouse, restore_with, start, started,
+};
 
 fn ansi(command: impl Command) -> String {
     let mut out = String::new();
@@ -158,4 +161,33 @@ fn a_restore_that_fails_leaves_a_marker_even_when_there_was_none() {
     assert_eq!(restore_with(acquire(), closed, &mut Vec::new()), 1);
     assert!(dir.join("owned").exists());
     fs::remove_dir_all(&root).unwrap();
+}
+
+fn started_with(args: &[&str]) -> super::Started {
+    started(args.iter().map(std::ffi::OsString::from).collect())
+}
+
+#[test]
+fn a_view_is_never_allowed_to_control_whoever_starts_it() {
+    let Parsed::Run(view) = started_with(&["--view"]).parsed else { panic!("it runs") };
+    let Parsed::Run(plain) = started_with(&[]).parsed else { panic!("it runs") };
+    for root in [true, false] {
+        let as_root = |want| step(want, root, false, true, true);
+        assert_eq!(allowed(&view, as_root), Ok(Err(ReadOnly::View)));
+        assert_eq!(allowed(&plain, as_root), if root { Ok(Ok(())) } else { Err(Step::Ask) });
+    }
+    assert_eq!(allowed(&plain, |want| step(want, false, false, false, true)), Ok(Err(ReadOnly::NoFans)));
+}
+
+#[test]
+fn what_the_user_had_is_used_once_sudo_ran_anemo() {
+    let by_sudo = started_with(&["--from-user", "/Volumes/x/me", "truecolor-off", "--no-icons"]);
+    assert!(by_sudo.asked);
+    assert_eq!(by_sudo.args, ["--no-icons"]);
+    assert_eq!(by_sudo.curves, Some("/Volumes/x/me/.config/anemo/curves.toml".into()));
+    assert_eq!(by_sudo.screen, Screen { truecolor: true, no_color: true });
+    assert!(matches!(by_sudo.parsed, Parsed::Run(opts) if !opts.icons));
+    let by_hand = started_with(&[]);
+    assert!(!by_hand.asked);
+    assert_eq!((by_hand.curves, by_hand.screen), (config::path(None), Screen::detect()));
 }

@@ -3,8 +3,10 @@
 //!
 //! sudo is run by its full path, with this binary's, the arguments as they were given and no
 //! shell. In front of them goes [`FROM_USER`], which anemo knows itself by afterwards (it never
-//! asks twice) and which carries the user's home, so the curves file is the same one with root
-//! as without. sudo sets `SUDO_UID`, by which anemo touches that file only as the user (`config`).
+//! asks twice) and which carries what sudo may drop: the user's home, so the curves file is the
+//! same one with root as without, and the colours of the terminal. They go as arguments, not by
+//! sudo's `--preserve-env`, which a sudoers file can refuse and anemo with it.
+//! sudo sets `SUDO_UID`, by which anemo touches that file only as the user (`config`).
 
 #[cfg(test)]
 mod tests;
@@ -15,12 +17,58 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::theme::Depth;
+
 const SUDO: &str = "/usr/bin/sudo";
-/// Internal: anemo run again through sudo, by the user whose home follows (empty when unknown).
+/// Internal: anemo run again through sudo, by the user whose home follows (empty when unknown),
+/// then the [`Screen`].
 pub const FROM_USER: &str = "--from-user";
-/// What the screen depends on and sudo may drop: `COLORTERM` for truecolor, `NO_COLOR` for none.
-/// `TERM` it always passes on. Named only when set: a sudoers file can forbid naming them.
-const SCREEN_ENV: [&str; 2] = ["COLORTERM", "NO_COLOR"];
+
+/// The colours the user's environment asks for. As an argument it is one of four words, so
+/// nothing else of that environment comes along.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Screen {
+    /// `COLORTERM` says that the terminal has them all.
+    pub truecolor: bool,
+    /// `NO_COLOR` is set.
+    pub no_color: bool,
+}
+
+impl Screen {
+    const WORDS: [(&str, Screen); 4] = [
+        ("indexed", Screen { truecolor: false, no_color: false }),
+        ("truecolor", Screen { truecolor: true, no_color: false }),
+        ("indexed-off", Screen { truecolor: false, no_color: true }),
+        ("truecolor-off", Screen { truecolor: true, no_color: true }),
+    ];
+
+    pub fn detect() -> Screen {
+        Screen {
+            truecolor: Depth::detect() == Depth::TrueColor,
+            no_color: std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()),
+        }
+    }
+
+    fn word(self) -> &'static str {
+        Screen::WORDS.iter().find(|(_, screen)| *screen == self).map_or("indexed", |(word, _)| word)
+    }
+
+    /// Any other word is the plainest screen: colours are not worth failing for.
+    fn of_word(word: &OsStr) -> Screen {
+        Screen::WORDS.iter().find(|(w, _)| word == *w).map(|(_, screen)| *screen).unwrap_or_default()
+    }
+
+    pub fn depth(self) -> Depth {
+        if self.truecolor { Depth::TrueColor } else { Depth::Indexed }
+    }
+}
+
+/// What came with anemo when sudo ran it for a user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asked {
+    pub home: PathBuf,
+    pub screen: Screen,
+}
 
 /// What anemo was started to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,31 +111,27 @@ pub fn step(want: Want, root: bool, asked: bool, fans: bool, terminal: bool) -> 
     }
 }
 
-/// The arguments without [`FROM_USER`], and the home that came with it when sudo ran anemo. It
+/// The arguments without [`FROM_USER`], and what came with it when sudo ran anemo. It
 /// counts only in front, where [`through_sudo`] puts it.
-pub fn asked(mut args: Vec<OsString>) -> (Option<PathBuf>, Vec<OsString>) {
-    if args.len() < 2 || args[0] != FROM_USER {
-        return (None, args);
+pub fn asked(args: Vec<OsString>) -> (Option<Asked>, Vec<OsString>) {
+    match args.as_slice() {
+        [flag, home, screen, rest @ ..] if flag == FROM_USER => {
+            (Some(Asked { home: home.into(), screen: Screen::of_word(screen) }), rest.to_vec())
+        }
+        _ => (None, args),
     }
-    let rest = args.split_off(2);
-    (args.pop().map(PathBuf::from), rest)
 }
 
 /// Becomes sudo running `anemo` with `args`. Returns only when that fails; otherwise the exit
 /// status is sudo's: anemo's own, or a failure when the password was wrong or not given.
 pub fn through_sudo(anemo: &Path, args: &[OsString]) -> io::Error {
     let home = std::env::var_os("HOME").unwrap_or_default();
-    Command::new(SUDO).args(sudo_args(anemo, &home, args, |name| std::env::var_os(name).is_some())).exec()
+    Command::new(SUDO).args(sudo_args(anemo, &home, Screen::detect(), args)).exec()
 }
 
 /// What sudo is run with. `--` ends its own options: nothing after is taken for one.
-fn sudo_args(anemo: &Path, home: &OsStr, args: &[OsString], set: impl Fn(&str) -> bool) -> Vec<OsString> {
-    let keep: Vec<&str> = SCREEN_ENV.into_iter().filter(|name| set(name)).collect();
-    let mut all = Vec::new();
-    if !keep.is_empty() {
-        all.push(format!("--preserve-env={}", keep.join(",")).into());
-    }
-    all.extend(["--".into(), anemo.into(), FROM_USER.into(), home.into()]);
+fn sudo_args(anemo: &Path, home: &OsStr, screen: Screen, args: &[OsString]) -> Vec<OsString> {
+    let mut all: Vec<OsString> = vec!["--".into(), anemo.into(), FROM_USER.into(), home.into(), screen.word().into()];
     all.extend_from_slice(args);
     all
 }

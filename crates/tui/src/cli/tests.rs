@@ -69,3 +69,12 @@ fn no_icons_turns_the_icons_off() {
         Parsed::Run(Opts { interval: Duration::from_secs(2), view: false, icons: false })
     );
 }
+
+#[test]
+fn a_view_does_not_restore() {
+    for args in [&["--view", "--restore"][..], &["--restore", "--view"], &["--restore", "--no-icons", "--view"]] {
+        assert!(matches!(parse_str(args), Parsed::Fail(why) if why.contains("pick one")), "{args:?}");
+    }
+    assert!(matches!(parse_str(&["--restore", "--fast"]), Parsed::Fail(_)));
+    assert!(matches!(parse_str(&["--restore", "--help"]), Parsed::Exit(_)));
+}

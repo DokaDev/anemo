@@ -60,26 +60,37 @@ fn where_asking_cannot_work_it_says_so() {
 #[test]
 fn sudo_gets_the_arguments_as_they_were_given() {
     let given = os(&["--interval", "0.5", "--no-icons", "-x", "A=b", "a b", "$(id)", "--"]);
-    let all = sudo_args(Path::new("/opt/x=y/anemo"), OsStr::new("/Users/me"), &given, |_| false);
-    assert_eq!(all[..4], os(&["--", "/opt/x=y/anemo", "--from-user", "/Users/me"]));
-    assert_eq!(all[4..], given);
+    let screen = Screen { truecolor: true, no_color: false };
+    let all = sudo_args(Path::new("/opt/x=y/anemo"), OsStr::new("/Users/me"), screen, &given);
+    // No option of sudo's own: a sudoers file can refuse those.
+    assert_eq!(all[..5], os(&["--", "/opt/x=y/anemo", "--from-user", "/Users/me", "truecolor"]));
+    assert_eq!(all[5..], given);
     // And anemo, run by it, finds them again.
-    assert_eq!(asked(all[2..].to_vec()), (Some("/Users/me".into()), given));
+    assert_eq!(asked(all[2..].to_vec()), (Some(Asked { home: "/Users/me".into(), screen }), given));
 }
 
 #[test]
-fn what_the_screen_depends_on_is_named_only_when_set() {
-    let first = |set: &[&str]| sudo_args(Path::new("/a"), OsStr::new(""), &[], |n| set.contains(&n))[0].clone();
-    assert_eq!(first(&[]), "--");
-    assert_eq!(first(&["NO_COLOR", "HOME"]), "--preserve-env=NO_COLOR");
-    assert_eq!(first(&["NO_COLOR", "COLORTERM"]), "--preserve-env=COLORTERM,NO_COLOR");
+fn the_colours_come_along_and_nothing_else_does() {
+    for truecolor in [true, false] {
+        for no_color in [true, false] {
+            let screen = Screen { truecolor, no_color };
+            assert_eq!(Screen::of_word(OsStr::new(screen.word())), screen);
+            assert_eq!(screen.depth() == Depth::TrueColor, truecolor);
+        }
+    }
+    for word in ["", "TRUECOLOR", "--restore", "truecolor;id"] {
+        assert_eq!(Screen::of_word(OsStr::new(word)), Screen::default(), "{word:?}");
+    }
 }
 
 #[test]
 fn only_a_flag_in_front_says_that_sudo_was_asked() {
-    for args in [&[][..], &["--from-user"], &["--no-icons", "--from-user", "/Users/me"]] {
+    for args in
+        [&[][..], &["--from-user"], &["--from-user", "/Users/me"], &["-x", "--from-user", "/Users/me", "indexed"]]
+    {
         assert_eq!(asked(os(args)), (None, os(args)));
     }
     // An unknown home still says that sudo was asked.
-    assert_eq!(asked(os(&["--from-user", ""])), (Some("".into()), vec![]));
+    let unknown = Asked { home: "".into(), screen: Screen::default() };
+    assert_eq!(asked(os(&["--from-user", "", "indexed"])), (Some(unknown), vec![]));
 }

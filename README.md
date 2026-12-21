@@ -99,7 +99,7 @@ The SMC enforces nothing, so anemo does:
   SIGQUIT, a closed terminal, a panic. anemo says when one did not come back, and a fan that
   will not go back stays on screen as `NOT BACK` while anemo keeps trying. Nothing can hand a
   fan back at `kill -9` itself: the next `anemo` does as it starts, or run
-  `anemo --restore` (a restart does too). One that will not go back then is set to its
+  `anemo --restore` (a restart does too), also with an `anemo --view` open. One that will not go back then is set to its
   maximum, and anemo keeps trying while it is open.
 - One anemo at a time controls the fans: a second one only reads, says so, and can
   control them once the first ends, however it ends. The one in control locks

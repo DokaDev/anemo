@@ -61,3 +61,48 @@ fn the_file_is_in_the_home_of_the_user_who_was_asked_for_root() {
     assert_eq!(at(""), path(None));
     assert_eq!(at("me"), path(None));
 }
+
+#[test]
+fn curves_this_version_does_not_understand_are_not_written() {
+    let path = scratch("other-version");
+    save(&path, &Curves::default()).unwrap();
+    let before = fs::read_to_string(&path).unwrap();
+    for text in ["fans = 3", "not toml [", "[fans.0]\npoints = []\n"] {
+        assert!(write_text(&path, text).is_err(), "{text}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
+    let newer = render(&Curves { fans: [(1, FanCurve::default())].into() });
+    write_text(&path, &newer).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), newer);
+    let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+}
+
+#[test]
+fn a_save_after_an_upgrade_goes_through_the_link_to_the_new_version() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+    let path = scratch("upgrade");
+    let dir = path.parent().unwrap();
+    fs::create_dir_all(dir).unwrap();
+    let meta = fs::metadata(dir).unwrap();
+    let user = Invoker { uid: meta.uid(), gid: meta.gid() };
+    let link = dir.join("anemo");
+    // Stands in for a version of anemo.
+    let install = |version: &str, script: &str| {
+        let file = dir.join(version);
+        fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_file(&link);
+        symlink(&file, &link).unwrap();
+        file
+    };
+    let old = install("v1", "exit 9");
+    install("v2", "[ \"$1\" = --curves-write ] && exec /bin/cat > \"$2\"");
+    fs::remove_file(old).unwrap();
+    user.write(&link, &path, "saved").unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "saved");
+    // One that does not know the flag: an error, and the file as it was.
+    install("v3", "echo unknown argument >&2; exit 2");
+    assert!(user.write(&link, &path, "lost").is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "saved");
+    let _ = fs::remove_dir_all(dir.parent().unwrap());
+}
