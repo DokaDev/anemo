@@ -11,7 +11,6 @@ use anemo_core::system::Machine;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::*;
-use crate::app::ReadOnly;
 use crate::config::FanCurve;
 use crate::theme::{Depth, Theme};
 
@@ -376,4 +375,118 @@ fn a_view_changes_nothing_of_the_daemons() {
     r.preset(0, Preset::Cool);
     r.end().unwrap();
     assert_eq!(r.daemons(), theirs());
+}
+
+#[test]
+fn a_fan_followed_from_now_on_is_followed_by_the_curve_on_the_screen() {
+    // The daemon's file says nothing of fan 1, which shows the user's own curve.
+    let only_0 = |_: &Path, place: &Place| {
+        let mut only = theirs();
+        only.fans.remove(&1);
+        place.write(&only).unwrap();
+    };
+    let mut r = Rig::prepared("enter", only_0);
+    for code in [KeyCode::Char('j'), KeyCode::Char('c'), KeyCode::Enter] {
+        r.key(code);
+    }
+    assert_eq!(r.daemons().fan(1), FanCurve { curve: Preset::Quiet.curve(), follow: true });
+    // Given to the Mac, such a fan stays unsaid: its curve is still the user's own.
+    let mut r = Rig::prepared("all-off", only_0);
+    assert!(r.key(KeyCode::Char('A')));
+    r.end().unwrap();
+    assert!(!r.daemons().fans.contains_key(&1) && follow(&r.daemons()).is_empty());
+    let files = CurveFiles { own: Some(&r.own), daemon: &r.place };
+    Edits::open(&mut r.app, files);
+    assert_eq!(r.app.curves.fan(1).curve, Preset::Quiet.curve());
+    // Followed by the daemon's curve on the screen, not the user's own under it.
+    let mut r = Rig::prepared("follow-0", |_, place| place.write(&curves(Preset::Cool, &[])).unwrap());
+    for code in [KeyCode::Char('c'), KeyCode::Enter] {
+        r.key(code);
+    }
+    r.end().unwrap();
+    for file in [r.daemons(), r.saved()] {
+        assert_eq!(file.fan(0), FanCurve { curve: Preset::Cool.curve(), follow: true });
+    }
+}
+
+#[test]
+fn off_is_off_in_both_files() {
+    // The user's own file has both followed; the daemon's, and so the screen, neither.
+    let mut r = Rig::prepared("off-both", |_, place| place.write(&curves(Preset::Balanced, &[])).unwrap());
+    assert!(r.key(KeyCode::Char('A')));
+    assert!(r.edits.unsaved(&r.app, Duration::from_secs(1)), "it is saved without waiting for the end");
+    r.with(Edits::save);
+    assert!(follow(&r.saved()).is_empty(), "nothing is followed once the daemon is gone");
+    assert_eq!(r.saved().fan(0).curve, Preset::Quiet.curve());
+}
+
+#[test]
+fn a_save_that_fails_is_tried_again_less_often_and_one_of_nothing_new_writes_nothing() {
+    let mut r = Rig::alone("fails");
+    r.preset(0, Preset::Cool);
+    r.hand_on(Instant::now());
+    let folder = r.own.parent().unwrap().to_owned();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+    r.with(Edits::save);
+    assert!(r.app.notice.as_deref().is_some_and(|n| n.contains("cannot save the curves")));
+    assert!(!r.edits.unsaved(&r.app, Duration::from_secs(9)) && r.edits.unsaved(&r.app, Duration::from_secs(10)));
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+    r.with(Edits::save);
+    assert_eq!(r.saved().fan(0).curve, Preset::Cool.curve());
+    assert!(!r.edits.unsaved(&r.app, Duration::from_secs(60)));
+    // What the file says already is not written again.
+    let mut r = Rig::prepared("same", |own, _| config::save(own, &curves(Preset::Quiet, &[])).unwrap());
+    fs::remove_file(&r.own).unwrap();
+    r.key(KeyCode::Char('A'));
+    r.with(Edits::save);
+    assert!(!r.own.exists());
+}
+
+#[test]
+fn of_an_edit_made_while_waiting_and_a_later_one_of_the_other_the_later_counts() {
+    let mut r = Rig::new("later").waiting();
+    for fan in [0, 1] {
+        r.preset(fan, Preset::Cool);
+    }
+    r.hand_on(Instant::now());
+    // The other changes fan 1 after that.
+    std::thread::sleep(Duration::from_millis(20));
+    let mut later = theirs();
+    later.fan_mut(1).curve = Preset::Quiet.curve();
+    r.place.write(&later).unwrap();
+    r.take_over(SOON);
+    r.end().unwrap();
+    let daemons = r.daemons();
+    assert_eq!(daemons.fan(1).curve, Preset::Quiet.curve());
+    assert_eq!(daemons.fan(0).curve, Preset::Cool.curve(), "which it left alone");
+    // One made here after the other's.
+    let mut r = Rig::new("earlier").waiting();
+    r.place.write(&later).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    r.preset(1, Preset::Cool);
+    r.hand_on(Instant::now());
+    r.take_over(SOON);
+    r.end().unwrap();
+    assert_eq!(r.daemons().fan(1).curve, Preset::Cool.curve());
+    // Without a daemon the user's own file has it: saved here first, then by the other.
+    let mut r = Rig::alone("later-alone").waiting();
+    r.preset(1, Preset::Cool);
+    r.with(Edits::save);
+    config::save(&r.own, &curves(Preset::Balanced, &[1])).unwrap();
+    r.take_over(SOON);
+    assert_eq!(r.app.curves.fan(1).curve, Preset::Balanced.curve());
+}
+
+#[test]
+fn a_view_says_that_the_daemon_goes_by_its_own_curves() {
+    let mut r = Rig::new("view-says");
+    r.app.set_control(Err(ReadOnly::View), false);
+    r.preset(0, Preset::Cool);
+    r.with(Edits::save);
+    assert!(r.app.notice.as_deref().is_some_and(|n| n.contains("the daemon goes by its curves")));
+    let mut r = Rig::alone("view-alone");
+    r.app.set_control(Err(ReadOnly::View), false);
+    r.preset(0, Preset::Cool);
+    r.with(Edits::save);
+    assert!(r.app.notice.is_none());
 }

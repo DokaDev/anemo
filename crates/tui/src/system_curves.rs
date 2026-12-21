@@ -12,6 +12,7 @@ use std::fs::{self, DirBuilder, Metadata, OpenOptions};
 use std::io::{self, Read as _};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::config::{self, Curves};
 
@@ -47,6 +48,11 @@ impl Place {
 
     pub fn file(&self) -> PathBuf {
         self.dir.join("curves.toml")
+    }
+
+    /// When the file was last written, when there is one.
+    pub fn modified(&self) -> Option<SystemTime> {
+        fs::symlink_metadata(self.file()).ok()?.modified().ok()
     }
 
     /// The curves, `None` when there is no file. Anything about it that is not as it should be is

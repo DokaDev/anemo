@@ -1167,7 +1167,6 @@ fn moving_the_fans_together_stops_their_curves_as_anemo_starts() {
     app.together = true;
     assert!(app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)).is_some());
     assert!(!app.curves.fan(0).follow && !app.curves.fan(1).follow);
-    assert!(app.take_curves_changed());
 }
 
 #[test]
@@ -1190,7 +1189,6 @@ fn a_click_that_only_brings_the_pane_forward_sets_no_fan() {
     assert_eq!(app.on_mouse(down(b.x + 6, b.y)), None);
     assert_eq!(app.on_mouse(up(b.x + 6, b.y)), None);
     assert!(app.curves.fan(0).follow, "its curve is still followed as anemo starts");
-    assert!(!app.take_curves_changed());
     assert_hides(&draw(&app, 140, 45), &["┃"]);
 }
 
@@ -1204,7 +1202,6 @@ fn dragging_a_bar_stops_its_fans_curves_as_anemo_starts() {
     app.on_mouse(down(b.x, b.y));
     assert!(app.on_mouse(drag(b.x + 4, b.y)).is_some());
     assert!(!app.curves.fan(0).follow && app.curves.fan(1).follow);
-    assert!(app.take_curves_changed());
     app.on_mouse(up(b.x + 4, b.y));
     let all = bar(&app, Slides::All);
     app.on_mouse(down(all.x, all.y));
@@ -1458,7 +1455,6 @@ fn a_mode_word_is_a_button() {
     let curve = press_word(&mut app, FAN0, Mode::Curve);
     assert!(matches!(curve, Some(Request::Follow { fan: 0, .. })), "{curve:?}");
     assert!(app.curves.fan(0).follow, "Curve is followed as anemo starts too");
-    assert!(app.take_curves_changed());
     assert_eq!(press_word(&mut app, FAN0, Mode::Mac), Some(Request::Release { fan: 0 }));
     assert!(!app.curves.fan(0).follow);
     // The fans together.
