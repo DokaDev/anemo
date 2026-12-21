@@ -100,6 +100,24 @@ fn the_next_anemo_knows_when_an_unlock_was_written_back() {
 }
 
 #[test]
+fn a_lock_held_a_moment_longer_than_its_anemo_does_not_refuse_the_next() {
+    let s = Scratch::new("lingers");
+    let lease = s.acquire("a").unwrap();
+    // As by a process that was being started: it has the file open too, until it runs its program.
+    let copy = lease.lock().unwrap();
+    drop(lease);
+    let child = std::thread::spawn(move || {
+        sleep(LOOK_EVERY * 3 / 2);
+        drop(copy);
+    });
+    s.acquire("a").expect("the anemo that had it is gone");
+    child.join().unwrap();
+    // One that lives is told from that.
+    let _lives = s.acquire("a").unwrap();
+    assert!(matches!(s.acquire("a"), Err(Refused::Busy)));
+}
+
+#[test]
 fn a_killed_anemos_unlock_was_written_back_just_now() {
     for (ftst, known) in [(1, true), (0, false)] {
         let s = Scratch::new(&format!("killed-unlock-{ftst}"));

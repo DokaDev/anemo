@@ -42,6 +42,10 @@ const O_NOFOLLOW: i32 = 0x100;
 /// The permission to write, for the group and for others.
 const OTHERS_WRITE: u32 = 0o022;
 
+/// How many times, and how often, the lock is looked at before it is taken for a live anemo's.
+const LOOKS: u32 = 4;
+pub const LOOK_EVERY: Duration = Duration::from_millis(50);
+
 /// Why there is no lease.
 #[derive(Debug)]
 pub enum Refused {
@@ -116,13 +120,21 @@ impl Lease {
         Ok(Taken { lease, stuck: Vec::new() })
     }
 
-    /// Takes the lock without waiting, and touches neither the marker nor the SMC.
+    /// Takes the lock without waiting for an anemo that has it, and touches neither the marker nor
+    /// the SMC. The lock of one that just ended, or was killed, can be held a moment longer: by a
+    /// process that was being started then, until that runs its own program. So it is looked at more
+    /// than once.
     pub fn acquire(dir: &Path, owner: u32, boot: Option<String>) -> Result<Lease, Refused> {
         let lock = open_lock(dir, owner).map_err(Refused::Unusable)?;
-        match lock.try_lock() {
-            Ok(()) => Ok(Lease { marker: dir.join(MARKER), boot, marked: false, lock }),
-            Err(TryLockError::WouldBlock) => Err(Refused::Busy),
-            Err(TryLockError::Error(e)) => Err(Refused::Unusable(e)),
+        let mut looks = 1;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => return Ok(Lease { marker: dir.join(MARKER), boot, marked: false, lock }),
+                Err(TryLockError::WouldBlock) if looks < LOOKS => sleep(LOOK_EVERY),
+                Err(TryLockError::WouldBlock) => return Err(Refused::Busy),
+                Err(TryLockError::Error(e)) => return Err(Refused::Unusable(e)),
+            }
+            looks += 1;
         }
     }
 

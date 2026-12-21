@@ -649,7 +649,7 @@ fn the_fans_of_an_anemo_that_dies_just_then_are_handed_back() {
     smc.set_u8("F0Md", 1);
     // Its lock is held a moment longer.
     let child = thread::spawn(move || {
-        sleep(LINGER_EVERY * 3 / 2);
+        sleep(lease::LOOK_EVERY * 3 / 2);
         drop(lease);
     });
     let (wrong, said) = mac.uninstall(&smc);
