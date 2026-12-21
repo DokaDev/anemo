@@ -190,8 +190,17 @@ impl Edits {
     /// say. Later on it is the user's to ask, who has looked at another anemo's fans until now.
     pub fn take_over(&mut self, app: &mut App, files: CurveFiles<'_>, up: Duration) -> Vec<Request> {
         self.look(app);
-        let daemons = daemons(app, files);
-        if !self.read_own(app, files) && daemons.is_none() {
+        let own = self.read_own(app, files);
+        let daemons = match files.daemon.read() {
+            Ok(daemons) => daemons,
+            // It may read again in a moment. Until then the screen stays as it is, nothing is
+            // followed on a guess, and what was changed here is still to get there.
+            Err(why) => {
+                app.notice = Some(format!("the daemon's curves cannot be read: {why}"));
+                return Vec::new();
+            }
+        };
+        if !own && daemons.is_none() {
             return Vec::new();
         }
         // What another anemo made of a fan later than it was changed here counts.
