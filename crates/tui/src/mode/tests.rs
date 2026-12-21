@@ -35,9 +35,9 @@ fn a_fan_being_taken_is_on_its_way_to_what_was_picked() {
 
 #[test]
 fn a_manual_fan_anemo_does_not_hold_is_another_apps() {
-    assert_eq!(shown(None, MANUAL, false), Shown::OtherApp);
-    assert_eq!(shown(Some(FanControl::System), MANUAL, false), Shown::OtherApp);
-    assert_eq!(shown(Some(FanControl::Failed(ControlError::Busy)), MANUAL, false), Shown::OtherApp);
+    assert_eq!(shown(None, MANUAL, false), Shown::Elsewhere);
+    assert_eq!(shown(Some(FanControl::System), MANUAL, false), Shown::Elsewhere);
+    assert_eq!(shown(Some(FanControl::Failed(ControlError::Busy)), MANUAL, false), Shown::Elsewhere);
     assert_eq!(shown(Some(FanControl::NotBack), MANUAL, false), Shown::NotBack);
 }
 
@@ -61,7 +61,7 @@ fn the_fans_together_share_a_mode_or_none() {
     let curve = |t| Shown::In(Mode::Curve, Some(t));
     assert_eq!(together(&[curve(2000.0), curve(2500.0)]), Some(Shown::In(Mode::Curve, None)));
     assert_eq!(together(&[mac, fixed(2000.0)]), None);
-    assert_eq!(together(&[mac, Shown::OtherApp]), None);
+    assert_eq!(together(&[mac, Shown::Elsewhere]), None);
     assert_eq!(together(&[Shown::NotBack, Shown::NotBack]), None);
     assert_eq!(together(&[]), None);
 }

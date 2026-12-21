@@ -11,7 +11,8 @@ use crossterm::Command;
 
 use super::elevate::{Screen, Step, step};
 use super::{
-    Lease, MouseOff, MouseOn, Parsed, ReadOnly, Refused, allowed, config, give_back_mouse, restore_with, start, started,
+    App, Lease, MouseOff, MouseOn, OTHER_ANEMO_EVERY, Others, Parsed, ReadOnly, Refused, allowed, config,
+    give_back_mouse, restore_with, start, started,
 };
 
 fn ansi(command: impl Command) -> String {
@@ -190,4 +191,29 @@ fn what_the_user_had_is_used_once_sudo_ran_anemo() {
     let by_hand = started_with(&[]);
     assert!(!by_hand.asked);
     assert_eq!((by_hand.curves, by_hand.screen), (config::path(None), Screen::detect()));
+}
+
+#[test]
+fn another_anemo_is_looked_for_only_while_a_fan_is_held_elsewhere() {
+    let now = Instant::now();
+    let mut app = App::new(Default::default(), OTHER_ANEMO_EVERY, super::Theme::new(Screen::default().depth()));
+    let mut others = Others::new();
+    let never = || -> Option<bool> { panic!("it was asked") };
+    app.other_anemo = Some(true);
+    app.on_snapshot(Sampler::discover(FakeSmc::m3_pro()).unwrap().sample(now), 0);
+    others.look(&mut app, now, never);
+    assert!(!others.asking);
+    assert_eq!(app.other_anemo, None, "what was known of the last one is forgotten");
+    // Held elsewhere: asked once, and anew after a while.
+    app.on_snapshot(one_manual().sample(now), 0);
+    others.look(&mut app, now, || Some(true));
+    assert!(others.asking);
+    assert_eq!(others.answers.blocking_recv(), Some(Some(true)));
+    others.look(&mut app, now + OTHER_ANEMO_EVERY, never);
+    assert_eq!(others.asked_at, Some(now), "one at a time");
+    others.asking = false;
+    others.look(&mut app, now + OTHER_ANEMO_EVERY / 2, never);
+    assert!(!others.asking, "too soon");
+    others.look(&mut app, now + OTHER_ANEMO_EVERY, || Some(false));
+    assert_eq!(others.answers.blocking_recv(), Some(Some(false)));
 }

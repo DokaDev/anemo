@@ -135,7 +135,7 @@ fn fan_lines(
     first.push(Span::styled(" rpm", theme.dim()));
 
     // How it runs: the three modes to pick from, the one it runs in lit; or why there is no
-    // picking (another app holds it, or it did not go back).
+    // picking (it is held elsewhere, or it did not go back).
     let shown = app.shown(fan);
     let mut second = vec![Span::raw(" ".repeat(NAME_W))];
     let words = mode_words(&mut second, Some(shown), icons, theme);
@@ -153,7 +153,7 @@ fn fan_lines(
 /// so instead of the modes.)
 fn failure(control: Option<FanControl>, shown: Shown, theme: &Theme) -> Option<(String, Style)> {
     match control {
-        Some(FanControl::Failed(_)) if shown != Shown::OtherApp => Some((" · not held".to_owned(), theme.error())),
+        Some(FanControl::Failed(_)) if shown != Shown::Elsewhere => Some((" · not held".to_owned(), theme.error())),
         _ => None,
     }
 }
@@ -210,7 +210,7 @@ pub(crate) type Word = (Mode, usize, usize);
 
 /// Pushes the three mode words, `Mac  Fixed  Curve`, the one the fan runs in lit (with its icon)
 /// and the one it is on its way to in the manual colour, none when `shown` is `None`; for a fan
-/// another app holds, or one that did not go back, that instead. Says where each word went.
+/// held elsewhere, or one that did not go back, that instead. Says where each word went.
 fn mode_words(line: &mut Vec<Span<'static>>, shown: Option<Shown>, icons: Icons, theme: &Theme) -> Vec<Word> {
     if let Some(instead) = shown.and_then(|s| no_mode(s, icons, theme)) {
         line.push(instead);
@@ -234,10 +234,10 @@ fn mode_words(line: &mut Vec<Span<'static>>, shown: Option<Shown>, icons: Icons,
     words
 }
 
-/// What stands in place of the modes: another app holds the fan, or it did not go back.
+/// What stands in place of the modes: the fan is held elsewhere, or it did not go back.
 fn no_mode(shown: Shown, icons: Icons, theme: &Theme) -> Option<Span<'static>> {
     match shown {
-        Shown::OtherApp => Some(Span::styled("another app holds it", theme.manual())),
+        Shown::Elsewhere => Some(Span::styled("held elsewhere", theme.manual())),
         Shown::NotBack => Some(Span::styled(format!("{}NOT BACK", icons.alert()), theme.error())),
         Shown::In(..) | Shown::Going(_) => None,
     }

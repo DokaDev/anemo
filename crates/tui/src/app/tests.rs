@@ -270,7 +270,7 @@ fn a_fan_another_program_holds_is_named_and_a_does_not_pretend() {
     a.set_control(Ok(status(vec![(0, FanControl::System), (1, FanControl::System)])), false);
     assert_eq!(a.held_elsewhere(), Some(0));
     assert_eq!(key(&mut a, KeyCode::Char('a')), None);
-    assert!(a.notice.as_deref().is_some_and(|n| n.contains("anemo --restore")));
+    assert!(a.notice.as_deref().is_some_and(|n| n.contains("fan 0 held elsewhere")));
     assert_eq!(key(&mut a, KeyCode::Char('A')), Some(Request::ReleaseAll), "anemo's own fans still go back");
     // Once anemo holds it, it is anemo's.
     a.on_message(Message::Control(status(vec![(0, FanControl::Held { target: 2000.0 })])));
@@ -306,7 +306,7 @@ fn a_on_any_fan_held_elsewhere_says_so() {
     a.set_control(Ok(status(vec![(0, FanControl::System), (1, FanControl::System)])), false);
     key(&mut a, KeyCode::Char('j'));
     assert_eq!(key(&mut a, KeyCode::Char('a')), None);
-    assert!(a.notice.as_deref().is_some_and(|n| n.starts_with("fan 1 manual")));
+    assert!(a.notice.as_deref().is_some_and(|n| n.starts_with("fan 1 held elsewhere")));
 }
 
 fn on_curve_page(root: bool) -> App {

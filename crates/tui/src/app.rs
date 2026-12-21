@@ -126,6 +126,9 @@ pub struct App {
     pub curves_problem: Option<String>,
     /// Why the control lease could not be taken while anemo ran: said as it ends.
     pub no_lease: Option<String>,
+    /// Whether another anemo runs that may hold a fan, when that is known. Asked while a fan is
+    /// held elsewhere.
+    pub other_anemo: Option<bool>,
     /// The hottest CPU or GPU sensor smoothed as curves read it, for the curve page.
     smoothed: Option<f64>,
     /// How far each fan's drawing has turned.
@@ -181,6 +184,7 @@ impl App {
             curves_changed: false,
             curves_problem: None,
             no_lease: None,
+            other_anemo: None,
             smoothed: None,
             spin: Spin::default(),
             spin_area: Cell::new(None),
@@ -408,7 +412,7 @@ impl App {
         self.choices.borrow().clone()
     }
 
-    /// How a fan runs: Mac, Fixed or Curve (or on its way), another app's, or not back.
+    /// How a fan runs: Mac, Fixed or Curve (or on its way), held elsewhere, or not back.
     pub fn shown(&self, fan: &FanReading) -> Shown {
         mode::shown(self.fan_control(fan.index), fan.mode, self.curves.fan(fan.index).follow)
     }
@@ -764,11 +768,11 @@ impl App {
         }
         match request {
             Request::Release { fan } if self.is_held_elsewhere(fan) => {
-                self.notice = Some(elsewhere_words(fan));
+                self.notice = Some(elsewhere_words(fan, self.other_anemo));
                 return None;
             }
             Request::ReleaseAll | Request::HoldAll { .. } | Request::StepAll { .. } | Request::FixAll => {
-                self.notice = self.held_elsewhere().map(elsewhere_words);
+                self.notice = self.held_elsewhere().map(|fan| elsewhere_words(fan, self.other_anemo));
             }
             _ => {}
         }
@@ -855,9 +859,16 @@ pub fn control_error(e: ControlError) -> String {
     }
 }
 
-/// What to say about a fan that reads manual though anemo does not hold it.
-pub fn elsewhere_words(fan: u8) -> String {
-    format!("fan {fan} manual, not anemo's · killed anemo? anemo --restore")
+/// What to say about a fan that reads manual though this anemo does not hold it. Who does cannot
+/// be read; whether another anemo runs can (`other`), and only when none does is handing the fan
+/// back advice.
+pub fn elsewhere_words(fan: u8, other: Option<bool>) -> String {
+    let who = match other {
+        Some(true) => " · another anemo runs and may hold it",
+        Some(false) => " · killed anemo? anemo --restore",
+        None => ": by another app or anemo",
+    };
+    format!("fan {fan} held elsewhere{who}")
 }
 
 /// The preset a curve is, when it is one.

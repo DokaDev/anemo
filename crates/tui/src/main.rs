@@ -66,6 +66,8 @@ const SIGCONT: i32 = 19;
 const SIGTSTP: i32 = 18;
 /// The fan app anemo would fight over the fans with.
 const OTHER_FAN_APP: &str = "Macs Fan Control";
+/// How often anemo looks whether another anemo runs, while a fan is held elsewhere.
+const OTHER_ANEMO_EVERY: Duration = Duration::from_secs(3);
 
 fn main() -> ExitCode {
     install_panic_hook();
@@ -399,7 +401,7 @@ fn start<S: SmcIo>(
 /// `--restore`: hands every fan back to the system, for when anemo was killed holding one.
 fn restore() -> ExitCode {
     // anemo 0.2.0 takes no lease; without root (a view) it cannot take a fan.
-    let others = system::root_others_named("anemo");
+    let others = system::root_others_named("anemo").unwrap_or_default();
     if !others.is_empty() {
         say(format!("another anemo runs as root (pid {others:?}) and may hold the fans: quit it first"));
         return ExitCode::from(2);
@@ -489,6 +491,43 @@ fn open_terminal() -> io::Result<DefaultTerminal> {
     Terminal::new(CrosstermBackend::new(io::stdout()))
 }
 
+/// Looks whether another anemo runs that may hold a fan. It goes by the processes: the lock says
+/// so only to whoever tries to take it, which a view must not, and an older anemo has none.
+struct Others {
+    answer: mpsc::Sender<Option<bool>>,
+    answers: mpsc::Receiver<Option<bool>>,
+    asking: bool,
+    asked_at: Option<Instant>,
+}
+
+impl Others {
+    fn new() -> Others {
+        let (answer, answers) = mpsc::channel(1);
+        Others { answer, answers, asking: false, asked_at: None }
+    }
+
+    /// Asks anew every [`OTHER_ANEMO_EVERY`] while a fan is held elsewhere, on a thread of its
+    /// own: neither the screen nor the guard waits for it.
+    fn look(&mut self, app: &mut App, now: Instant, ask: impl FnOnce() -> Option<bool> + Send + 'static) {
+        if app.held_elsewhere().is_none() {
+            app.other_anemo = None;
+            return;
+        }
+        let recent = self.asked_at.is_some_and(|at| now.saturating_duration_since(at) < OTHER_ANEMO_EVERY);
+        if self.asking || recent {
+            return;
+        }
+        self.asked_at = Some(now);
+        let answer = self.answer.clone();
+        self.asking = std::thread::Builder::new()
+            .name("others".into())
+            .spawn(move || {
+                let _ = answer.blocking_send(ask());
+            })
+            .is_ok();
+    }
+}
+
 async fn event_loop(
     terminal: &mut DefaultTerminal,
     app: &mut App,
@@ -514,7 +553,9 @@ async fn event_loop(
     let mut mouse_on = true;
     let mut frames = time::interval(spin::FRAME);
     frames.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut others = Others::new();
     let result = loop {
+        others.look(app, Instant::now(), || system::root_others_named("anemo").map(|pids| !pids.is_empty()));
         app.advance_spin(Instant::now());
         if let Err(e) = terminal.draw(|frame| ui::render(frame, app)) {
             break Err(e);
@@ -553,6 +594,10 @@ async fn event_loop(
                 Some(Err(e)) => break Err(e),
                 None => break Ok(()),
             },
+            Some(other) = others.answers.recv() => {
+                others.asking = false;
+                app.other_anemo = other;
+            }
             _ = terminate.recv() => break Ok(()),
             _ = hangup.recv() => break Ok(()),
             _ = interrupt.recv() => break Ok(()),

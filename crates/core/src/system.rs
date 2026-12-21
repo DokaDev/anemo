@@ -15,14 +15,13 @@ pub fn is_root() -> bool {
 }
 
 /// The processes of exactly this name that run as root, other than this one (`pgrep -x -u 0`).
-pub fn root_others_named(name: &str) -> Vec<u32> {
-    let Ok(out) = Command::new("/usr/bin/pgrep").args(["-x", "-u", "0", name]).output() else { return Vec::new() };
+/// `None` when pgrep cannot tell.
+pub fn root_others_named(name: &str) -> Option<Vec<u32>> {
+    let out = Command::new("/usr/bin/pgrep").args(["-x", "-u", "0", name]).output().ok()?;
     let me = std::process::id();
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.trim().parse().ok())
-        .filter(|pid| *pid != me)
-        .collect()
+    let pids = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect::<Vec<_>>();
+    // 1 is "no such process".
+    matches!(out.status.code(), Some(0 | 1)).then(|| pids.into_iter().filter(|pid| *pid != me).collect())
 }
 
 /// Whether a process of exactly this name runs (`pgrep -x`). `None` when pgrep cannot tell.
@@ -67,9 +66,11 @@ mod tests {
     #[test]
     fn only_processes_of_root_are_named() {
         // The log daemon runs as root on every Mac; a child of this test does not, unless it does.
-        assert!(!root_others_named("logd").is_empty());
+        assert!(!root_others_named("logd").unwrap().is_empty());
+        assert_eq!(root_others_named("no-such-process"), Some(vec![]));
+        assert_eq!(root_others_named("("), None, "not a pattern: pgrep fails");
         let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-        let listed = root_others_named("sleep").contains(&child.id());
+        let listed = root_others_named("sleep").unwrap().contains(&child.id());
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(listed, is_root());

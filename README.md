@@ -53,8 +53,8 @@ Each fan runs one of three ways, shown under its bar with the one it runs in lit
   starts.
 
 Click a word with the mouse (pressed and let go on it), or press space to go round them
-(not with `--view`). A fan another app holds says
-so instead. The line below the fans, All, does the same for every fan at once.
+(not with `--view`). A fan another app holds, or
+another anemo, says `held elsewhere` instead. The line below the fans, All, does the same for every fan at once.
 
 | Key | |
 |---|---|

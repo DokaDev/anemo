@@ -1,6 +1,6 @@
 //! The three ways a fan can run, as the person picks them: the Mac decides (Mac), at a speed
 //! they set (Fixed), or along the curve they drew (Curve). Whatever the controller and the SMC
-//! say comes down to one of these, to one on its way, or to a fan another app holds or that did
+//! say comes down to one of these, to one on its way, or to a fan held elsewhere or that did
 //! not go back.
 
 #[cfg(test)]
@@ -66,8 +66,8 @@ pub enum Shown {
     /// On its way to this mode: anemo is taking the fan, or taking it again after the system
     /// took it back.
     Going(Mode),
-    /// Manual, and not anemo's: another app holds it.
-    OtherApp,
+    /// Manual, and not this anemo's: another app holds it, or another anemo, or one killed did.
+    Elsewhere,
     /// anemo could not hand it back.
     NotBack,
 }
@@ -77,7 +77,7 @@ impl Shown {
     pub fn mode(self) -> Option<Mode> {
         match self {
             Shown::In(mode, _) | Shown::Going(mode) => Some(mode),
-            Shown::OtherApp | Shown::NotBack => None,
+            Shown::Elsewhere | Shown::NotBack => None,
         }
     }
 }
@@ -94,7 +94,7 @@ pub fn shown(control: Option<FanControl>, mode: Option<FanMode>, follows: bool) 
         // anemo's, but the system took it back (a sleep): anemo takes it again shortly.
         Some(FanControl::Held { .. }) => Shown::Going(Mode::Fixed),
         Some(FanControl::Following { .. }) => Shown::Going(Mode::Curve),
-        _ if manual => Shown::OtherApp,
+        _ if manual => Shown::Elsewhere,
         _ => Shown::In(Mode::Mac, None),
     }
 }

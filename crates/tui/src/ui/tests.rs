@@ -249,11 +249,7 @@ fn a_fan_in_manual_mode_that_anemo_did_not_set_is_held_elsewhere() {
     let app = app_from(smc, &[Duration::ZERO]);
     assert_shows(
         &draw(&app, 140, 45),
-        &[
-            "2,685 rpm",
-            "another app holds it · 1,350–5,349",
-            "fan 0 manual, not anemo's · killed anemo? anemo --restore",
-        ],
+        &["2,685 rpm", "held elsewhere · 1,350–5,349", "fan 0 held elsewhere: by another app or anemo"],
     );
 }
 
@@ -360,10 +356,7 @@ fn a_fan_another_program_holds_is_shown_as_such() {
     smc.set_u8("F0Md", 1);
     let app = app_from(smc, &[Duration::ZERO]);
     let screen = draw(&app, 160, 45);
-    assert_shows(
-        &screen,
-        &["another app holds it · 1,350–5,349", "fan 0 manual, not anemo's · killed anemo? anemo --restore"],
-    );
+    assert_shows(&screen, &["held elsewhere · 1,350–5,349", "fan 0 held elsewhere: by another app or anemo"]);
 }
 
 #[test]
@@ -396,7 +389,9 @@ fn on_80_columns_the_status_line_keeps_its_action() {
     assert_shows(&draw(&not_back, 80, 24), &["anemo --restore if it stays"]);
     let smc = FakeSmc::m3_pro();
     smc.set_u8("F0Md", 1);
-    assert_shows(&draw(&app_from(smc, &[Duration::ZERO]), 80, 24), &["killed anemo? anemo --restore"]);
+    let mut killed = app_from(smc, &[Duration::ZERO]);
+    killed.other_anemo = Some(false);
+    assert_shows(&draw(&killed, 80, 24), &["killed anemo? anemo --restore"]);
     let mut blind = with_control(app(), vec![(0, FanControl::Held { target: 5349.0 })], Some(Guard::Blind));
     assert_shows(&draw(&blind, 80, 24), &["a/A give them back"]);
     // With icons too.
@@ -696,8 +691,8 @@ fn the_strip_says_how_each_fan_runs_as_the_overview_does() {
         (false, FanControl::System, " Mac", theme.badge()),
         (false, FanControl::Taking { target: 2000.0 }, " Fixed  taking…", theme.manual()),
         (false, following, " Curve  taking…", theme.manual()),
-        (true, FanControl::System, "another app holds it", theme.manual()),
-        (true, FanControl::Failed(ControlError::Busy), "another app holds it", theme.manual()),
+        (true, FanControl::System, "held elsewhere", theme.manual()),
+        (true, FanControl::Failed(ControlError::Busy), "held elsewhere", theme.manual()),
         (false, FanControl::NotBack, "NOT BACK", theme.error()),
         (false, FanControl::Failed(ControlError::Busy), " Mac  · not held", theme.badge()),
     ] {
@@ -1522,7 +1517,7 @@ fn a_fan_another_app_holds_has_no_mode_to_pick() {
     let app =
         with_control(app_from(smc, &[Duration::ZERO]), vec![(0, FanControl::System), (1, FanControl::System)], None);
     let screen = draw(&app, 140, 45);
-    assert_shows(&screen, &["another app holds it"]);
+    assert_shows(&screen, &["held elsewhere"]);
     assert!(app.choices().iter().all(|c| c.slides != FAN0));
 }
 
@@ -1621,5 +1616,29 @@ fn with_icons_each_mode_word_is_where_it_is_drawn() {
         assert_eq!(word_on(&buffer, &app, FAN0, Mode::Curve).0, " Curve ");
         assert_eq!(word_on(&buffer, &app, FAN1, Mode::Mac).0, " \u{F0035} Mac ");
         assert_eq!(word_on(&buffer, &app, FAN1, Mode::Fixed).0, " Fixed ");
+    }
+}
+
+#[test]
+fn a_fan_held_elsewhere_is_not_said_to_be_anyones_in_particular() {
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("F0Md", 1);
+    let mut app = app_from(smc, &[Duration::ZERO]);
+    let control = ControlStatus { fans: vec![(0, FanControl::System)], guard: None, unlock_not_back: false };
+    for state in [Err(ReadOnly::View), Err(ReadOnly::OtherAnemo), Ok(control)] {
+        let waiting = state == Err(ReadOnly::OtherAnemo);
+        app.set_control(state, false);
+        for (other, words) in [
+            (Some(true), "fan 0 held elsewhere · another anemo runs and may hold it"),
+            (Some(false), "fan 0 held elsewhere · killed anemo? anemo --restore"),
+            (None, "fan 0 held elsewhere: by another app or anemo"),
+        ] {
+            app.other_anemo = other;
+            let screen = draw(&app, 80, 45);
+            // Another anemo has the lock: that is known, whatever the processes say.
+            assert_shows(&screen, &["held elsewhere", if waiting { ReadOnly::OtherAnemo.words() } else { words }]);
+            assert!(!screen.contains("another app holds") && !screen.contains("not anemo's"));
+            assert_eq!(screen.contains("--restore"), !waiting && other == Some(false));
+        }
     }
 }
