@@ -2,6 +2,11 @@
 
 Fans and temperatures of your Apple Silicon Mac, in the terminal.
 
+![anemo on its three pages: a fan is put on its curve, both fans speed up as the Mac warms, then the sensors and the curve](https://dokadev.github.io/anemo/demo/hero.gif)
+
+These are simulated values from a demo build of anemo that is not shipped, marked DEMO on screen; the
+few seconds a Mac takes to let go of its fans are cut from the recording.
+
 anemo reads the System Management Controller (SMC) directly: every fan's speed against its
 own minimum and maximum, and every temperature sensor the Mac has, found at run time and
 grouped into CPU performance cores, efficiency cores, GPU, SSD, battery and the rest. Two
@@ -32,6 +37,21 @@ brew install dokadev/tap/anemo
 ```
 
 Or build it (below), or unpack the archive of a [release](https://github.com/DokaDev/anemo/releases).
+
+## The pages
+
+**Overview** (`1`): every fan's speed against its own range, the hottest sensor and the average of
+each group, and a chart of each over time.
+
+![The overview: two fans turning, their speeds and the temperatures with a chart of each](https://dokadev.github.io/anemo/demo/overview.png)
+
+**Sensors** (`2`): every temperature sensor the Mac has, group by group.
+
+![The sensors page: every temperature sensor, grouped](https://dokadev.github.io/anemo/demo/sensors.png)
+
+**Curve** (`3`): the curve a fan follows, to edit point by point or start from a preset.
+
+![The curve page: a fan's curve over temperature, with the fan following it](https://dokadev.github.io/anemo/demo/curve.png)
 
 ## Run
 
@@ -168,6 +188,11 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+The pictures above are recorded from the demo build (feature `demo`: a simulated Mac, never
+shipped) with [VHS](https://github.com/charmbracelet/vhs). With `vhs`, `ttyd`, `ffmpeg` and
+JetBrainsMono Nerd Font installed, `bash docs/demo/render.sh <out-dir>` makes them again, and
+fails when a screen no longer matches its tape.
 
 ## License
 
