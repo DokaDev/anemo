@@ -270,6 +270,28 @@ fn the_daemons_word_is_read_often_and_the_processes_only_now_and_then() {
 }
 
 #[test]
+fn a_daemon_that_died_is_not_believed_from_its_file_whatever_was_known() {
+    let dir = Folder::new();
+    let owner = fs::metadata(&*dir).unwrap().uid();
+    let mut child = Process::new("/bin/sleep").arg("30").spawn().unwrap();
+    let pid = child.id();
+    let status = daemon::Status {
+        version: "0".into(),
+        pid,
+        state: "running".into(),
+        hot: false,
+        fans: [("0".to_owned(), "following".to_owned())].into(),
+    };
+    fs::write(dir.join("status.toml"), toml::to_string(&status).unwrap()).unwrap();
+    let alive = super::look_in(&dir, owner, Some(vec![pid]), || panic!("the processes are known"));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let died = super::look_in(&dir, owner, Some(vec![pid]), || Some(vec![]));
+    assert!(matches!(alive.other, Some(Other::Daemon(_))) && !alive.asked, "{alive:?}");
+    assert_eq!(died, found(Some(Other::Nobody), &[], true));
+}
+
+#[test]
 fn the_daemon_without_root_ends_and_asks_for_nothing() {
     assert_eq!(format!("{:?}", super::daemon(false, false)), format!("{:?}", std::process::ExitCode::from(2)));
 }

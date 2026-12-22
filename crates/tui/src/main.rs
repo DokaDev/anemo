@@ -619,13 +619,18 @@ struct Found {
     asked: bool,
 }
 
-/// Looks who else runs. While the daemon is among the processes `known`, what it says is enough.
 fn look_who_else(known: Option<Vec<u32>>) -> Found {
-    let told = |alive: &[u32]| daemon::Status::read(Path::new(lease::DIR), lease::OWNER, alive);
-    if let Some(told) = known.as_deref().and_then(told) {
+    look_in(Path::new(lease::DIR), lease::OWNER, known, || system::root_others_named("anemo"))
+}
+
+/// Looks who else runs. While the daemon is among the processes `known` and still there, what it
+/// says is enough. Another process may have got its pid since: `ask` tells, only now and then.
+fn look_in(dir: &Path, owner: u32, known: Option<Vec<u32>>, ask: impl FnOnce() -> Option<Vec<u32>>) -> Found {
+    let told = |alive: &[u32]| daemon::Status::read(dir, owner, alive);
+    if let Some(told) = known.as_deref().and_then(told).filter(|told| system::is_alive(told.pid)) {
         return Found { other: who_else(Some(told), known.clone()), alive: known, asked: false };
     }
-    let alive = system::root_others_named("anemo");
+    let alive = ask();
     let other = who_else(told(alive.as_deref().unwrap_or_default()), alive.clone());
     Found { other, alive, asked: true }
 }
