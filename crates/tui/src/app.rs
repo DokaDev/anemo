@@ -113,6 +113,9 @@ pub struct App {
     /// The last line the sensor list can scroll to, as the last frame drew it.
     scroll_max: Cell<u16>,
     pub help: bool,
+    /// The first line of the help that shows, and the last it can be, as the last frame drew it.
+    pub help_scroll: u16,
+    help_scroll_max: Cell<u16>,
     pub quit: bool,
     /// The state of fan control, or why anemo only reads.
     control: Result<ControlStatus, ReadOnly>,
@@ -188,6 +191,8 @@ impl App {
             scroll: 0,
             scroll_max: Cell::new(0),
             help: false,
+            help_scroll: 0,
+            help_scroll_max: Cell::new(0),
             quit: false,
             control: Err(ReadOnly::View),
             unlock_since: None,
@@ -691,7 +696,9 @@ impl App {
             MouseEventKind::Up(_) => {
                 self.drag = None;
                 let pressed = self.pressed.take()?;
-                pressed.under(event.column, event.row).then_some(())?;
+                // Still there, and not only where it was: the pane may have been resized meanwhile.
+                let there = self.choices.borrow().contains(&pressed);
+                (there && pressed.under(event.column, event.row)).then_some(())?;
                 self.choose(pressed.slides, pressed.mode)
             }
             _ => None,
@@ -731,6 +738,11 @@ impl App {
         self.scroll_max.set(max);
     }
 
+    /// Called by the help as it draws: the last line it can start at.
+    pub fn set_help_scroll_max(&self, max: u16) {
+        self.help_scroll_max.set(max);
+    }
+
     /// Acts on a key; a key that acts on a fan comes back as a request for the device thread.
     pub fn on_key(&mut self, key: KeyEvent) -> Option<Request> {
         self.notice = None;
@@ -746,13 +758,19 @@ impl App {
             match key.code {
                 KeyCode::Char('q') => self.quit = true,
                 KeyCode::Esc | KeyCode::Char('?') => self.help = false,
+                KeyCode::Char('j') | KeyCode::Down => {
+                    self.help_scroll = (self.help_scroll + 1).min(self.help_scroll_max.get());
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.help_scroll = self.help_scroll.min(self.help_scroll_max.get()).saturating_sub(1);
+                }
                 _ => {}
             }
             return None;
         }
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
-            KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('?') => (self.help, self.help_scroll) = (true, 0),
             KeyCode::Char('w') => self.window = (self.window + 1) % WINDOWS.len(),
             KeyCode::Tab => self.page = self.page.step(1),
             KeyCode::BackTab => self.page = self.page.step(-1),

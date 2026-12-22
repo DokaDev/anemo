@@ -19,6 +19,8 @@ use std::time::Instant;
 use anemo_core::sample::Sampler;
 use anemo_core::system::{self, Machine};
 use ratatui::buffer::Buffer;
+use ratatui::layout::Position;
+use ratatui::style::Style;
 
 use self::sim::Sim;
 use crate::app::ReadOnly;
@@ -102,11 +104,42 @@ fn run(opts: cli::Opts) -> ExitCode {
     code
 }
 
-/// Writes DEMO over the badge of the header, after everything else: it shows on every page, over
-/// the help and at any width.
-pub fn stamp(buffer: &mut Buffer) {
+/// Writes DEMO after everything else, on every page and at any size: over the badge of the header,
+/// and in a pane without one where it hides the least, best nothing. What is in the colour of
+/// something `wrong` goes last, and leaves DEMO that colour.
+pub fn stamp(buffer: &mut Buffer, wrong: Style) {
     let area = buffer.area;
-    for (x, symbol) in (area.left()..area.right()).zip(" DEMO  ".chars()) {
-        buffer[(x, area.top())].set_char(symbol);
+    let badge = " anemo ";
+    let top: String = (area.left()..area.right()).take(badge.len()).map(|x| buffer[(x, area.top())].symbol()).collect();
+    if top == badge {
+        return write(buffer, Position::new(area.left(), area.top()), " DEMO  ");
+    }
+    let word = "DEMO";
+    let cost = |x: u16, y: u16| {
+        let cell = &buffer[(x, y)];
+        match cell.symbol().chars().next().unwrap_or(' ') {
+            ' ' => 0,
+            _ if cell.fg == wrong.fg.unwrap_or_default() => 10_000,
+            c if c.is_ascii_alphabetic() && c != 'k' => 4,
+            _ => 100,
+        }
+    };
+    let last = area.right().saturating_sub(word.len() as u16).max(area.left());
+    let places = area.rows().flat_map(|row| (area.left()..=last).map(move |x| Position::new(x, row.y)));
+    let hides = |at: &Position| {
+        let end = (at.x + word.len() as u16).min(area.right());
+        // Right beside other words it is harder to read.
+        let beside = [at.x.checked_sub(1).filter(|x| *x >= area.left()), Some(end).filter(|x| *x < area.right())];
+        let touches = beside.into_iter().flatten().filter(|x| cost(*x, at.y) > 0).count() as u32;
+        (at.x..end).map(|x| cost(x, at.y)).sum::<u32>() + touches
+    };
+    if let Some(at) = places.min_by_key(hides) {
+        write(buffer, at, word);
+    }
+}
+
+fn write(buffer: &mut Buffer, at: Position, words: &str) {
+    for (x, symbol) in (at.x..buffer.area.right()).zip(words.chars()) {
+        buffer[(x, at.y)].set_char(symbol);
     }
 }

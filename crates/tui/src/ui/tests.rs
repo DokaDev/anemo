@@ -861,8 +861,12 @@ fn the_strip_has_nothing_for_the_mouse() {
 fn a_narrow_strip_drops_the_speeds_then_goes_but_never_cuts_how_a_fan_runs() {
     let mut app = with_control(app(), vec![(0, FanControl::Failed(ControlError::Busy)), (1, FanControl::System)], None);
     app.advance_spin(Instant::now());
-    // The curve page is never that narrow.
-    press(&mut app, KeyCode::Char('2'));
+    for (page, width) in [('3', 44), ('3', 59), ('2', 44)] {
+        press(&mut app, KeyCode::Char(page));
+        let screen = draw(&app, width, 24);
+        assert_eq!(strip_lines(&screen), [" ⣷ Fan 0  1,349 rpm   Mac  · not held", " ⣷ Fan 1  1,495 rpm   Mac"]);
+    }
+    // The curve page goes no narrower.
     assert_eq!(strip_lines(&draw(&app, 37, 24))[0], " ⣷ Fan 0  1,349 rpm   Mac  · not held");
     for width in [36, 25] {
         assert_eq!(strip_lines(&draw(&app, width, 24)), [" ⣷ Fan 0  Mac  · not held", " ⣷ Fan 1  Mac"]);
@@ -1053,7 +1057,7 @@ pub(super) fn drag(column: u16, row: u16) -> MouseEvent {
     mouse(MouseEventKind::Drag(MouseButton::Left), column, row)
 }
 
-fn up(column: u16, row: u16) -> MouseEvent {
+pub(super) fn up(column: u16, row: u16) -> MouseEvent {
     mouse(MouseEventKind::Up(MouseButton::Left), column, row)
 }
 
@@ -1570,8 +1574,10 @@ fn the_strip_and_the_curve_page_say_with_which_fan_one_goes() {
         let strip = |app: &App, width| strip_lines(&draw(app, width, 24)).iter().map(|l| l.to_string()).collect();
         let lines: Vec<String> = strip(&app, 80);
         assert_eq!(lines, [first, " ⣷ Fan 1  1,495 rpm   Curve  · with fan 0"]);
+        let lines: Vec<String> = strip(&app, 44);
+        assert_eq!(lines, [first, " ⣷ Fan 1  1,495 rpm   Curve  · with fan 0"]);
         if page == '3' {
-            // The curve page is never narrower than its chart takes.
+            // The curve page goes no narrower.
             continue;
         }
         // Narrower: which one goes first, then the speeds. How it runs is never cut.

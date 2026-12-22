@@ -43,17 +43,25 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) -> Rect {
     lines.push(Line::raw(""));
     lines.push(Line::styled(stale_note(), theme.dim()));
     lines.push(Line::styled(if app.daemon { DAEMON_NOTE } else { RESTORE_NOTE }, theme.dim()));
-    let (width, height) = (60, lines.len() as u16 + 2);
-    if area.width < width || area.height < height {
+    let (width, all) = (60, lines.len() as u16 + 2);
+    let height = all.min(area.height);
+    app.set_help_scroll_max(all - height);
+    if area.width < width || height < LEAST_ROWS {
         frame.render_widget(Clear, area);
         frame.render_widget(Paragraph::new(BRIEF).style(theme.text()).wrap(Wrap { trim: true }), area);
         return area;
     }
     let popup = Rect { x: area.x + (area.width - width) / 2, y: area.y + (area.height - height) / 2, width, height };
     frame.render_widget(Clear, popup);
-    frame.render_widget(Paragraph::new(lines).block(panel(theme, format!("{}Keys", app.icons.keys()))), popup);
+    let more = if height < all { " · j/k scroll" } else { "" };
+    let block = panel(theme, format!("{}Keys{more}", app.icons.keys()));
+    let list = Paragraph::new(lines).block(block).scroll((app.help_scroll.min(all - height), 0));
+    frame.render_widget(list, popup);
     popup
 }
+
+/// The fewest rows the list scrolls in, with its border.
+const LEAST_ROWS: u16 = 5;
 
 /// The keys, for a pane that has no room for the list, the way back first.
 const BRIEF: &str = "? back · q quit · 1 2 3 pages · j k fan · space Mac Fixed Curve · + - rpm · x max · a Mac · \
