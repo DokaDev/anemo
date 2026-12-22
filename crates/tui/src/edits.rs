@@ -18,6 +18,7 @@ use anemo_core::control::Request;
 
 use crate::app::{App, ReadOnly};
 use crate::config::{self, Curves};
+use crate::device::Message;
 use crate::system_curves::Place;
 
 /// How long anemo counts as starting while it waits for the lease: the daemon, or another anemo,
@@ -185,12 +186,28 @@ impl Edits {
         request.map(send);
     }
 
+    /// Takes in what the device thread tells. What to ask of it when anemo controls the fans from now
+    /// on and did not before: see [`take_over`](Self::take_over). Why it only read says nothing of
+    /// that: while it waits for another anemo, the lease may be free for a moment with no
+    /// temperature to go by, or its folder unusable.
+    pub fn take_in(
+        &mut self,
+        app: &mut App,
+        files: CurveFiles<'_>,
+        messages: impl IntoIterator<Item = Message>,
+        up: Duration,
+    ) -> Vec<Request> {
+        let waited = app.control().is_none();
+        messages.into_iter().for_each(|message| app.on_message(message));
+        if waited && app.control().is_some() { self.take_over(app, files, up) } else { Vec::new() }
+    }
+
     /// anemo has just got the lease it waited for: the files are read anew, since the anemo that
     /// had it may have changed them. What has the fans follow them, when that is so soon (`up`)
     /// after it started that it is starting still: another only handed back a killed one's fans,
     /// say. Later on it is the user's to ask, who has looked at another anemo's fans until now, and
     /// what comes back is only what each fan goes by when it goes along with another.
-    pub fn take_over(&mut self, app: &mut App, files: CurveFiles<'_>, up: Duration) -> Vec<Request> {
+    fn take_over(&mut self, app: &mut App, files: CurveFiles<'_>, up: Duration) -> Vec<Request> {
         self.look(app);
         let own = self.read_own(app, files);
         let daemons = match files.daemon.read() {

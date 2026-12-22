@@ -371,6 +371,52 @@ fn a_file_of_the_users_that_is_gone_is_written_whole() {
 }
 
 #[test]
+fn it_takes_over_whatever_kept_it_from_the_fans_last() {
+    let last: [fn() -> Message; 3] = [
+        || Message::ReadOnly(ReadOnly::OtherAnemo),
+        || Message::ReadOnly(ReadOnly::NoGuard),
+        || Message::NoLease("the folder is a link".into()),
+    ];
+    for (why, together) in last.into_iter().flat_map(|why| [(why, false), (why, true)]) {
+        let mut r = Rig::new().waiting();
+        r.preset(0, Preset::Cool);
+        r.hand_on(Instant::now());
+        // The other switches fan 0 off after that, and gives it another curve.
+        std::thread::sleep(Duration::from_millis(20));
+        let mut later = curves(Preset::Balanced, &[1]);
+        later.fan_mut(0).curve = Preset::Quiet.curve();
+        r.place.write(&later).unwrap();
+        let mut take_in =
+            |messages: Vec<Message>| r.with(|edits, app, files| edits.take_in(app, files, messages, SOON));
+        let control = || Message::Control(controls().unwrap());
+        let requests = if together {
+            take_in(vec![why(), control()])
+        } else {
+            assert!(take_in(vec![why()]).is_empty(), "it only reads yet");
+            take_in(vec![control()])
+        };
+        assert!(take_in(vec![control()]).is_empty(), "once");
+        assert_eq!(r.followed(&requests), [1]);
+        r.end().unwrap();
+        assert_eq!((&r.app.curves, r.daemons()), (&later, later.clone()));
+    }
+}
+
+#[test]
+fn a_view_and_an_anemo_in_control_from_the_start_take_nothing_over() {
+    for (control, says) in [(controls(), controls().ok()), (Err(ReadOnly::View), None)] {
+        let mut r = Rig::new();
+        r.app.set_control(control, false);
+        let shown = r.app.curves.clone();
+        r.place.write(&curves(Preset::Cool, &[1])).unwrap();
+        let snapshot = r.app.snapshot().unwrap().clone();
+        let sample = Message::Sample { snapshot, missed: 0, control: says };
+        assert!(r.with(|edits, app, files| edits.take_in(app, files, [sample], SOON)).is_empty());
+        assert_eq!(r.app.curves, shown);
+    }
+}
+
+#[test]
 fn a_view_changes_nothing_of_the_daemons() {
     let mut r = Rig::new();
     r.app.set_control(Err(ReadOnly::View), false);
