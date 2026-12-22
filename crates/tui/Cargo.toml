@@ -18,6 +18,10 @@ path = "src/main.rs"
 # its binary for it.
 demo = ["anemo-core/demo"]
 
+[[test]]
+name = "terminal"
+required-features = ["demo"]
+
 [dependencies]
 anemo-core.workspace = true
 crossterm.workspace = true
@@ -29,7 +33,9 @@ toml.workspace = true
 
 [dev-dependencies]
 anemo-core = { workspace = true, features = ["test-util"] }
+portable-pty = "0.9"
 tokio = { workspace = true, features = ["test-util"] }
+vt100 = "0.16"
 
 [lints]
 workspace = true
