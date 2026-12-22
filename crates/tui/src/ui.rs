@@ -147,8 +147,8 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot
 struct Said {
     /// In full.
     long: String,
-    /// When it is something wrong: with which fan, and what, in a few words.
-    wrong: Option<(Option<u8>, &'static str)>,
+    /// When it is something wrong: with which fans, if with any, and what, in a few words.
+    wrong: Option<(Vec<u8>, &'static str)>,
     style: Style,
 }
 
@@ -165,7 +165,7 @@ fn said_alone(app: &App) -> Option<Said> {
 }
 
 fn wrong(app: &App, long: String, fan: Option<u8>, what: &'static str) -> Said {
-    Said { long, wrong: Some((fan, what)), style: app.theme.error() }
+    Said { long, wrong: Some((Vec::from_iter(fan), what)), style: app.theme.error() }
 }
 
 /// A fan or the unlock that did not go back, and the guard. The action comes early, so it shows on
@@ -212,19 +212,36 @@ fn elsewhere(app: &App) -> Option<Said> {
         Some(why) => format!("{}{}", app.icons.read_only(), why.words()),
         None => elsewhere_words(fan, app.other_anemo.as_ref(), app.read_only().is_none()),
     };
-    Some(Said { long, wrong: Some((Some(fan), "elsewhere")), style: app.theme.manual() })
+    Some(Said { long, wrong: Some((vec![fan], "elsewhere")), style: app.theme.manual() })
 }
 
 /// What else a fan's own line says is wrong with it: it is not held, or stays at its minimum.
 fn of_fans(app: &App) -> Option<Said> {
-    for (fan, state) in app.control().map_or(&[][..], |c| &c.fans) {
-        if let FanControl::Failed(e) = state {
-            let long = format!("fan {fan} not held: {}", control_error(*e));
-            return Some(wrong(app, long, Some(*fan), "not held"));
-        }
+    let failed = app.control().map_or(&[][..], |c| &c.fans).iter().filter_map(|(fan, state)| match state {
+        FanControl::Failed(e) => Some((*fan, *e)),
+        _ => None,
+    });
+    let (fans, errors): (Vec<u8>, Vec<_>) = failed.unzip();
+    if let Some(e) = errors.first() {
+        let why =
+            if errors.iter().all(|other| other == e) { format!(": {}", control_error(*e)) } else { String::new() };
+        let long = format!("{} not held{why}", fans_named(&fans));
+        return Some(Said { long, wrong: Some((fans, "not held")), style: app.theme.error() });
     }
-    let fan = app.snapshot()?.fans.iter().find(|f| app.shown(f) == Shown::Parked)?.index;
-    Some(wrong(app, app.stays(fan)?, Some(fan), "at minimum"))
+    let parked = app.snapshot()?.fans.iter().filter(|f| app.shown(f) == Shown::Parked);
+    let fans: Vec<u8> = parked.map(|f| f.index).collect();
+    let long = match fans[..] {
+        [] => return None,
+        [fan] => app.stays(fan)?,
+        _ => format!("{} stay at their minimum: the Mac runs no fan now", fans_named(&fans)),
+    };
+    Some(Said { long, wrong: Some((fans, "at minimum")), style: app.theme.error() })
+}
+
+/// `fan 1`, or `fans 0, 1`.
+fn fans_named(fans: &[u8]) -> String {
+    let numbers: Vec<String> = fans.iter().map(u8::to_string).collect();
+    format!("fan{} {}", if fans.len() > 1 { "s" } else { "" }, numbers.join(", "))
 }
 
 /// What a small pane says when nothing else is to be: another fan app, and why anemo only reads,

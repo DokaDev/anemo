@@ -24,7 +24,7 @@ use std::f64::consts::TAU;
 
 use anemo_core::fan::FanReading;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
@@ -177,6 +177,14 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, app: &App, fans: &[FanReadin
         frame.render_widget(Paragraph::new(name), Rect::new(slot.x, top + rows, slot.width, 1));
     }
     turning
+}
+
+/// Where the blades begin on the left of a drawing that fills `drawing`: what lies before is the ring,
+/// which stays still.
+pub(super) fn first_blade(drawing: Rect) -> Position {
+    // Two dots to a column, as `art` places them.
+    let dots = (f64::from(drawing.width) - 0.5) * (1.0 - TIP);
+    Position::new(drawing.x + dots.ceil() as u16 / 2, drawing.y)
 }
 
 /// Draws one fan in the whole of `drawing`, turned `turn` of a turn. Whether it turns.

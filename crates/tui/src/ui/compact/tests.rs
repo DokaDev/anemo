@@ -170,7 +170,7 @@ fn each_threshold_is_where_it_is_said_to_be() {
 
 #[test]
 fn a_narrow_and_low_pane_has_the_fans_turning_before_the_temperatures() {
-    let (state, foot) = (" ▸1,349 rpm Fixed     1,495 rpm Curve", "CPU 88° · GPU 63°        j/k · space · ?");
+    let (state, foot) = (" ▸1,349 rpm Fixed     1,495 rpm Curve", "CPU 88° · GPU 63° · SSD 38°  j/k space ?");
     // How many rows the drawings have, and those below them.
     for (cols, height, drawn, below) in [
         (40, 5, 4, vec![state]),
@@ -180,7 +180,7 @@ fn a_narrow_and_low_pane_has_the_fans_turning_before_the_temperatures() {
         // How the fans run comes before the temperatures, and `rpm` goes before it does.
         (30, 5, 4, vec![" ▸1,349 Fixed    1,495 Curve"]),
         (20, 6, 4, vec!["▸1,349 rpm 1,495 rpm", "  Fixed     Curve"]),
-        (30, 7, 4, vec!["  ▸1,349 rpm      1,495 rpm", "     Fixed          Curve", "CPU 88° · GPU 63°       ? keys"]),
+        (30, 7, 4, vec!["  ▸1,349 rpm      1,495 rpm", "     Fixed          Curve", "CPU 88° · GPU 63° · SSD 38°"]),
     ] {
         let screen = draw(&both(), cols, height);
         let lines = rows(&screen);
@@ -189,7 +189,7 @@ fn a_narrow_and_low_pane_has_the_fans_turning_before_the_temperatures() {
         assert_eq!(lines[drawn..], below, "{cols}x{height}\n{screen}");
     }
     let screen = draw(&one(), 40, 7);
-    let below = ["        ▸Fan 0 1,349 rpm Fixed", "CPU 88° · GPU 63°   space · +/- · ? keys"];
+    let below = ["        ▸Fan 0 1,349 rpm Fixed", "CPU 88° · GPU 63° · SSD 38°    space · ?"];
     assert_eq!(rows(&screen)[5..], below, "{screen}");
     // Beside the fans from 56 columns on.
     let screen = draw(&both(), 60, 7);
@@ -205,7 +205,7 @@ fn all_fans_picked_say_so_wherever_a_pick_shows() {
         (40, 7, "All▸1,349 rpm Fixed All▸1,495 rpm Curve"),
         (30, 7, " All▸1,349 rpm  All▸1,495 rpm"),
         (18, 5, "All▸1.3k All▸1.5k"),
-        (28, 2, "All▸⣷ Fan 1  1,495 rpm"),
+        (28, 2, "All▸⣷ F1  1,495 rpm  Curve"),
         (12, 2, "All▸⣷ 1,495"),
     ] {
         let screen = draw(&all_picked(both()), cols, height);
@@ -229,11 +229,9 @@ fn all_fans_picked_say_so_wherever_a_pick_shows() {
 
 #[test]
 fn a_view_names_no_key_that_sets_a_fan_and_says_what_it_is() {
-    for (cols, height, last) in [
-        (40, 7, "CPU 88° · GPU 63°     view only · ? keys"),
-        (30, 7, "CPU 88° · GPU 63°    view only"),
-        (40, 4, "view only · ? keys"),
-    ] {
+    for (cols, height, last) in
+        [(40, 7, "CPU 88° · GPU 63° · SSD 38°    view only"), (40, 4, "● CPU · E cores   71.6°   2/2  view only")]
+    {
         let screen = draw(&view(), cols, height);
         assert_eq!(rows(&screen).last(), Some(&last), "{cols}x{height}\n{screen}");
     }
@@ -266,7 +264,7 @@ fn what_is_wrong_comes_before_the_drawings_and_they_before_the_temperatures() {
         assert!(!is_drawn(&low), "{what}\n{low}");
         for screen in [screen, low, draw(&app, 40, 7)] {
             let last = *rows(&screen).last().unwrap();
-            let words = ["fan ", "too hot", "no CPU", "Ftst"];
+            let words = ["fan", "too hot", "no CPU", "Ftst"];
             assert!(words.iter().any(|w| last.contains(w)), "{what}\n{screen}");
         }
     }
@@ -372,8 +370,8 @@ fn tells(buffer: &Buffer) -> bool {
 }
 
 /// Both sides of every threshold, and some between.
-const WIDTHS: [u16; 22] = [1, 3, 5, 6, 8, 11, 12, 13, 17, 23, 29, 30, 43, 44, 55, 56, 59, 60, 77, 78, 82, 200];
-const HEIGHTS: [u16; 13] = [1, 2, 3, 4, 6, 8, 11, 12, 13, 14, 16, 22, 45];
+const WIDTHS: [u16; 24] = [1, 3, 5, 6, 8, 11, 12, 13, 17, 18, 23, 29, 30, 40, 43, 44, 55, 56, 59, 60, 77, 78, 82, 200];
+const HEIGHTS: [u16; 15] = [1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 16, 22, 45];
 
 #[test]
 fn nothing_that_is_wrong_is_silent_at_any_size_on_any_page() {
@@ -660,4 +658,200 @@ fn a_view_says_why_it_only_reads_only_when_that_is_not_what_was_asked_for() {
     assert_shows(&draw(&app, 200, 6), &["another anemo controls the fans"]);
     app.set_control(Ok(ControlStatus::default()), true);
     assert_shows(&draw(&app, 200, 6), &["Macs Fan Control runs and may fight anemo"]);
+}
+
+const P_CORES: [&str; 3] = ["Tp0a", "Tp0b", "Tp0c"];
+const E_CORES: [&str; 2] = ["Te05", "Te0H"];
+
+/// Fans in each hands there are, each app with these sensors read as nothing: the Mac's in a view, the
+/// daemon's in a view, the Mac's in an anemo that controls.
+fn without(keys: &[&str]) -> [(&'static str, App); 3] {
+    ["a view", "the daemon's", "the Mac's"].map(|whose| {
+        let smc = FakeSmc::m3_pro();
+        for key in keys {
+            smc.set_flt(key, 0.0);
+        }
+        for key in ["F0Md", "F1Md", "Ftst"] {
+            smc.set_u8(key, u8::from(whose == "the daemon's"));
+        }
+        let mut app = app_from(smc, &[Duration::ZERO]);
+        match whose {
+            "the daemon's" => {
+                app.other_anemo = Some(Other::Daemon(Daemons { follows: vec![0, 1], ..Daemons::default() }));
+            }
+            "the Mac's" => {
+                let fans = vec![(0, FanControl::System), (1, FanControl::System)];
+                app.set_control(Ok(ControlStatus { fans, ..ControlStatus::default() }), false);
+            }
+            _ => {}
+        }
+        app.advance_spin(Instant::now());
+        (whose, app)
+    })
+}
+
+#[test]
+fn a_cpu_that_does_not_read_is_said_at_every_size() {
+    let lost = [&P_CORES[..], &E_CORES[..]].concat();
+    for (whose, mut app) in without(&lost) {
+        for (cols, height) in (1..FULL_COLS + 10).flat_map(|c| (1..FULL_ROWS + 4).map(move |h| (c, h))) {
+            if is_full(Rect::new(0, 0, cols, height)) {
+                continue;
+            }
+            // Not even what a key says takes its place.
+            for notice in [None, Some(TOO_SMALL)] {
+                app.notice = notice.map(str::to_owned);
+                let buffer = draw_buffer(&app, cols, height);
+                assert!(tells(&buffer), "{whose}, {cols}x{height}\n{}", draw(&app, cols, height));
+            }
+        }
+        app.notice = None;
+        let screen = draw(&app, 40, 7);
+        assert!(is_drawn(&screen), "{screen}");
+        let last = ["CPU — · GPU 63° · SSD 38° · Battery 34°", "no CPU temperature reads"];
+        assert_eq!(rows(&screen)[5..], last, "{whose}\n{screen}");
+        assert_eq!(rows(&draw(&app, 12, 2))[1], "no CPU °C", "{whose}");
+    }
+}
+
+#[test]
+fn one_kind_of_core_does_not_pose_as_the_cpu_when_the_other_does_not_read() {
+    for (keys, lost, reads) in [(&P_CORES[..], "CPU P", "CPU E 72°"), (&E_CORES[..], "CPU E", "CPU P 88°")] {
+        for (whose, app) in without(keys) {
+            let screen = draw(&app, 40, 7);
+            let foot = format!("{lost} — · {reads} · GPU 63° · SSD 38°");
+            assert_eq!(*rows(&screen).last().unwrap(), foot, "{whose}\n{screen}");
+            for (cols, height) in (1..FULL_COLS + 10).flat_map(|c| (1..FULL_ROWS + 4).map(move |h| (c, h))) {
+                if is_full(Rect::new(0, 0, cols, height)) {
+                    continue;
+                }
+                let screen = draw(&app, cols, height);
+                let kind = if lost == "CPU P" { "CPU · P cores       —" } else { "CPU · E cores       —" };
+                let says = screen.contains(&format!("{lost} —")) || screen.contains(kind);
+                let figures = ["CPU", "GPU", "SSD", "Battery"].iter().any(|w| screen.contains(w));
+                assert!(says || !figures, "{whose}, {cols}x{height}\n{screen}");
+                assert_hides(&screen, &["CPU 7", "CPU 8"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_gpu_that_does_not_read_comes_before_the_cooler_temperatures() {
+    let [(_, app), ..] = without(&["Tg0U", "Tg0V"]);
+    assert_shows(&draw(&app, 40, 7), &["CPU 88° · GPU — · SSD 38°"]);
+    assert_shows(&draw(&app, 30, 3), &["CPU 88° · GPU —"]);
+}
+
+/// Three fans that anemo holds.
+fn three() -> App {
+    let smc = FakeSmc::m3_pro();
+    for (key, rpm) in [("F2Ac", 1500.0), ("F2Tg", 1500.0), ("F2Mn", 1350.0), ("F2Mx", 5349.0)] {
+        smc.set_flt(key, rpm);
+    }
+    smc.set_u8("FNum", 3);
+    for key in ["Ftst", "F0Md", "F1Md", "F2Md"] {
+        smc.set_u8(key, 1);
+    }
+    let mut app = app_from(smc, &[Duration::ZERO]);
+    let fans = vec![(0, HELD), (1, HELD), (2, HELD)];
+    app.set_control(Ok(ControlStatus { fans, unlocked: true, ..ControlStatus::default() }), false);
+    app
+}
+
+/// Both fans refused, and so at their minimum.
+fn both_refused() -> App {
+    let refused = FanControl::Failed(ControlError::Timeout);
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("Ftst", 1);
+    let mut app = app_from(smc, &[Duration::ZERO]);
+    let fans = vec![(0, refused), (1, refused)];
+    app.set_control(Ok(ControlStatus { fans, unlocked: true, ..ControlStatus::default() }), false);
+    app
+}
+
+#[test]
+fn all_fans_picked_costs_a_wide_pane_no_words() {
+    let count = |screen: &str, word: &str| screen.matches(word).count();
+    for (what, new) in [("held", both as fn() -> App), ("refused", both_refused), ("three", three)] {
+        let (one, mut all) = (new(), new());
+        all.together = true;
+        for (cols, height) in (FULL_COLS..=130).flat_map(|c| (3..FULL_ROWS).map(move |h| (c, h))) {
+            let (before, after) = (draw(&one, cols, height), draw(&all, cols, height));
+            assert_shows(&after, &["All"]);
+            for word in ["rpm", "at minimum", "Fixed", "Curve", "with fan 0", "1,349", "1,495"] {
+                assert_eq!(count(&after, word), count(&before, word), "{word}, {what}, {cols}x{height}\n{after}");
+            }
+        }
+    }
+    assert_shows(&draw(&both_refused(), 80, 6), &["fans 0, 1 not held: the firmware kept it"]);
+    assert_shows(&draw(&both_refused(), 30, 7), &["fans 0, 1 not held"]);
+}
+
+#[test]
+fn a_fan_on_its_way_says_so_below_its_drawing() {
+    let taking = FanControl::Taking { target: 2000.0 };
+    for picked in [false, true] {
+        let mut app = first_held(taking, taking);
+        app.together = picked;
+        for (cols, height) in [(40, 7), (40, 6), (34, 7), (30, 5), (30, 7), (60, 7)] {
+            let screen = draw(&app, cols, height);
+            assert!(is_drawn(&screen), "{cols}x{height}\n{screen}");
+            let words = screen.matches('…').count();
+            // Nothing cut, and nothing that looks wrong.
+            assert!(words == 2 || picked && cols == 30, "{cols}x{height}\n{screen}");
+            assert_hides(&screen, &["!", "…All"]);
+        }
+    }
+}
+
+#[test]
+fn both_refused_and_picked_keep_apart_in_the_narrowest_drawing() {
+    let mut app = both_refused();
+    app.together = true;
+    for cols in 18..40 {
+        let screen = draw(&app, cols, 6);
+        assert_hides(&screen, &["kAll", "0All", "9All", "mAll", "k▸", "9▸"]);
+        assert_shows(&screen, &["All▸"]);
+    }
+    assert_eq!(rows(&draw(&app, 18, 6))[4], "All▸!1.3k ▸!1,495");
+}
+
+#[test]
+fn the_hint_takes_no_room_a_temperature_needs() {
+    // Without a hint, as another anemo controls, against with one.
+    let mut waits = view();
+    waits.set_control(Err(ReadOnly::NoFans), false);
+    for (cols, height) in (12..FULL_COLS + 10).flat_map(|c| (2..FULL_ROWS + 6).map(move |h| (c, h))) {
+        if is_full(Rect::new(0, 0, cols, height)) {
+            continue;
+        }
+        let (without, with) = (draw(&waits, cols, height), draw(&view(), cols, height));
+        for (bare, hinted) in rows(&without).iter().zip(rows(&with)) {
+            assert!(hinted.starts_with(bare), "{cols}x{height}\n{with}");
+        }
+    }
+    for (cols, height, last) in
+        [(40, 4, "● CPU · E cores   71.6°   2/2     ? keys"), (40, 16, "● SSD             38.0°   1/1     ? keys")]
+    {
+        assert_eq!(*rows(&draw(&both(), cols, height)).last().unwrap(), last, "{cols}x{height}");
+    }
+}
+
+#[test]
+fn a_drawing_whose_blades_the_help_hides_asks_for_no_frame() {
+    for (cols, height) in (56..74).flat_map(|c| (5..FULL_ROWS).map(move |h| (c, h))) {
+        let mut app = both();
+        app.help = true;
+        let first = draw_buffer(&app, cols, height);
+        let asks = !app.spinners().is_empty();
+        let mut now = Instant::now();
+        let mut moves = false;
+        for _ in 0..30 {
+            now += Duration::from_millis(70);
+            app.advance_spin(now);
+            moves |= draw_buffer(&app, cols, height) != first;
+        }
+        assert_eq!(asks, moves, "{cols}x{height}");
+    }
 }
