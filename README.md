@@ -243,8 +243,8 @@ held, which anemo answers in the same way. Those are tried against a simulated S
 
 ## Layout
 
-- `crates/core`: the UI-free core: the SMC (`smc`; its IOKit calls in `smc::apple` and
-  `geteuid` in `system` are the only unsafe code), value types, sensor groups, the sampler and
+- `crates/core`: the UI-free core: the SMC (`smc`; its IOKit calls in `smc::apple` and the calls
+  `geteuid`, `getpeereid` and `kill` in `system` are the only unsafe code), value types, sensor groups, the sampler and
   its staleness rule, histories, fan control (`control`). No terminal code and no UI text.
 - `crates/tui`: the `anemo` binary on ratatui and its daemon; the device thread (`device`) owns
   the SMC.
