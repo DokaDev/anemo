@@ -291,7 +291,7 @@ pub fn install(
         (false, true) => format!("it goes on with the curves it had: fan {follows}"),
         (false, false) => format!("it follows your curves: fan {follows}"),
     });
-    say("anemo opens as before, and has the daemon step aside for as long; one of 0.3 or older only reads then".into());
+    say("anemo opens as before, and has the daemon step aside for as long; one of 0.3 only reads then. Quit any older than 0.3: it can take a fan the daemon does not hold".into());
     Ok(())
 }
 
