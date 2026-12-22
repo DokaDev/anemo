@@ -15,6 +15,7 @@ use anemo_core::smc::{Key, KeyInfo, SmcError, SmcIo};
 use crossterm::Command;
 
 use super::app::Daemons;
+use super::daemon::aside::{Ask, Link, Server};
 use super::device::{self, Device, Message};
 use super::elevate::{Screen, Step, step};
 use super::signals::Told;
@@ -56,11 +57,58 @@ fn one_manual() -> Sampler<FakeSmc> {
     Sampler::discover(smc).unwrap()
 }
 
+/// To no daemon.
+fn no_link() -> Link {
+    Link::new(Path::new("/nonexistent"), 0)
+}
+
+#[test]
+fn only_an_anemo_that_controls_or_may_yet_keeps_the_daemon_aside() {
+    // Whether a CPU temperature reads, why it gets no lease, and whether the daemon stays aside.
+    type Why = fn() -> Refused;
+    let unusable: Why = || Refused::Unusable(std::io::Error::other("no"));
+    let cases: [(bool, Option<Why>, bool); 4] =
+        [(true, None, true), (false, None, false), (true, Some(|| Refused::Busy), true), (true, Some(unusable), false)];
+    for (n, (reads, refused, stays)) in cases.into_iter().enumerate() {
+        let root = Folder::new();
+        let owner = fs::metadata(&root).unwrap().uid();
+        let dir = root.join("run");
+        let (tell, mut asks) = tokio::sync::mpsc::unbounded_channel();
+        let _server = Server::start(&dir, owner, tell).unwrap();
+        let daemon = std::thread::spawn(move || {
+            let Some(Ask::Aside { done, .. }) = asks.blocking_recv() else { panic!("nothing was asked") };
+            done.send(()).unwrap();
+            asks
+        });
+        let link = Link::new(&dir, owner);
+        assert_eq!(link.ask(Duration::from_secs(10), || {}), None);
+        let mut asks = daemon.join().unwrap();
+        let smc = FakeSmc::m3_pro();
+        if !reads {
+            ["Tp0a", "Tp0b", "Tp0c", "Te05", "Te0H"].iter().for_each(|key| smc.set_flt(key, -3.1));
+        }
+        let mut sampler = Sampler::discover(smc).unwrap();
+        let (_, control, _lease) = start(&mut sampler, Ok(()), &link, |smc| {
+            refused.map_or_else(|| Lease::take(smc, &dir, owner, None, |_| {}), |why| Err(why()))
+        });
+        assert_eq!(control.is_ok(), reads && refused.is_none(), "case {n}");
+        // The daemon hears of it on another thread.
+        let until = Instant::now() + Duration::from_millis(if stays { 100 } else { 10_000 });
+        let mut gone = false;
+        while !gone && Instant::now() < until {
+            gone = matches!(asks.try_recv(), Ok(Ask::Gone { .. }));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(gone, !stays, "case {n}");
+    }
+}
+
 #[test]
 fn when_only_reading_no_lease_is_taken_and_nothing_written() {
     let mut sampler = one_manual();
-    let (first, control, lease) =
-        start(&mut sampler, Err(ReadOnly::View), |_| panic!("a lease was asked for though anemo only reads"));
+    let (first, control, lease) = start(&mut sampler, Err(ReadOnly::View), &no_link(), |_| {
+        panic!("a lease was asked for though anemo only reads")
+    });
     assert_eq!(first.fans.len(), 2);
     assert_eq!(control.err(), Some(ReadOnly::View));
     assert!(lease.is_none());
@@ -73,7 +121,7 @@ fn a_mac_without_fans_takes_no_lease() {
     smc.set_u8("FNum", 0);
     smc.set_flt("Tp0a", 50.0);
     let mut sampler = Sampler::discover(smc).unwrap();
-    let (_, control, lease) = start(&mut sampler, Ok(()), |_| panic!("a lease was asked for without fans"));
+    let (_, control, lease) = start(&mut sampler, Ok(()), &no_link(), |_| panic!("a lease was asked for without fans"));
     assert!(control.is_ok(), "as before: not read-only, with no fan to control");
     assert!(lease.is_none());
 }
@@ -81,7 +129,7 @@ fn a_mac_without_fans_takes_no_lease() {
 #[test]
 fn a_refused_lease_leaves_anemo_reading_only() {
     let mut sampler = one_manual();
-    let (first, control, lease) = start(&mut sampler, Ok(()), |_| Err(Refused::Busy));
+    let (first, control, lease) = start(&mut sampler, Ok(()), &no_link(), |_| Err(Refused::Busy));
     assert_eq!(first.fans.len(), 2, "it still reads");
     assert_eq!(control.err(), Some(ReadOnly::OtherAnemo));
     assert!(lease.is_none());
@@ -95,7 +143,8 @@ fn a_fan_a_killed_anemo_held_can_be_controlled_again() {
     let dir = root.join("anemo");
     Lease::acquire(&dir, owner, None).unwrap().mark().unwrap();
     let mut sampler = one_manual();
-    let (_, control, lease) = start(&mut sampler, Ok(()), |smc| Lease::take(smc, &dir, owner, None, |_| {}));
+    let (_, control, lease) =
+        start(&mut sampler, Ok(()), &no_link(), |smc| Lease::take(smc, &dir, owner, None, |_| {}));
     assert!(lease.is_some());
     assert_eq!(sampler.smc().u8_of("F0Md"), Some(0));
     let mut control = control.ok().unwrap();
@@ -310,7 +359,7 @@ fn cpu_sensors_silent_for_a_moment_as_it_starts_are_let_pass() {
                 smc.set_flt("Tp0a", 60.0);
             }
         });
-        let (_, control, _) = start(&mut sampler, Ok(()), |_| panic!("no fans"));
+        let (_, control, _) = start(&mut sampler, Ok(()), &no_link(), |_| panic!("no fans"));
         later.join().unwrap();
         assert_eq!(control.err(), if comes_back { None } else { Some(ReadOnly::NoGuard) });
     }
