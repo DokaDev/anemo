@@ -33,15 +33,29 @@ jobs:
       - run: cargo test --workspace --locked
       # anemo on a simulated Mac (feature `demo`), which is never shipped.
       - run: cargo clippy -p anemo-tui --all-targets --features demo --locked -- -D warnings
-      - run: cargo test -p anemo-tui --features demo --locked --bins
+      # The demo's own unit tests: the rest ran above.
+      - run: 'cargo test -p anemo-tui --features demo --locked --bins demo::'
       # The demo in a pseudo-terminal. These mostly wait, so more of them than the runner has cores.
       - run: cargo test -p anemo-tui --features demo --locked --test terminal -- --test-threads=8
-      # So that the release's check cannot pass for want of anything to find.
+      # So that the release's check cannot pass for want of anything to find: each of its three
+      # checks fails the demo build, and a build with no real SMC that says nothing of a demo
+      # fails on IOKit alone.
       - name: The demo build is told apart
         run: |
           cargo build --locked -p anemo-tui --features demo
-          if bash .github/scripts/no-demo.sh target/debug/anemo; then
+          if said=$(bash .github/scripts/no-demo.sh target/debug/anemo 2>&1); then
             echo "the check of the release does not see a demo build" >&2
+            exit 1
+          fi
+          for why in "says that it is a demo" "has the simulated Mac in it" "does not link IOKit"; do
+            if [[ $said != *"$why"* ]]; then
+              printf 'no "%s" of a demo build:\n%s\n' "$why" "$said" >&2
+              exit 1
+            fi
+          done
+          cargo build --locked -p anemo-tui --features anemo-core/demo
+          if said=$(bash .github/scripts/no-demo.sh target/debug/anemo 2>&1) || [[ $said != *"does not link IOKit"* ]]; then
+            printf 'a build that cannot reach the SMC passes:\n%s\n' "$said" >&2
             exit 1
           fi
 
