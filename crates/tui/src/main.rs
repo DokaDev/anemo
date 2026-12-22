@@ -200,7 +200,7 @@ fn on_screen<S: SmcIo + Send + 'static>(
         say(format!("the daemon does not step aside: {why}"));
     }
     let take = move |smc: &S, found: fn()| Lease::take(smc, &lease_dir, lease_owner, boot.clone(), |_| found());
-    let (first, control, lease) = start(&mut sampler, allowed, |smc| {
+    let (first, control, lease) = start(&mut sampler, allowed, &link, |smc| {
         take(smc, || say("handing back the fans a killed anemo left held, which can take a few seconds…"))
     });
     let busy = matches!(control, Err(ReadOnly::OtherAnemo));
@@ -450,10 +450,12 @@ fn curves_write(path: &Path) -> ExitCode {
 /// comes first: the reading, and the controller made from it, then see the fans a killed anemo
 /// held as handed back, not as another app's. When it is not `allowed` to control, or without
 /// fans, `take` is not called: there is nothing to lock or to mark. What went wrong goes to
-/// stderr, which the full-screen view covers until anemo ends, and in short to the screen.
+/// stderr, which the full-screen view covers until anemo ends, and in short to the screen. One that
+/// only reads from here on lets the daemon go on: nobody else would look after a killed anemo's fans.
 fn start<S: SmcIo>(
     sampler: &mut Sampler<S>,
     allowed: Result<(), ReadOnly>,
+    link: &aside::Link,
     take: impl FnOnce(&S) -> Result<Taken, Refused>,
 ) -> (Snapshot, Result<Controller, ReadOnly>, Option<Lease>) {
     let taken = if let Err(why) = allowed {
@@ -486,7 +488,13 @@ fn start<S: SmcIo>(
     });
     match control {
         Ok((control, lease)) => (first, Ok(control), lease),
-        Err(why) => (first, Err(why), None),
+        Err(why) => {
+            // It still tries for the lease another anemo has.
+            if why != ReadOnly::OtherAnemo {
+                link.end();
+            }
+            (first, Err(why), None)
+        }
     }
 }
 
