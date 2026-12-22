@@ -1,6 +1,6 @@
 //! Which Mac this is, for the header: its model identifier and chip; whether anemo runs as
 //! root (writes to the SMC need it); who is at the other end of a socket; whether another fan app
-//! runs; which boot this is.
+//! runs; whether a process still does; which boot this is.
 #![allow(unsafe_code)]
 
 use std::io;
@@ -11,6 +11,7 @@ use std::process::Command;
 unsafe extern "C" {
     fn geteuid() -> u32;
     fn getpeereid(socket: i32, uid: *mut u32, gid: *mut u32) -> i32;
+    fn kill(pid: i32, signal: i32) -> i32;
 }
 
 /// Whether this process runs as root, which writes to the SMC need.
@@ -39,6 +40,17 @@ pub fn root_others_named(name: &str) -> Option<Vec<u32>> {
     let pids = String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect::<Vec<_>>();
     // 1 is "no such process".
     matches!(out.status.code(), Some(0 | 1)).then(|| pids.into_iter().filter(|pid| *pid != me).collect())
+}
+
+/// Whether a process has this pid now, be it the one that had it before or not. It starts none, and
+/// sends no signal.
+pub fn is_alive(pid: u32) -> bool {
+    // 0 and below would mean groups of processes.
+    let Some(pid) = i32::try_from(pid).ok().filter(|pid| *pid > 0) else { return false };
+    // SAFETY: kill has no preconditions, and signal 0 only asks whether the process is there.
+    let there = unsafe { kill(pid, 0) } == 0;
+    // Root's processes may not be signalled by others (EPERM), but are there.
+    there || io::Error::last_os_error().kind() == io::ErrorKind::PermissionDenied
 }
 
 /// Whether a process of exactly this name runs (`pgrep -x`). `None` when pgrep cannot tell.
@@ -91,6 +103,19 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(listed, is_root());
+    }
+
+    #[test]
+    fn a_process_is_alive_until_it_ends_whoever_runs_it() {
+        assert!(is_alive(std::process::id()));
+        assert!(is_alive(1), "launchd is root's, and there");
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let ran = is_alive(child.id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(ran);
+        assert!(!is_alive(child.id()));
+        assert!(!is_alive(0) && !is_alive(u32::MAX));
     }
 
     #[test]
