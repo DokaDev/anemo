@@ -2,10 +2,9 @@
 
 Fans and temperatures of your Apple Silicon Mac, in the terminal.
 
-![anemo on its three pages: a fan is put on its curve, both fans speed up as the Mac warms, then the sensors and the curve](https://dokadev.github.io/anemo/demo/hero.gif)
+![anemo on its three pages: both fans turning, one put on its curve and speeding up on a warm Mac while the other stays the Mac's, then the sensors and the curve](https://dokadev.github.io/anemo/demo/hero.gif)
 
-These are simulated values from a demo build of anemo that is not shipped, marked DEMO on screen; the
-few seconds a Mac takes to let go of its fans are cut from the recording.
+These are simulated values from a demo build of anemo that is not shipped, marked DEMO on screen.
 
 anemo reads the System Management Controller (SMC) directly: every fan's speed against its
 own minimum and maximum, and every temperature sensor the Mac has, found at run time and

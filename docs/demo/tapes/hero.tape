@@ -1,7 +1,9 @@
 # The README's recording and the three stills of its pages, on the simulated Mac of the demo
-# build. Every Wait checks the screen: a recording that no longer matches anemo fails
-# (docs/demo/render.sh). Times matter: the demo's load starts over every minute, a build from
-# 10 to 45 s after it begins.
+# build. It is the warm Mac of the README: macOS runs both fans, one is put on its curve and taken
+# at once, and the other stays the Mac's. Every Wait checks the screen: a recording that no longer
+# matches anemo fails (docs/demo/render.sh). Times matter: the demo's load starts over every
+# minute, a build from 10 to 45 s after it begins, and the fans are shown a build into the second
+# minute, when the Mac is warm (the test a_warm_mac_runs_its_fans_and_lets_one_be_taken_at_once).
 Require anemo
 Source settings.tape
 
@@ -10,34 +12,25 @@ Type "anemo --interval 0.5"
 Enter
 Wait+Screen /Overview/
 Wait+Screen /Fan 1/
-# The charts over the last minute, and a minute of the Mac on its own to fill them.
+# The charts over the last minute, and more than a minute of the Mac on its own to fill them.
 Type "ww"
 Wait+Screen /last 1m/
-Sleep 60s
+Sleep 85s
 Show
 
-Sleep 2s
-# Onto its curve, on the curve page.
+# Both fans turning, run by the Mac.
+Sleep 3s
+# One onto its curve, on the curve page.
 Type "3"
-Wait+Screen /Balanced/
-Sleep 1s
+Wait+Screen /not following/
+Sleep 1200ms
 Enter
-Wait+Screen /taking/
-Sleep 800ms
-Type "1"
-Wait+Screen /taking…/
+Wait+Screen /following · at/
 Sleep 1s
-
-# The Mac takes some seconds to let its fans go: cut.
-Hide
-Type "3"
-Wait+Screen /following/
+# It speeds up past the other, which stays the Mac's.
 Type "1"
 Wait+Screen /Hottest/
-Show
-
-# The build has started: the fans speed up with the heat.
-Sleep 6s
+Sleep 5s
 Screenshot overview.png
 Sleep 500ms
 Type "2"
@@ -46,7 +39,7 @@ Sleep 1s
 Screenshot sensors.png
 Sleep 1500ms
 Type "3"
-Wait+Screen /following/
+Wait+Screen /following · at/
 Sleep 1s
 Screenshot curve.png
-Sleep 2s
+Sleep 1500ms
