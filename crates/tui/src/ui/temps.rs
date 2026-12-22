@@ -53,6 +53,26 @@ pub(super) fn groups(snapshot: &Snapshot, room: usize) -> Vec<GroupSummary> {
     groups
 }
 
+/// The charted groups for where there may be no room for all: a kind of core that does not read first,
+/// then the hottest, then what else does not read, then the others.
+pub(super) fn by_need(snapshot: &Snapshot) -> Vec<GroupSummary> {
+    let charted = snapshot.groups().into_iter().filter(|g| charted(*g));
+    let mut groups: Vec<GroupSummary> = charted.map(|g| snapshot.summary(g)).collect();
+    groups.sort_by(|a, b| b.max.unwrap_or(f64::MIN).total_cmp(&a.max.unwrap_or(f64::MIN)));
+    let hottest = groups.first().filter(|s| s.max.is_some()).map(|s| s.group);
+    groups.sort_by_key(|s| match s.max {
+        None if is_cpu(s.group) => 0,
+        Some(_) if Some(s.group) == hottest => 1,
+        None => 2,
+        Some(_) => 3,
+    });
+    groups
+}
+
+pub(super) fn is_cpu(group: Group) -> bool {
+    matches!(group, Group::CpuPerformance | Group::CpuEfficiency)
+}
+
 /// `CPU P 87.8°`: for where a line is too much.
 pub(super) fn short(s: &GroupSummary, app: &App) -> Vec<Span<'static>> {
     let theme = &app.theme;
