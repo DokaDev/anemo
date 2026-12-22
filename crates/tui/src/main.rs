@@ -851,7 +851,7 @@ async fn event_loop(
     let mut frames = time::interval(spin::FRAME);
     frames.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut others = Others::new();
-    // Woken only to turn the fans, which most frames of a small drawing do not show.
+    // Woken only to turn the fans, which most frames of a one-cell drawing do not show.
     let mut only_turns = false;
     let result = loop {
         edits.hand_on(app, files, Instant::now());

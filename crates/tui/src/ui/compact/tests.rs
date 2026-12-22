@@ -12,6 +12,7 @@ use super::*;
 use crate::app::{Daemons, Other, Page, ReadOnly, TOO_SMALL, UNLOCK_SAID_AFTER};
 use crate::mode::Mode;
 use crate::slider::Slides;
+use crate::spin::FRAME;
 use crate::theme::{Depth, Theme};
 
 const HELD: FanControl = FanControl::Held { target: 2000.0 };
@@ -609,44 +610,96 @@ fn every_key_of_the_help_is_reached_where_its_list_does_not_fit() {
     assert_hides(&draw(&app, 78, 24), &["j/k scroll"]);
 }
 
+/// Whether `buffer` has a fan drawn anywhere, of any size, that is turned this far.
+fn has_drawing(buffer: &Buffer, turn: f64) -> bool {
+    let sizes = (usize::from(fan_art::MIN_ROWS)..20).flat_map(|rows| [(rows * 2 - 1, rows), (rows * 2, rows)]);
+    sizes.into_iter().any(|(cols, rows)| {
+        let art = fan_art::art(cols, rows, turn);
+        let area = buffer.area;
+        let is_at = |x: u16, y: u16| {
+            let mut cells =
+                art.iter().zip(y..).flat_map(|(row, y)| row.iter().zip(x..).map(move |(dots, x)| (dots, x, y)));
+            cells.all(|(dots, x, y)| buffer[(x, y)].symbol().starts_with(dots.symbol()))
+        };
+        (0..(area.height + 1).saturating_sub(rows as u16))
+            .any(|y| (0..(area.width + 1).saturating_sub(cols as u16)).any(|x| is_at(x, y)))
+    })
+}
+
 #[test]
-fn a_small_drawing_asks_for_a_frame_only_when_its_shape_changes() {
-    for (cols, rows) in [(60, 4), (40, 1), (11, 2), (40, 7), (40, 11), (60, 7)] {
-        let mut app = both();
-        let mut now = Instant::now();
+fn a_small_drawing_is_turned_as_far_as_the_full_size_one() {
+    let mut app = both();
+    let mut now = Instant::now();
+    app.advance_spin(now);
+    for _ in 0..12 {
+        now += FRAME;
         app.advance_spin(now);
-        draw(&app, cols, rows);
-        assert_eq!(app.spinners().len(), 2, "{cols}x{rows}");
-        let (mut frames, mut shapes) = (0, vec![app.spin.shape(0)]);
-        // Ten seconds of ticks, each drawn only when it shows something new.
-        for _ in 0..143 {
-            now += Duration::from_millis(70);
-            app.advance_spin(now);
-            if app.spins_anew() {
-                frames += 1;
-                draw(&app, cols, rows);
-            }
-            if shapes.last() != Some(&app.spin.shape(0)) {
-                shapes.push(app.spin.shape(0));
+        for (cols, rows) in
+            [(140, 45), (40, 5), (40, 7), (40, 11), (40, 12), (18, 5), (12, 10), (60, 7), (78, 8), (200, 6)]
+        {
+            let buffer = draw_buffer(&app, cols, rows);
+            for fan in [0, 1] {
+                assert!(
+                    has_drawing(&buffer, app.spin.turn(fan)),
+                    "fan {fan} at {cols}x{rows}\n{}",
+                    draw(&app, cols, rows)
+                );
             }
         }
+    }
+}
+
+/// How many of ten seconds of ticks a pane of this size is drawn anew at, and the shapes that the
+/// one-cell drawing of fan 0 goes through.
+fn drawn_anew(app: &mut App, cols: u16, rows: u16) -> (usize, Vec<usize>) {
+    let mut now = Instant::now();
+    app.advance_spin(now);
+    draw(app, cols, rows);
+    let (mut frames, mut shapes) = (0, vec![app.spin.shape(0)]);
+    for _ in 0..TICKS {
+        now += FRAME;
+        app.advance_spin(now);
+        if app.spin_drawn() && app.spins_anew() {
+            frames += 1;
+            draw(app, cols, rows);
+        }
+        if shapes.last() != Some(&app.spin.shape(0)) {
+            shapes.push(app.spin.shape(0));
+        }
+    }
+    (frames, shapes)
+}
+
+const TICKS: usize = 143;
+
+#[test]
+fn a_one_cell_drawing_asks_for_a_frame_only_when_its_shape_changes() {
+    for (cols, rows) in [(60, 4), (40, 4), (40, 1), (17, 5), (11, 2), (78, 7)] {
+        let mut app = both();
+        let (frames, shapes) = drawn_anew(&mut app, cols, rows);
+        assert_eq!(app.spinners().len(), 2, "{cols}x{rows}");
         // At 0.2 turns a second each fan shows 16 shapes in that time.
-        assert!((16..=36).contains(&frames), "{frames} frames of 143 at {cols}x{rows}");
+        assert!((16..=36).contains(&frames), "{frames} frames of {TICKS} at {cols}x{rows}");
         assert!(shapes.windows(2).all(|s| s[1] == (s[0] + 1) % 8), "none is skipped: {shapes:?}");
     }
-    // A large one shows every step, and fans at rest none.
-    let mut app = both();
-    draw(&app, 200, 6);
-    app.advance_spin(Instant::now() + Duration::from_millis(70));
-    assert!(app.spins_anew());
-    let smc = FakeSmc::m3_pro();
-    smc.set_flt("F0Ac", 0.0);
-    smc.set_flt("F1Ac", 0.0);
-    let mut rests = app_from(smc, &[Duration::ZERO]);
-    rests.advance_spin(Instant::now());
-    for (cols, rows) in [(200, 6), (60, 4), (40, 1)] {
-        draw(&rests, cols, rows);
-        assert!(!rests.spin_drawn(), "{cols}x{rows}");
+}
+
+#[test]
+fn a_large_drawing_asks_for_every_frame_while_a_fan_turns_and_for_none_at_rest() {
+    let fans = |speeds: [f32; 2]| {
+        let smc = FakeSmc::m3_pro();
+        smc.set_flt("F0Ac", speeds[0]);
+        smc.set_flt("F1Ac", speeds[1]);
+        app_from(smc, &[Duration::ZERO])
+    };
+    for (cols, rows) in [(40, 5), (40, 7), (40, 11), (40, 12), (18, 5), (12, 10), (60, 7), (78, 8), (200, 6)] {
+        for (speeds, wanted) in [([1349.0, 1495.0], TICKS), ([0.0, 1495.0], TICKS), ([0.0, 0.0], 0)] {
+            let mut app = fans(speeds);
+            assert_eq!(drawn_anew(&mut app, cols, rows).0, wanted, "{speeds:?} at {cols}x{rows}");
+        }
+    }
+    for (cols, rows) in [(60, 4), (40, 1)] {
+        assert_eq!(drawn_anew(&mut fans([0.0, 0.0]), cols, rows).0, 0, "{cols}x{rows}");
     }
 }
 
@@ -844,7 +897,7 @@ fn a_drawing_whose_blades_the_help_hides_asks_for_no_frame() {
         let mut app = both();
         app.help = true;
         let first = draw_buffer(&app, cols, height);
-        let asks = !app.spinners().is_empty();
+        let asks = app.spin_drawn();
         let mut now = Instant::now();
         let mut moves = false;
         for _ in 0..30 {

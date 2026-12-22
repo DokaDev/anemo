@@ -40,8 +40,8 @@ pub(super) const FULL_COLS: u16 = 78;
 pub(super) const FULL_ROWS: u16 = 14;
 /// From here on the fans and the temperatures stand side by side.
 const SIDE_COLS: u16 = 56;
-/// From here on a narrow pane's fans turn as smoothly as the full page's. Lower, as in a pane left open
-/// all day, they turn in steps: no more frames than a line for each fan takes.
+/// From here on a narrow pane's drawings have two lines below them where those fit. Lower, one, when
+/// that makes the drawings larger.
 const TALL_ROWS: u16 = 12;
 /// The fewest columns of a line that says more than a speed: `▸⣷ 1,349 rpm`.
 const LINE_COLS: u16 = 12;
@@ -231,8 +231,8 @@ fn side_by_side(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
             let x = fans_area.x + i as u16 * (card(rows) + GAP);
             let y = area.y + (area.height - rows) / 2;
             let drawing = Rect::new(x, y, rows * 2, rows);
-            if fan_art::one(frame, drawing, app, fan, app.spin.turn(fan.index)) {
-                turning = Some(turning.map_or(drawing, |t| t.union(drawing)));
+            if let Some(blades) = fan_art::one(frame, drawing, app, fan) {
+                turning = Some(turning.map_or(blades, |t| t.union(blades)));
             }
             let words = Rect::new(drawing.right() + 1, y + (rows - 4) / 2, CARD_W, 4);
             frame.render_widget(Paragraph::new(card_lines(i, fan, app)), words);
@@ -241,7 +241,7 @@ fn side_by_side(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
     } else if let Some(plan) = plan(fans_area, app, fans, !graph, true).filter(|_| !graph || area.height >= DRAWN_ROWS)
     {
         let signed = all_below(frame, fans_area, app, fans, &plan);
-        drawings(frame, fans_area, app, fans, &plan, !graph, signed);
+        drawings(frame, fans_area, app, fans, &plan, signed);
     } else {
         lines(frame, fans_area, app, fans);
     }
@@ -296,7 +296,7 @@ fn drawn(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot, low: boo
         let rest = below(area, u16::try_from(fans.len()).unwrap_or(u16::MAX));
         return temps_and_hint(frame, rest, app, snapshot);
     };
-    drawings(frame, area, app, fans, &plan, low, false);
+    drawings(frame, area, app, fans, &plan, false);
     let rest = below(area, plan.height(fans.len()));
     match rest.height {
         0..=2 => {
@@ -357,9 +357,9 @@ fn all_below(frame: &mut Frame, area: Rect, app: &App, fans: &[FanReading], plan
     needed
 }
 
-/// Each fan drawn turning, its speed and how it runs below, as `plan` has it. `stepped`: turning only
-/// as often as the one-cell drawing does. `signed`: that all are picked is said already.
-fn drawings(frame: &mut Frame, area: Rect, app: &App, fans: &[FanReading], plan: &Plan, stepped: bool, signed: bool) {
+/// Each fan drawn turning, its speed and how it runs below, as `plan` has it. `signed`: that
+/// all are picked is said already.
+fn drawings(frame: &mut Frame, area: Rect, app: &App, fans: &[FanReading], plan: &Plan, signed: bool) {
     let Plan { rows, words, across } = *plan;
     let slot_w = area.width / across;
     let slot_cols = usize::from(slot_w);
@@ -380,12 +380,8 @@ fn drawings(frame: &mut Frame, area: Rect, app: &App, fans: &[FanReading], plan:
             Rect::new(area.x + at % across * slot_w, area.y + at / across * (rows + words), slot_w, rows + words);
         let cols = (rows * 2).min(slot_w - 2);
         let drawing = Rect::new(slot.x + (slot_w - cols) / 2, slot.y, cols, rows);
-        let turn = if stepped { app.spin.stepped(fan.index) } else { app.spin.turn(fan.index) };
-        let turns = fan_art::one(frame, drawing, app, fan, turn);
-        if stepped {
-            app.set_spinner(fan.index, fan_art::first_blade(drawing));
-        } else if turns {
-            turning = Some(turning.map_or(drawing, |t| t.union(drawing)));
+        if let Some(blades) = fan_art::one(frame, drawing, app, fan) {
+            turning = Some(turning.map_or(blades, |t| t.union(blades)));
         }
         let row = |n: u16| Rect::new(slot.x, slot.y + rows + n, slot_w, 1);
         let (sign, cols) = match i {
