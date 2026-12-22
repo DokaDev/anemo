@@ -1,17 +1,40 @@
 //! Which Mac this is, for the header: its model identifier and chip; whether anemo runs as
 //! root (writes to the SMC need it); who is at the other end of a socket; whether another fan app
-//! runs; whether a process still does; which boot this is.
+//! runs; whether a process still does; which boot this is; how long it is since then.
 #![allow(unsafe_code)]
 
 use std::io;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::net::UnixStream;
 use std::process::Command;
+use std::time::Duration;
 
 unsafe extern "C" {
     fn geteuid() -> u32;
     fn getpeereid(socket: i32, uid: *mut u32, gid: *mut u32) -> i32;
     fn kill(pid: i32, signal: i32) -> i32;
+    fn clock_gettime(clock: i32, time: *mut Timespec) -> i32;
+}
+
+/// The C `struct timespec`.
+#[repr(C)]
+#[derive(Default)]
+struct Timespec {
+    secs: i64,
+    nanos: i64,
+}
+
+/// `CLOCK_MONOTONIC_RAW` on macOS.
+const CLOCK_MONOTONIC_RAW: i32 = 4;
+
+/// The time since the Mac started, however long it slept in between. Unlike the wall clock nobody
+/// sets it, and unlike `Instant` it goes on in sleep.
+pub fn since_boot() -> Duration {
+    let mut time = Timespec::default();
+    // SAFETY: the pointer is to a timespec that outlives the call. It cannot fail for a clock that
+    // is there.
+    unsafe { clock_gettime(CLOCK_MONOTONIC_RAW, &mut time) };
+    Duration::new(time.secs.unsigned_abs(), time.nanos.unsigned_abs() as u32)
 }
 
 /// Whether this process runs as root, which writes to the SMC need.
@@ -116,6 +139,14 @@ mod tests {
         assert!(ran);
         assert!(!is_alive(child.id()));
         assert!(!is_alive(0) && !is_alive(u32::MAX));
+    }
+
+    #[test]
+    fn the_time_since_the_start_goes_on() {
+        let before = since_boot();
+        std::thread::sleep(Duration::from_millis(20));
+        let passed = since_boot() - before;
+        assert!(before > Duration::ZERO && passed >= Duration::from_millis(20), "{passed:?}");
     }
 
     #[test]

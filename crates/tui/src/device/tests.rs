@@ -179,12 +179,81 @@ fn while_a_fan_is_held_the_guard_looks_every_second_whatever_the_interval() {
 }
 
 #[test]
-fn sleep_shows_as_the_wall_clock_running_ahead() {
+fn sleep_shows_as_the_time_since_the_start_running_ahead() {
     let s = Duration::from_secs;
-    assert!(!slept_between(s(1), s(1)));
-    assert!(!slept_between(s(3), s(3)), "a late thread moves both clocks");
-    assert!(slept_between(s(1), s(60)));
-    assert!(!slept_between(s(5), s(2)), "a clock set back is not a sleep");
+    let start = Instant::now();
+    let mut clocks = Clocks::new(start, &Power { up: s(100), dark: false });
+    // Seconds awake and in all, whether it is in the dark; whether it woke, and for its user.
+    for (mono, up, dark, seen) in [
+        (1, 101, false, (false, false)),
+        // A late thread moves both clocks.
+        (4, 104, false, (false, false)),
+        (5, 200, false, (true, true)),
+        (6, 201, false, (false, false)),
+        (7, 300, true, (true, false)),
+        (8, 301, true, (false, false)),
+        (9, 400, true, (true, false)),
+        // For its user with no sleep between.
+        (10, 401, false, (false, true)),
+        (11, 402, false, (false, false)),
+        (12, 403, true, (true, false)),
+        (13, 500, false, (true, true)),
+    ] {
+        assert_eq!(clocks.look(start + s(mono), &Power { up: s(up), dark }), seen, "at {mono}");
+    }
+}
+
+#[test]
+fn a_fan_the_mac_kept_in_a_dark_wake_is_taken_again_once_it_wakes_for_its_user() {
+    let s = Duration::from_secs;
+    let smc = FakeSmc::m3_pro();
+    smc.lock_manual(0);
+    let smc = Arc::new(smc);
+    let mut sampler = Sampler::discover(smc.clone()).unwrap();
+    let start = Instant::now();
+    let control = Controller::new(&*smc, &sampler.sample(start), start).unwrap();
+    let place = Place::new();
+    let mut device = Device::new(sampler, Some(control), Some(place.take(&*smc).unwrap()));
+    let power = Arc::new(Mutex::new(Power { up: s(0), dark: false }));
+    let theirs = power.clone();
+    device.power = Box::new(move || *theirs.lock().unwrap());
+    let mut clocks = Clocks::new(start, &power.lock().unwrap());
+    let mut at = 0;
+    // So many seconds awake, after a sleep of so many.
+    let mut run = |device: &mut Device<_>, slept: u64, secs: u64, dark: bool| {
+        for second in 1..=secs {
+            at += 1;
+            let mut power = power.lock().unwrap();
+            power.up += s(1 + if second == 1 { slept } else { 0 });
+            power.dark = dark;
+            drop(power);
+            device.sample(&mut clocks, start + s(at));
+            let control = device.control.as_ref().unwrap();
+            if !control.owns_any() && !control.busy() {
+                device.unmark();
+            }
+        }
+        device.control.as_ref().unwrap().status().fan(0).unwrap()
+    };
+    device.mark_for(&Request::Hold { fan: 0, rpm: 2500.0 }).unwrap();
+    device.control.as_mut().unwrap().request(&smc, Request::Hold { fan: 0, rpm: 2500.0 }, start);
+    let held = FanControl::Held { target: 2500.0 };
+    assert_eq!(run(&mut device, 0, 5, false), held);
+    let taken_in_its_sleep = |tries| {
+        ["Ftst", "F0Md", "F1Md"].iter().for_each(|key| smc.set_u8(key, 0));
+        smc.lock_manual(tries);
+    };
+    taken_in_its_sleep(u32::MAX);
+    assert!(matches!(run(&mut device, 600, 45, true), FanControl::Failed(_)));
+    assert!(!place.marker().exists());
+    // An hour in the dark is no reason to try.
+    let written = smc.writes().len();
+    assert!(matches!(run(&mut device, 600, 3600, true), FanControl::Failed(_)));
+    assert_eq!(smc.writes().len(), written);
+    taken_in_its_sleep(0);
+    assert!(matches!(run(&mut device, 0, 29, false), FanControl::Failed(_)));
+    assert_eq!(run(&mut device, 0, 5, false), held);
+    assert!(place.marker().exists(), "a kill from here on is recovered");
 }
 
 /// What a kill at one moment leaves behind: the modes of both fans, `Ftst`, and the marker.

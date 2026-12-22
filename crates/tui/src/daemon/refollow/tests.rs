@@ -20,6 +20,8 @@ struct Rig {
     at: u64,
     sees: Snapshot,
     blind: Snapshot,
+    /// When the Mac last woke for its user.
+    awake: Option<Instant>,
 }
 
 impl Rig {
@@ -28,12 +30,11 @@ impl Rig {
         let sees = Sampler::discover(FakeSmc::m3_pro()).unwrap().sample(start);
         let blind = Snapshot { sensors: Vec::new(), ..sees.clone() };
         let refollow = Refollow::new(vec![(0, Preset::Balanced.curve())], start);
-        Rig { refollow, start, at: 0, sees, blind }
+        Rig { refollow, start, at: 0, sees, blind, awake: None }
     }
 
     fn tell(&mut self, state: FanControl, snapshot: &Snapshot) -> bool {
-        let status =
-            ControlStatus { fans: vec![(0, state)], guard: None, unlock_not_back: false, ..ControlStatus::default() };
+        let status = ControlStatus { fans: vec![(0, state)], awake: self.awake, ..ControlStatus::default() };
         let due = self.refollow.due(&status, snapshot, self.start + Duration::from_secs(self.at));
         assert!(due.iter().all(|r| matches!(r, Request::Follow { fan: 0, .. })));
         !due.is_empty()
@@ -202,6 +203,25 @@ impl World {
             self.asked += 1;
             self.control.request(&self.smc, request, self.now);
         }
+        // As the device does by itself.
+        for request in self.control.again(self.now) {
+            self.asked += 1;
+            self.control.request(&self.smc, request, self.now);
+        }
+    }
+
+    /// The Mac slept, and took its fans.
+    fn sleeps(&mut self) {
+        self.smc.set_u8("Ftst", 0);
+        self.smc.set_u8("F0Md", 0);
+        self.smc.set_u8("F1Md", 0);
+        self.smc.reclaim();
+        self.control.woke(self.now);
+    }
+
+    /// How many times the fans were unlocked so far.
+    fn unlocks(&self) -> usize {
+        self.smc.writes().iter().filter(|(key, value)| key == "Ftst" && value == &[1]).count()
     }
 
     fn seconds(&mut self, n: u32) {
@@ -281,6 +301,49 @@ fn after_a_sleep_a_fan_the_mac_took_back_is_followed_again() {
     assert_eq!(w.modes(), [Some(0); 2], "the firmware settles first");
     w.seconds(5);
     assert_eq!((w.follows(), w.modes(), w.asked), ([true; 2], [Some(1); 2], asked));
+}
+
+#[test]
+fn after_a_night_of_dark_wakes_the_curves_are_back_within_a_minute_of_a_real_one() {
+    let smc = FakeSmc::m3_pro();
+    smc.lock_manual(3);
+    let mut w = World::new(smc);
+    w.seconds(20);
+    assert_eq!(w.follows(), [true; 2]);
+    let before = w.unlocks();
+    // 200 of 45 s, in which the firmware keeps its fans.
+    w.smc.lock_manual(u32::MAX);
+    for _ in 0..200 {
+        w.sleeps();
+        w.seconds(45);
+        assert_eq!(w.follows(), [false; 2]);
+    }
+    let tries = w.unlocks() - before;
+    assert!((1..=12).contains(&tries), "{tries} unlocks in 200 dark wakes");
+    w.sleeps();
+    w.smc.lock_manual(3);
+    w.control.awake(w.now);
+    w.seconds(50);
+    assert_eq!((w.follows(), w.modes()), ([true; 2], [Some(1); 2]));
+}
+
+#[test]
+fn a_real_wake_starts_the_waits_anew() {
+    for wakes in [false, true] {
+        let mut r = Rig::new();
+        let refused = FanControl::Failed(ControlError::Timeout);
+        r.asks(refused, 4 * 3600 + 130);
+        let from = r.at;
+        r.awake = wakes.then(|| r.start + Duration::from_secs(from));
+        let asked: Vec<u64> = r.asks(refused, 600).iter().map(|at| at - from).collect();
+        assert_eq!(asked, if wakes { vec![60, 185, 430] } else { vec![] });
+    }
+    // Another program's fan is left alone for as long.
+    let mut r = Rig::new();
+    r.asks(FanControl::System, 1);
+    r.asks(BUSY, 100);
+    r.awake = Some(r.start + Duration::from_secs(r.at));
+    assert_eq!(r.asks(BUSY, 1705), [1805]);
 }
 
 #[test]
