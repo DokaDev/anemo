@@ -100,7 +100,7 @@ fn a_lock_held_a_moment_longer_than_its_anemo_does_not_refuse_the_next() {
     let copy = lease.lock().unwrap();
     drop(lease);
     let child = std::thread::spawn(move || {
-        sleep(LOOK_EVERY * 3 / 2);
+        sleep(LOOK_EVERY / 2);
         drop(copy);
     });
     s.acquire("a").expect("the anemo that had it is gone");

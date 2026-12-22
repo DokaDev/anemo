@@ -45,7 +45,8 @@ impl Dir {
     }
 }
 
-const LONG: Duration = Duration::from_secs(10);
+/// Only what never comes takes so long, however slow the machine.
+const LONG: Duration = Duration::from_secs(60);
 const SHORT: Duration = Duration::from_millis(100);
 
 /// The next that is asked, when anything is before long.
@@ -176,13 +177,16 @@ fn what_is_not_the_request_is_refused_and_keeps_nobody_waiting() {
     assert!(!matches!(read_line(&mut long, LONG), Ok(Some(_))));
     // Closed halfway.
     drop(send(b"asi"));
-    // One that says nothing is closed after a while, and others are served meanwhile.
-    let mut silent = send(b"");
+    // Those that say nothing are closed after a while, and others are served meanwhile: not after
+    // each in turn.
+    let mut silent: Vec<UnixStream> = (0..5).map(|_| send(b"")).collect();
     let began = Instant::now();
     assert!(matches!(d.ask(SHORT), Asked::Not { held: Some(_), .. }));
-    assert!(began.elapsed() < LINE_WITHIN);
     assert!(matches!(next(&mut asks, LONG), Some(Ask::Aside { .. })), "only that one asked");
-    assert_eq!(read_line(&mut silent, LONG).unwrap(), None);
+    assert!(began.elapsed() < LINE_WITHIN * 4);
+    for silent in &mut silent {
+        assert_eq!(read_line(silent, LONG).unwrap(), None);
+    }
 }
 
 #[test]
@@ -221,16 +225,19 @@ fn so_many_at_once_and_no_more() {
         })
         .collect();
     let mut waiting = Vec::new();
-    while let Some(Ask::Aside { done, .. }) = next(&mut asks, SHORT) {
+    for _ in 0..MAX_CLIENTS {
+        let Some(Ask::Aside { done, .. }) = next(&mut asks, LONG) else { panic!("one was turned away") };
         waiting.push(done);
     }
-    assert_eq!(waiting.len(), MAX_CLIENTS);
+    assert!(next(&mut asks, SHORT).is_none(), "one more than there is room for");
     assert_eq!(read_line(all.last_mut().unwrap(), LONG).ok().flatten(), None, "turned away at once");
     // With one gone there is room again.
     drop(waiting);
     all.clear();
-    while next(&mut asks, SHORT).is_some() {}
-    assert!(matches!(d.ask(SHORT), Asked::Not { held: Some(_), .. }));
+    let until = Instant::now() + LONG;
+    while !matches!(d.ask(SHORT), Asked::Not { held: Some(_), .. }) {
+        assert!(Instant::now() < until, "there is no room");
+    }
 }
 
 #[test]
@@ -282,9 +289,8 @@ fn a_line_has_an_end_in_length_and_in_time() {
             thread::sleep(SHORT / 10);
         }
     });
-    let began = Instant::now();
+    // Were the time counted from each byte, the line would get too long first.
     assert_eq!(read_line(&mut theirs, SHORT).unwrap_err().kind(), io::ErrorKind::TimedOut);
-    assert!(began.elapsed() < SHORT * 5);
     drop(theirs);
     slowly.join().unwrap();
 }

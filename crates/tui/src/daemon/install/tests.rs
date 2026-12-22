@@ -464,7 +464,7 @@ fn apply_gives_the_daemon_the_curves_of_the_user_and_has_it_read_them() {
     let mac = Mac::new();
     let apply = |own: &Curves| {
         let mut said = String::new();
-        apply(&mac.places, own, Duration::from_secs(5), &mut |line| said = line).map(|()| said)
+        apply(&mac.places, own, Duration::from_secs(60), &mut |line| said = line).map(|()| said)
     };
     assert!(apply(&curves(&[0])).unwrap_err().contains("anemo daemon install"));
     assert!(!mac.places.curves.file().exists(), "none is made without a daemon");

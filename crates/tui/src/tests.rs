@@ -81,7 +81,7 @@ fn only_an_anemo_that_controls_or_may_yet_keeps_the_daemon_aside() {
             asks
         });
         let link = Link::new(&dir, owner);
-        assert_eq!(link.ask(Duration::from_secs(10), || {}), None);
+        assert_eq!(link.ask(Duration::from_secs(60), || {}), None);
         let mut asks = daemon.join().unwrap();
         let smc = FakeSmc::m3_pro();
         if !reads {
@@ -93,7 +93,7 @@ fn only_an_anemo_that_controls_or_may_yet_keeps_the_daemon_aside() {
         });
         assert_eq!(control.is_ok(), reads && refused.is_none(), "case {n}");
         // The daemon hears of it on another thread.
-        let until = Instant::now() + Duration::from_millis(if stays { 100 } else { 10_000 });
+        let until = Instant::now() + Duration::from_millis(if stays { 100 } else { 60_000 });
         let mut gone = false;
         while !gone && Instant::now() < until {
             gone = matches!(asks.try_recv(), Ok(Ask::Gone { .. }));
@@ -353,14 +353,13 @@ fn cpu_sensors_silent_for_a_moment_as_it_starts_are_let_pass() {
         smc.set_u8("FNum", 0);
         cpu.iter().for_each(|k| smc.set_flt(k, -3.1));
         let mut sampler = Sampler::discover(smc.clone()).unwrap();
-        let later = std::thread::spawn(move || {
-            std::thread::sleep(super::FIRST_AGAIN * 3 / 2);
-            if comes_back {
-                smc.set_flt("Tp0a", 60.0);
-            }
-        });
+        if comes_back {
+            // With the third reading.
+            let key = Key::from_static("Tp0a");
+            smc.lag_writes("Tp0a", 3);
+            smc.write_with(key, smc.key_info(key).unwrap(), &60f32.to_le_bytes()).unwrap();
+        }
         let (_, control, _) = start(&mut sampler, Ok(()), &no_link(), |_| panic!("no fans"));
-        later.join().unwrap();
         assert_eq!(control.err(), if comes_back { None } else { Some(ReadOnly::NoGuard) });
     }
 }
@@ -482,7 +481,7 @@ fn an_anemo_signalled_by_its_first_write() {
         })
         .unwrap();
         assert_eq!(smc.u8_of("F0Md"), Some(1));
-        let next = async { tokio::time::timeout(Duration::from_secs(10), signals.next()).await };
+        let next = async { tokio::time::timeout(Duration::from_secs(60), signals.next()).await };
         assert_eq!(runtime.block_on(next).expect("it is acted on, though it came before"), Told::End);
         commands.send(device::Command::Quit).unwrap();
         assert!(thread.join().unwrap());

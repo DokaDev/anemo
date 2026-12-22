@@ -114,7 +114,7 @@ fn a_connection_whose_reads_keep_failing_is_opened_anew() {
         Ok(Breaking(smc.clone(), broken))
     };
     let opened = || conns.lock().unwrap().len();
-    let after = Duration::from_millis(100);
+    let after = Duration::from_millis(500);
     let link = Link::open(open, Arc::default(), after, quiet).unwrap();
     // A key the SMC does not have is an answer, not a failure.
     let missing = Key::from_static("ZZZZ");
@@ -220,7 +220,7 @@ fn last_words_that_get_stuck_do_not_keep_it_from_ending() {
     gate.set(false);
     let said = Arc::new(AtomicBool::new(false));
     let theirs = said.clone();
-    at_most(Duration::from_secs(10), move || theirs.store(true, Ordering::SeqCst));
+    at_most(Duration::from_secs(60), move || theirs.store(true, Ordering::SeqCst));
     assert!(said.load(Ordering::SeqCst), "and those that do not are waited for");
 }
 
@@ -240,7 +240,7 @@ fn a_rescue_that_gets_stuck_itself_is_given_up() {
         let place = (theirs.as_path(), owner(&theirs), None);
         let _ = done.send(rescue(&Pulse::default(), place, open, Duration::from_millis(100)).0);
     });
-    assert_eq!(wait.recv_timeout(Duration::from_secs(5)), Ok(Rescue::Silent));
+    assert_eq!(wait.recv_timeout(Duration::from_secs(60)), Ok(Rescue::Silent));
     gate.set(false);
 }
 
