@@ -41,21 +41,23 @@ pub(super) fn column(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapsh
     frame.render_widget(Paragraph::new(lines.collect::<Vec<_>>()), area);
 }
 
-/// The groups there is room for: in their order when that is all of them, else the hottest first.
-/// Other comes last then: its parts have nothing to do with each other.
-pub(super) fn groups(snapshot: &Snapshot, room: usize) -> Vec<GroupSummary> {
-    let mut groups: Vec<GroupSummary> = snapshot.groups().into_iter().map(|g| snapshot.summary(g)).collect();
-    if groups.len() > room {
-        let heat = |s: &GroupSummary| s.max.filter(|_| charted(s.group)).unwrap_or(f64::MIN);
-        groups.sort_by(|a, b| heat(b).total_cmp(&heat(a)));
-        groups.truncate(room);
+/// The groups there is room for: in their order when that is all of them, else by need. Other is left
+/// out then: its parts have nothing to do with each other.
+fn groups(snapshot: &Snapshot, room: usize) -> Vec<GroupSummary> {
+    let groups = snapshot.groups();
+    if groups.len() <= room {
+        return groups.into_iter().map(|g| snapshot.summary(g)).collect();
     }
+    let mut groups = by_need(snapshot, |groups| groups.len() <= room);
+    groups.truncate(room);
     groups
 }
 
-/// The charted groups for where there may be no room for all: a kind of core that does not read first,
-/// then the hottest, then what else does not read, then the others.
-pub(super) fn by_need(snapshot: &Snapshot) -> Vec<GroupSummary> {
+/// The charted groups for where there may be no room for all, by whether some of them `fit`: a kind of
+/// core that does not read first, then the hottest, then what else does not read, then the others. The
+/// hottest is first where there is room for it but not for both: cores that only rest do not read
+/// either.
+pub(super) fn by_need(snapshot: &Snapshot, fit: impl Fn(&[GroupSummary]) -> bool) -> Vec<GroupSummary> {
     let charted = snapshot.groups().into_iter().filter(|g| charted(*g));
     let mut groups: Vec<GroupSummary> = charted.map(|g| snapshot.summary(g)).collect();
     groups.sort_by(|a, b| b.max.unwrap_or(f64::MIN).total_cmp(&a.max.unwrap_or(f64::MIN)));
@@ -66,6 +68,12 @@ pub(super) fn by_need(snapshot: &Snapshot) -> Vec<GroupSummary> {
         None => 2,
         Some(_) => 3,
     });
+    if let Some(at) = groups.iter().position(|s| s.max.is_some())
+        && !fit(&groups[..=at])
+        && fit(&groups[at..=at])
+    {
+        groups[..=at].rotate_right(1);
+    }
     groups
 }
 

@@ -19,7 +19,7 @@ mod tests;
 
 use anemo_core::control::FanControl;
 use anemo_core::fan::FanReading;
-use anemo_core::sample::Snapshot;
+use anemo_core::sample::{GroupSummary, Snapshot};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
@@ -27,10 +27,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::{
-    Said, aside, chart, elsewhere, fan_art, fans, fans_named, group_short, noticed, of_fans, pressing, said_alone,
-    strip, temps, wrong,
+    Said, aside, chart, elsewhere, fan_art, fans, fans_named, group_short, noticed, numbers, of_fans, pressing,
+    said_alone, strip, temps, wrong,
 };
-use crate::app::{App, ReadOnly};
+use crate::app::{App, ReadOnly, charted};
 use crate::format;
 use crate::mode::Shown;
 
@@ -426,14 +426,16 @@ fn in_a_line(pick: Span<'static>, fan: &FanReading, app: &App, form: usize) -> L
     Line::from(spans)
 }
 
-/// The groups' temperatures in `area`, a line each; in short when there is no room for all and one of
-/// them does not read, for that is not to be left out. Then a hint, where they leave room.
+/// The groups' temperatures in `area`, a line each; in short when that leaves out one that does not
+/// read. Then a hint, where they leave room.
 fn temps_and_hint(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
-    let lost = temps::by_need(snapshot).iter().any(|s| s.max.is_none());
-    if lost && usize::from(area.height) < snapshot.groups().len() {
-        foot(frame, area, app, snapshot);
-    } else {
+    let (groups, room) = (snapshot.groups(), usize::from(area.height));
+    let lost = groups.iter().filter(|g| charted(**g) && snapshot.summary(**g).max.is_none()).count();
+    // A line for each of those and one for the hottest.
+    if room >= groups.len() || room > lost {
         temps::column(frame, area, app, snapshot);
+    } else {
+        foot(frame, area, app, snapshot);
     }
     hint(frame, area, app);
 }
@@ -476,9 +478,16 @@ fn hint(frame: &mut Frame, area: Rect, app: &App) {
 /// `CPU 88° · GPU 63°` in the few rows of `area`, as many as there is room for. The CPU is its hotter
 /// kind of core; when one of them does not read, each has its name.
 fn foot(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
+    let (cols, rows) = (usize::from(area.width), usize::from(area.height));
+    let fit = |groups: &[GroupSummary]| foot_lines(groups, app, snapshot, cols).len() <= rows;
+    let lines = foot_lines(&temps::by_need(snapshot, fit), app, snapshot, cols);
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn foot_lines(groups: &[GroupSummary], app: &App, snapshot: &Snapshot, cols: usize) -> Vec<Line<'static>> {
     let theme = &app.theme;
-    let groups = temps::by_need(snapshot);
-    let cores: Vec<bool> = groups.iter().filter(|s| temps::is_cpu(s.group)).map(|s| s.max.is_some()).collect();
+    let cores = snapshot.groups().into_iter().filter(|g| temps::is_cpu(*g));
+    let cores: Vec<bool> = cores.map(|g| snapshot.summary(g).max.is_some()).collect();
     let one_lost = cores.contains(&true) && cores.contains(&false);
     let mut lines: Vec<Line> = Vec::new();
     let mut cpu = false;
@@ -494,14 +503,14 @@ fn foot(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
         };
         let part = [Span::styled(format!("{name} "), Style::new().fg(theme.group_series(s.group))), max];
         match lines.last_mut() {
-            Some(line) if line.width() + 3 + width(&part) <= usize::from(area.width) => {
+            Some(line) if line.width() + 3 + width(&part) <= cols => {
                 line.push_span(Span::styled(" · ", theme.dim()));
                 line.spans.extend(part);
             }
             _ => lines.push(Line::from(part.to_vec())),
         }
     }
-    frame.render_widget(Paragraph::new(lines), area);
+    lines
 }
 
 /// `▸Fan 0 1,349 rpm` below a drawing, or less of it; with the mark when it has to tell alone.
@@ -622,7 +631,10 @@ fn note_spinners(spans: &[Span], at: Position, app: &App, fans: &[FanReading]) {
 /// The groups that say the most, as many as `cols` have room for.
 fn figures(snapshot: &Snapshot, app: &App, cols: usize) -> Vec<Span<'static>> {
     let mut spans: Vec<Span> = Vec::new();
-    for group in &temps::by_need(snapshot) {
+    let fit = |groups: &[GroupSummary]| {
+        groups.iter().map(|s| width(&temps::short(s, app))).sum::<usize>() + 2 * (groups.len() - 1) <= cols
+    };
+    for group in &temps::by_need(snapshot, fit) {
         let next = temps::short(group, app);
         let gap = if spans.is_empty() { 0 } else { 2 };
         if width(&spans) + gap + width(&next) > cols {
@@ -702,15 +714,17 @@ impl Said {
         self.wrong.is_some()
     }
 
-    /// In full, else what is wrong in short, else that without which fan it is. `None` when even that
-    /// is too long.
+    /// In full, else what is wrong in short, with several fans by their numbers alone if need be, else
+    /// that without which fan it is. `None` when even that is too long.
     fn words(&self, cols: usize) -> Option<String> {
         let short = |(fans, what): &(Vec<u8>, &'static str)| match fans.is_empty() {
             true => (*what).to_owned(),
             false => format!("{} {what}", fans_named(fans)),
         };
+        let several = self.wrong.as_ref().filter(|(fans, _)| fans.len() > 1);
+        let numbered = several.map(|(fans, what)| format!("{} {what}", numbers(fans)));
         let what = self.wrong.as_ref().map(|(_, what)| (*what).to_owned());
-        let forms = [Some(self.long.clone()), self.wrong.as_ref().map(short), what];
+        let forms = [Some(self.long.clone()), self.wrong.as_ref().map(short), numbered, what];
         forms.into_iter().flatten().find(|words| words.chars().count() <= cols)
     }
 
