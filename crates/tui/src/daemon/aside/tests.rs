@@ -101,9 +101,23 @@ fn without_a_daemon_there_is_nothing_to_ask() {
     assert!(matches!(ask(&d.0.join("missing"), d.1, LONG, || panic!("there is nothing to wait for")), Asked::NoDaemon));
     assert!(!d.0.join("missing").exists(), "nor is anything made for it");
     // A killed one left its socket: nobody listens. The next takes its place.
-    drop(UnixListener::bind(d.socket()).unwrap());
+    let killed = UnixListener::bind(d.socket()).unwrap();
     fs::set_permissions(d.socket(), Permissions::from_mode(0o600)).unwrap();
+    // As with a lock, a process that is just being started has it open too, for a moment longer: any
+    // test beside this one may start one.
+    let copy = killed.try_clone().unwrap();
+    drop(killed);
+    let started = thread::spawn(move || {
+        thread::sleep(SHORT);
+        drop(copy);
+    });
+    let until = Instant::now() + LONG;
+    while runs(&d.0, d.1) {
+        assert!(Instant::now() < until, "somebody listens still");
+        thread::sleep(Duration::from_millis(2));
+    }
     assert!(matches!(d.ask(LONG), Asked::NoDaemon));
+    started.join().unwrap();
     assert!(!runs(&d.0, d.1));
     let (server, _asks) = d.start();
     assert!(runs(&d.0, d.1));
