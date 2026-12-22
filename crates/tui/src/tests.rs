@@ -1,6 +1,8 @@
+mod folder;
+
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command as Process, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +22,7 @@ use super::{
     give_back_mouse, in_the_way, lease, restore_whole, restore_with, signals, start, started,
 };
 use super::{daemon, fans_for_a_daemon, other_version, who_else};
+pub(crate) use folder::Folder;
 
 fn ansi(command: impl Command) -> String {
     let mut out = String::new();
@@ -86,9 +89,7 @@ fn a_refused_lease_leaves_anemo_reading_only() {
 
 #[test]
 fn a_fan_a_killed_anemo_held_can_be_controlled_again() {
-    let root = std::env::temp_dir().join(format!("anemo-start-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir(&root).unwrap();
+    let root = Folder::new();
     let owner = fs::metadata(&root).unwrap().uid();
     let dir = root.join("anemo");
     Lease::acquire(&dir, owner, None).unwrap().mark().unwrap();
@@ -99,14 +100,11 @@ fn a_fan_a_killed_anemo_held_can_be_controlled_again() {
     let mut control = control.ok().unwrap();
     control.request(sampler.smc(), Request::Hold { fan: 0, rpm: 2000.0 }, Instant::now());
     assert_eq!(control.status().fan(0), Some(FanControl::Held { target: 2000.0 }), "not another app's");
-    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
 fn restore_hands_back_under_the_lease_and_removes_the_marker_only_once_all_are() {
-    let root = std::env::temp_dir().join(format!("anemo-restore-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir(&root).unwrap();
+    let root = Folder::new();
     let owner = fs::metadata(&root).unwrap().uid();
     let dir = root.join("anemo");
     let marker = dir.join("owned");
@@ -141,14 +139,11 @@ fn restore_hands_back_under_the_lease_and_removes_the_marker_only_once_all_are()
     let unusable = Err(Refused::Unusable(std::io::Error::other("no")));
     assert_eq!(restore_with(unusable, || Ok(smc.clone()), &mut out), 0);
     assert_eq!(smc.u8_of("F0Md"), Some(0));
-    fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
 fn a_restore_that_fails_leaves_a_marker_even_when_there_was_none() {
-    let root = std::env::temp_dir().join(format!("anemo-restore-none-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir(&root).unwrap();
+    let root = Folder::new();
     let owner = fs::metadata(&root).unwrap().uid();
     let dir = root.join("anemo");
     let acquire = || Lease::acquire(&dir, owner, None);
@@ -167,7 +162,6 @@ fn a_restore_that_fails_leaves_a_marker_even_when_there_was_none() {
     let closed = || -> Result<FakeSmc, SmcError> { Err(SmcError::NoService) };
     assert_eq!(restore_with(acquire(), closed, &mut Vec::new()), 1);
     assert!(dir.join("owned").exists());
-    fs::remove_dir_all(&root).unwrap();
 }
 
 fn started_with(args: &[&str]) -> super::Started {
@@ -379,9 +373,7 @@ fn an_anemo_signalled_by_its_first_write() {
 #[test]
 fn a_signal_that_comes_with_the_first_write_ends_it_with_every_fan_back() {
     for (what, signal) in [("run", "TERM"), ("run", "HUP"), ("run", "INT"), ("run", "QUIT"), ("restore", "INT")] {
-        let dir: PathBuf = std::env::temp_dir().join(format!("anemo-signal-{}-{what}-{signal}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir(&dir).unwrap();
+        let dir = Folder::new();
         let child = Process::new(std::env::current_exe().unwrap())
             .args(["--exact", "tests::an_anemo_signalled_by_its_first_write", "--nocapture"])
             .env(CHILD, format!("{what} {signal} {}", dir.display()))
@@ -390,6 +382,5 @@ fn a_signal_that_comes_with_the_first_write_ends_it_with_every_fan_back() {
             .unwrap();
         let log = String::from_utf8_lossy(&child.stderr);
         assert_eq!(child.status.code(), Some(40), "{what}, SIG{signal}: {:?} {log}", child.status);
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

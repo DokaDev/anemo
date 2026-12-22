@@ -10,11 +10,12 @@ use tokio::sync::mpsc::unbounded_channel;
 use super::*;
 use crate::config::FanCurve;
 use crate::daemon::aside::{Ask, Server};
+use crate::tests::Folder;
 
 /// A Mac of temporary folders, with a launchd that notes what it is told. An anemo there is a file
 /// that says `anemo` and its version.
 struct Mac {
-    root: PathBuf,
+    root: Folder,
     places: Places,
     /// The daemon it runs: a socket that answers.
     runs: RefCell<Option<Server>>,
@@ -36,7 +37,6 @@ struct Mac {
 impl Drop for Mac {
     fn drop(&mut self) {
         self.runs.take();
-        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -92,15 +92,14 @@ fn curves(follow: &[u8]) -> Curves {
 }
 
 impl Mac {
-    fn new(name: &str) -> Mac {
-        let root = std::env::temp_dir().join(format!("anemo-in-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+    fn new() -> Mac {
+        let root = Folder::new();
         for dir in ["Support", "LaunchDaemons", "log", "brew"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
         let owner = fs::metadata(&root).unwrap().uid();
         let places = Places {
-            top: root.clone(),
+            top: root.to_path_buf(),
             owner,
             anemo: root.join("Support/anemo/anemo"),
             plist: root.join("LaunchDaemons").join(format!("{LABEL}.plist")),
@@ -196,7 +195,7 @@ fn smc() -> Arc<FakeSmc> {
 
 #[test]
 fn it_puts_a_copy_in_place_with_the_users_curves_and_has_launchd_run_it() {
-    let mac = Mac::new("fresh");
+    let mac = Mac::new();
     let said = mac.install("1.0.0").unwrap();
     assert!(said.contains("installed: anemo 1.0.0") && said.contains("follows your curves: fan 1"), "{said}");
     assert_eq!(mac.asked(), ["start 1.0.0"], "nothing was there to stop");
@@ -212,7 +211,7 @@ fn it_puts_a_copy_in_place_with_the_users_curves_and_has_launchd_run_it() {
 
 #[test]
 fn launchd_is_told_what_the_daemon_needs() {
-    let mac = Mac::new("plist");
+    let mac = Mac::new();
     fs::write(&mac.places.plist, plist(Path::new("/A & B/<anemo>"))).unwrap();
     let plutil = |args: &[&str]| {
         let out = Command::new("/usr/bin/plutil").args(args).arg(&mac.places.plist).output().unwrap();
@@ -241,7 +240,7 @@ fn launchd_is_told_what_the_daemon_needs() {
 
 #[test]
 fn installed_again_it_is_replaced_and_keeps_its_curves() {
-    let mac = Mac::new("again");
+    let mac = Mac::new();
     mac.install("1.0.0").unwrap();
     mac.asked();
     // The same, a newer one and an older one.
@@ -260,7 +259,7 @@ fn installed_again_it_is_replaced_and_keeps_its_curves() {
 
 #[test]
 fn what_cannot_be_installed_leaves_the_daemon_that_runs_as_it_is() {
-    let mac = Mac::new("refused");
+    let mac = Mac::new();
     mac.install("1.0.0").unwrap();
     mac.asked();
     let as_it_was = |mac: &Mac| {
@@ -306,7 +305,7 @@ fn what_cannot_be_installed_leaves_the_daemon_that_runs_as_it_is() {
 
 #[test]
 fn a_daemon_that_does_not_end_is_not_replaced() {
-    let mac = Mac::new("no-stop");
+    let mac = Mac::new();
     mac.install("1.0.0").unwrap();
     mac.does_not_stop.set(true);
     assert!(mac.install("2.0.0").unwrap_err().contains("could not be stopped: launchctl bootout: busy"));
@@ -318,7 +317,7 @@ fn a_daemon_that_does_not_end_is_not_replaced() {
 
 #[test]
 fn one_that_does_not_start_or_answer_is_told_of_and_can_be_installed_again() {
-    let mac = Mac::new("no-start");
+    let mac = Mac::new();
     mac.does_not_start.set(true);
     assert_eq!(mac.install("1.0.0").unwrap_err(), "launchctl bootstrap: no · no fan is held by the daemon");
     mac.does_not_start.set(false);
@@ -327,7 +326,7 @@ fn one_that_does_not_start_or_answer_is_told_of_and_can_be_installed_again() {
     mac.does_not_answer.set(false);
     mac.install("1.0.0").unwrap();
     // One in a terminal, which launchd knows nothing of.
-    let mac = Mac::new("foreground");
+    let mac = Mac::new();
     let (tell, _asks) = unbounded_channel();
     let _other = Server::start(&mac.places.lease_dir, mac.places.owner, tell).unwrap();
     assert!(mac.install("1.0.0").unwrap_err().contains("which launchd did not start"));
@@ -339,7 +338,7 @@ fn an_install_cut_short_anywhere_is_finished_by_another_and_taken_away_by_uninst
     let steps: [&str; 8] = ["", "Support/anemo", "copy.new", "copy", "anemo", "version", "curves", "plist"];
     for cut in 0..steps.len() {
         for uninstalls in [false, true] {
-            let mac = Mac::new(&format!("cut-{cut}-{uninstalls}"));
+            let mac = Mac::new();
             for step in &steps[1..=cut] {
                 let folder = mac.places.folder().to_owned();
                 match *step {
@@ -366,7 +365,7 @@ fn an_install_cut_short_anywhere_is_finished_by_another_and_taken_away_by_uninst
 
 #[test]
 fn uninstall_takes_all_of_it_away_and_can_be_run_again() {
-    let mac = Mac::new("gone");
+    let mac = Mac::new();
     mac.install("1.0.0").unwrap();
     for file in ["run/status.toml", "run/starts", "run/hangs", "log/anemo.log", "log/anemo.log.0"] {
         fs::write(mac.root.join(file), "").unwrap();
@@ -391,7 +390,7 @@ fn uninstall_makes_sure_that_the_fans_are_back() {
         Arc::new(smc)
     };
     // Killed as it was stopped: its mark is there.
-    let mac = Mac::new("back");
+    let mac = Mac::new();
     mac.install("1.0.0").unwrap();
     mac.acquire().unwrap().mark().unwrap();
     let smc = held();
@@ -426,7 +425,7 @@ fn uninstall_makes_sure_that_the_fans_are_back() {
 
 #[test]
 fn a_daemon_that_does_not_stop_is_told_of_and_does_not_start_again() {
-    let mac = Mac::new("stays");
+    let mac = Mac::new();
     mac.install("1.0.0").unwrap();
     mac.does_not_stop.set(true);
     let (wrong, _) = mac.uninstall(&smc());
@@ -439,14 +438,14 @@ fn a_daemon_that_does_not_stop_is_told_of_and_does_not_start_again() {
 
 #[test]
 fn uninstall_leaves_what_is_not_its_own() {
-    let mac = Mac::new("others");
+    let mac = Mac::new();
     mac.install("1.0.0").unwrap();
     fs::write(mac.places.folder().join("notes.txt"), "mine").unwrap();
     let (wrong, said) = mac.uninstall(&smc());
     assert!(wrong.is_empty() && said.contains("there is something else in it"), "{wrong:?} {said}");
     assert_eq!(mac.all().iter().filter(|p| p.starts_with("Support/")).count(), 2, "{:?}", mac.all());
     // A folder that somebody else could have put there: nothing is removed through it.
-    let mac = Mac::new("planted");
+    let mac = Mac::new();
     let target = mac.root.join("target");
     fs::create_dir(&target).unwrap();
     for file in ["anemo", "curves.toml", "status.toml", "starts"] {
@@ -462,7 +461,7 @@ fn uninstall_leaves_what_is_not_its_own() {
 
 #[test]
 fn apply_gives_the_daemon_the_curves_of_the_user_and_has_it_read_them() {
-    let mac = Mac::new("apply");
+    let mac = Mac::new();
     let apply = |own: &Curves| {
         let mut said = String::new();
         apply(&mac.places, own, Duration::from_secs(5), &mut |line| said = line).map(|()| said)
@@ -484,7 +483,7 @@ fn apply_gives_the_daemon_the_curves_of_the_user_and_has_it_read_them() {
 
 #[test]
 fn status_says_what_there_is_and_what_to_run() {
-    let mac = Mac::new("status");
+    let mac = Mac::new();
     let status = |version: &str, told: Option<Status>| {
         let (words, runs) = status(&mac.places, &mac, version, told);
         (words.join("\n"), runs)
@@ -526,7 +525,7 @@ fn status_says_what_there_is_and_what_to_run() {
 
 #[test]
 fn what_the_daemon_says_counts_only_while_it_lives_and_is_its_own() {
-    let mac = Mac::new("told");
+    let mac = Mac::new();
     let dir = &mac.places.lease_dir;
     let read = |alive: &[u32]| Status::read(dir, mac.places.owner, alive);
     assert_eq!(read(&[42]), None);
@@ -545,7 +544,7 @@ fn what_the_daemon_says_counts_only_while_it_lives_and_is_its_own() {
 
 #[test]
 fn whoever_asks_for_its_version_runs_nothing_and_trusts_only_a_safe_folder() {
-    let mac = Mac::new("version");
+    let mac = Mac::new();
     assert_eq!(mac.places.installed(), None);
     // A trial build is told from the release.
     mac.install("0.4.0-test.1").unwrap();
@@ -572,7 +571,7 @@ fn whoever_asks_for_its_version_runs_nothing_and_trusts_only_a_safe_folder() {
 
 #[test]
 fn an_install_that_fails_after_the_old_daemon_ended_hands_back_what_that_one_held() {
-    let mac = Mac::new("fails-held");
+    let mac = Mac::new();
     mac.install("1.0.0").unwrap();
     let smc = smc();
     mac.killed(&smc);
@@ -598,7 +597,7 @@ fn only_what_launchd_says_it_cannot_find_is_not_there() {
 
 #[test]
 fn when_launchd_does_not_say_the_daemon_is_taken_to_be_there_and_its_socket_tells() {
-    let mac = Mac::new("unknown");
+    let mac = Mac::new();
     mac.does_not_say.set(true);
     // On a Mac without one it goes on: none answers.
     mac.install("1.0.0").unwrap();
@@ -618,7 +617,7 @@ fn when_launchd_does_not_say_the_daemon_is_taken_to_be_there_and_its_socket_tell
 
 #[test]
 fn a_daemon_that_may_be_there_still_with_the_fans_is_not_taken_for_an_anemo() {
-    let mac = Mac::new("maybe");
+    let mac = Mac::new();
     mac.install("1.0.0").unwrap();
     // launchd says nothing and stops nothing, and the socket is gone; the daemon has the fans.
     mac.does_not_say.set(true);
@@ -641,7 +640,7 @@ fn a_daemon_that_may_be_there_still_with_the_fans_is_not_taken_for_an_anemo() {
 
 #[test]
 fn the_fans_of_an_anemo_that_dies_just_then_are_handed_back() {
-    let mac = Mac::new("dies");
+    let mac = Mac::new();
     mac.install("1.0.0").unwrap();
     let mut lease = mac.acquire().unwrap();
     lease.mark().unwrap();

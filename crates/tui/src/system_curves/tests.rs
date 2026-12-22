@@ -2,37 +2,31 @@ use std::os::unix::fs::{PermissionsExt as _, symlink};
 
 use super::*;
 use crate::config::FanCurve;
+use crate::tests::Folder;
 
 /// A folder that stands for `/`, and goes when this is dropped.
 struct Scratch {
-    top: PathBuf,
+    top: Folder,
     place: Place,
 }
 
 impl Scratch {
-    fn new(name: &str) -> Scratch {
-        let top = std::env::temp_dir().join(format!("anemo-system-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&top);
+    fn new() -> Scratch {
+        let top = Folder::new();
         fs::create_dir_all(top.join("Support")).unwrap();
         let owner = fs::metadata(&top).unwrap().uid();
         Scratch { place: Place::below(&top, owner), top }
     }
 
     /// With curves already written.
-    fn written(name: &str) -> Scratch {
-        let s = Scratch::new(name);
+    fn written() -> Scratch {
+        let s = Scratch::new();
         s.place.write(&curves()).unwrap();
         s
     }
 
     fn refused(&self) -> String {
         self.place.read().unwrap_err()
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.top);
     }
 }
 
@@ -46,7 +40,7 @@ fn chmod(path: &Path, mode: u32) {
 
 #[test]
 fn curves_survive_a_write_and_a_read() {
-    let s = Scratch::new("round");
+    let s = Scratch::new();
     assert_eq!(s.place.read(), Ok(None), "no folder yet");
     s.place.write(&curves()).unwrap();
     assert_eq!(s.place.read(), Ok(Some(curves())));
@@ -69,8 +63,8 @@ fn the_real_one_is_roots_in_library() {
 
 #[test]
 fn a_folder_on_the_way_that_others_can_write_is_refused() {
-    let s = Scratch::written("writable");
-    for dir in [s.top.clone(), s.top.join("Support"), s.place.dir.clone()] {
+    let s = Scratch::written();
+    for dir in [s.top.to_path_buf(), s.top.join("Support"), s.place.dir.clone()] {
         for mode in [0o775, 0o757] {
             chmod(&dir, mode);
             assert!(s.refused().contains("can be written by others"), "{dir:?} {mode:o}");
@@ -83,7 +77,7 @@ fn a_folder_on_the_way_that_others_can_write_is_refused() {
 
 #[test]
 fn a_folder_on_the_way_that_is_a_link_is_refused() {
-    let s = Scratch::written("linked");
+    let s = Scratch::written();
     for dir in [s.place.dir.clone(), s.top.join("Support")] {
         let moved = dir.with_extension("moved");
         fs::rename(&dir, &moved).unwrap();
@@ -98,7 +92,7 @@ fn a_folder_on_the_way_that_is_a_link_is_refused() {
 
 #[test]
 fn a_file_that_is_not_roots_alone_is_refused() {
-    let s = Scratch::written("file");
+    let s = Scratch::written();
     let file = s.place.file();
     chmod(&file, 0o664);
     assert!(s.refused().contains("can be written by others"));
@@ -129,7 +123,7 @@ fn a_file_that_is_not_roots_alone_is_refused() {
 
 #[test]
 fn a_broken_file_is_refused_without_quoting_it() {
-    let s = Scratch::written("broken");
+    let s = Scratch::written();
     for text in ["secret [", "secret = 1\nfans = 2", "[fans.secret]\npoints = []", "[fans.0]\npoints = [[9.0, 0.5]]"] {
         fs::write(s.place.file(), text).unwrap();
         let why = s.refused();
@@ -141,7 +135,7 @@ fn a_broken_file_is_refused_without_quoting_it() {
 
 #[test]
 fn a_file_too_large_is_not_read() {
-    let s = Scratch::written("large");
+    let s = Scratch::written();
     let text = fs::read_to_string(s.place.file()).unwrap();
     let padded = |len: u64| format!("{text}#{}", "x".repeat(len as usize - text.len() - 1));
     fs::write(s.place.file(), padded(MAX_BYTES)).unwrap();

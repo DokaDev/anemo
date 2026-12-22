@@ -1,11 +1,11 @@
 use std::os::unix::fs::MetadataExt as _;
-use std::path::PathBuf;
 use std::sync::Mutex;
 
 use anemo_core::smc::fake::FakeSmc;
 
 use super::*;
 use crate::daemon::tests::Gate;
+use crate::tests::Folder;
 
 fn quiet(_: &str) {}
 
@@ -139,10 +139,8 @@ fn a_connection_whose_reads_keep_failing_is_opened_anew() {
 }
 
 /// A folder for the lease, with or without the marker.
-fn lease_dir(name: &str, marked: bool) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("anemo-watchdog-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir(&dir).unwrap();
+fn lease_dir(marked: bool) -> Folder {
+    let dir = Folder::new();
     if marked {
         acquire(&dir).unwrap().mark().unwrap();
     }
@@ -173,27 +171,25 @@ fn rescued(pulse: &Pulse, dir: &Path, smc: &Arc<FakeSmc>) -> Rescue {
 
 #[test]
 fn a_rescue_without_the_marker_touches_no_fan() {
-    let dir = lease_dir("unmarked", false);
+    let dir = lease_dir(false);
     let (smc, pulse) = (held(), Pulse::default());
     assert_eq!(rescued(&pulse, &dir, &smc), Rescue::NoneHeld);
     assert!(smc.writes().is_empty(), "another app's");
     assert!(pulse.closed.load(Ordering::SeqCst));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn a_rescue_hands_back_a_fan_that_only_went_along_and_the_unlock_with_it() {
-    let dir = lease_dir("along", true);
+    let dir = lease_dir(true);
     let (smc, pulse) = (held(), Pulse::default());
     smc.set_u8("Ftst", 1);
     assert_eq!(rescued(&pulse, &dir, &smc), Rescue::Back);
     assert_eq!(["F0Md", "F1Md", "Ftst"].map(|key| smc.u8_of(key)), [Some(0); 3]);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn a_rescue_without_the_lease_leaves_the_fans_of_the_anemo_that_has_it() {
-    let dir = lease_dir("theirs", true);
+    let dir = lease_dir(true);
     let (smc, pulse) = (held(), Arc::new(Pulse::default()));
     let app = acquire(&dir).unwrap();
     assert_eq!(rescued(&pulse, &dir, &smc), Rescue::Others);
@@ -212,7 +208,6 @@ fn a_rescue_without_the_lease_leaves_the_fans_of_the_anemo_that_has_it() {
     let own = acquire(&dir).unwrap();
     drop(pulse.lease(&own).unwrap());
     assert_eq!(rescued(&pulse, &dir, &held()), Rescue::Others, "only for as long as it is known to");
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -231,7 +226,7 @@ fn last_words_that_get_stuck_do_not_keep_it_from_ending() {
 
 #[test]
 fn a_rescue_that_gets_stuck_itself_is_given_up() {
-    let dir = lease_dir("stuck", true);
+    let dir = lease_dir(true);
     let gate = Arc::new(Gate::default());
     gate.set(true);
     let theirs = gate.clone();
@@ -240,14 +235,13 @@ fn a_rescue_that_gets_stuck_itself_is_given_up() {
         Err(SmcError::NoService)
     };
     let (done, wait) = mpsc::channel();
-    let theirs = dir.clone();
+    let theirs = dir.to_path_buf();
     thread::spawn(move || {
         let place = (theirs.as_path(), owner(&theirs), None);
         let _ = done.send(rescue(&Pulse::default(), place, open, Duration::from_millis(100)).0);
     });
     assert_eq!(wait.recv_timeout(Duration::from_secs(5)), Ok(Rescue::Silent));
     gate.set(false);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -283,7 +277,7 @@ fn a_connection_that_fails_again_and_again_is_said_once() {
 #[test]
 fn the_lock_is_kept_after_the_rescue_whoever_had_it() {
     for own in [false, true] {
-        let dir = lease_dir(if own { "kept-own" } else { "kept" }, true);
+        let dir = lease_dir(true);
         let pulse = Arc::new(Pulse::default());
         let had = own.then(|| {
             let lease = acquire(&dir).unwrap();
@@ -297,6 +291,5 @@ fn the_lock_is_kept_after_the_rescue_whoever_had_it() {
         assert!(matches!(acquire(&dir), Err(Refused::Busy)), "no other anemo gets it yet");
         drop(lock);
         assert!(acquire(&dir).is_ok(), "only once the process is gone");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }
