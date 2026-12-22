@@ -1,0 +1,54 @@
+name: Demo
+
+# The README's pictures (docs/demo): builds the demo build of anemo (a simulated Mac, never
+# shipped), records every tape with VHS and uploads the GIF and the stills as the `demo`
+# artifact. A tape that no longer matches anemo's screens fails the run: its Wait times out.
+# Nothing is published.
+#
+# A macOS runner: anemo builds on macOS only, its demo too.
+on:
+  pull_request:
+    paths:
+      - docs/demo/**
+      - .github/workflows/demo.yml
+      - .github/scripts/demo-tools.sh
+  # The branch the pictures are made on, until it is merged.
+  push:
+    branches: [showcase]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: demo-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  render:
+    name: render the recordings
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --release --locked -p anemo-tui --features demo
+      - name: VHS, ffmpeg, ttyd and the font
+        run: bash .github/scripts/demo-tools.sh
+      - name: Render
+        env:
+          ANEMO_DEMO_BIN: target/release/anemo
+        run: bash docs/demo/render.sh demo-out
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: demo
+          path: demo-out
+          if-no-files-found: warn
+          retention-days: 30

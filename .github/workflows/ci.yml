@@ -70,7 +70,7 @@ jobs:
       - name: actionlint
         run: bash .github/scripts/check-tools.sh actionlint
       - run: actionlint -color
-      - run: shellcheck .github/scripts/*.sh scripts/*.sh
+      - run: shellcheck .github/scripts/*.sh scripts/*.sh docs/demo/*.sh
 
   # Advisories, licences (permissive only), bans and sources of the dependencies: deny.toml.
   deny:
