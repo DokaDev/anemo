@@ -227,9 +227,14 @@ going on with a curve once anemo quit, and back by itself after a restart; and t
 with `kill -9`, started again by launchd, which handed the fans back and then followed the curve
 again.
 
-Not seen there: any other model; macOS wanting its fans at rest while one is held, which anemo
-answers by taking the fan again; sleep and wake with the daemon; the daemon uninstalled. Those are
-tried against a simulated SMC only.
+Sleep and wake were seen with the daemon: as the Mac goes to sleep, macOS takes the fans back and
+puts them to rest. The daemon notices and takes the held fan again, and the other goes along; after
+waking it may be up to about a minute before the curve is followed again, and macOS runs the fans
+until then.
+
+Not seen there: any other model; macOS resting its fans because the Mac cooled down while one is
+held, which anemo answers in the same way; the daemon uninstalled. Those are tried against a
+simulated SMC only.
 
 ## Layout
 
