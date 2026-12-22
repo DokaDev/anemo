@@ -221,12 +221,15 @@ If anemo is gone already, the daemon's copy takes itself away:
 
 anemo is developed against one Mac, a 16-inch M3 Pro MacBook Pro, on macOS 27.2 and 27.3. Seen
 there: a resting fan taken and handed back; on a warm Mac a fan taken at once while the other
-stayed the Mac's, and held for twenty minutes; a second anemo only reading; the next anemo handing
-back after `kill -9`; the daemon installed, following a curve, and back by itself after a restart.
+stayed the Mac's, and one held at a fixed speed for a long while without macOS taking it away; a
+second anemo only reading; the next anemo handing back after `kill -9`; the daemon installed,
+going on with a curve once anemo quit, and back by itself after a restart; and the daemon killed
+with `kill -9`, started again by launchd, which handed the fans back and then followed the curve
+again.
 
 Not seen there: any other model; macOS wanting its fans at rest while one is held, which anemo
-answers by taking the fan again; sleep and wake with the daemon; the daemon killed; the daemon
-uninstalled. Those are tried against a simulated SMC only.
+answers by taking the fan again; sleep and wake with the daemon; the daemon uninstalled. Those are
+tried against a simulated SMC only.
 
 ## Layout
 
