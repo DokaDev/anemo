@@ -259,9 +259,10 @@ impl App {
         }
         let fan = self.snapshot.as_ref()?.fans.iter().find(|f| f.index == index)?;
         let held = self.control()?.fans.iter().find(|(_, state)| state.owned());
-        let who = held.map_or_else(|| "another app holds one".into(), |(other, _)| format!("fan {other} is held"));
+        // Who set it is not known then.
+        let why = held.map_or_else(|| "Ftst is set".into(), |(other, _)| format!("fan {other} is held"));
         (self.shown(fan) == Shown::Parked)
-            .then(|| format!("fan {index} stays at its minimum: the Mac runs no fan while {who}"))
+            .then(|| format!("fan {index} stays at its minimum: the Mac runs no fan while {why}"))
     }
 
     /// What anemo does with the fan of this index, when it may control fans.
