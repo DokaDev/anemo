@@ -25,6 +25,35 @@ fn both() -> App {
     app
 }
 
+/// A Mac with one fan, held.
+fn one() -> App {
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("FNum", 1);
+    smc.set_u8("Ftst", 1);
+    smc.set_u8("F0Md", 1);
+    let mut app = app_from(smc, &[Duration::ZERO]);
+    let fans = vec![(0, HELD)];
+    app.set_control(Ok(ControlStatus { fans, unlocked: true, ..ControlStatus::default() }), false);
+    app.advance_spin(Instant::now());
+    app
+}
+
+/// `app` with all of its fans picked, as by `j` past the last.
+fn all_picked(mut app: App) -> App {
+    draw(&app, 200, 50);
+    press(&mut app, KeyCode::Char('j'));
+    press(&mut app, KeyCode::Char('j'));
+    assert!(app.together);
+    app
+}
+
+/// Both fans the Mac's, in an anemo that only looks.
+fn view() -> App {
+    let mut app = app_from(FakeSmc::m3_pro(), &[Duration::ZERO]);
+    app.advance_spin(Instant::now());
+    app
+}
+
 fn rows(screen: &str) -> Vec<&str> {
     screen.lines().map(str::trim_end).collect()
 }
@@ -92,6 +121,7 @@ fn kind(app: &App, cols: u16, height: u16) -> &'static str {
         _ if screen.contains("╭") => "full",
         _ if graph && is_drawn(&screen) => "drawn beside a graph",
         _ if graph => "beside a graph",
+        _ if is_drawn(&screen) && rows(&screen)[0].contains('●') => "drawn beside",
         _ if is_drawn(&screen) => "drawn",
         _ if rows(&screen)[0].contains("rpm") && rows(&screen)[0].contains('●') => "beside",
         _ if rows(&screen)[0].starts_with('▸') => "lines",
@@ -102,29 +132,161 @@ fn kind(app: &App, cols: u16, height: u16) -> &'static str {
 
 #[test]
 fn each_threshold_is_where_it_is_said_to_be() {
-    let app = both();
-    for ((cols, height), here, (less_cols, less_height), before) in [
-        ((78, 14), "full", (77, 14), "drawn"),
-        ((78, 14), "full", (78, 13), "drawn beside a graph"),
-        ((78, 8), "drawn beside a graph", (78, 7), "beside a graph"),
-        ((78, 6), "beside a graph", (77, 6), "drawn"),
-        // Without a graph there is room for the drawings a little below that.
-        ((74, 6), "drawn", (73, 6), "beside"),
-        ((56, 6), "beside", (55, 6), "lines"),
-        ((56, 14), "drawn", (56, 13), "beside"),
-        ((55, 12), "drawn", (55, 11), "lines"),
-        ((56, 3), "beside", (56, 2), "one line"),
-        ((30, 2), "lines", (30, 1), "one line"),
-        ((12, 2), "lines", (11, 2), "speeds"),
-        ((12, 12), "drawn", (11, 12), "speeds"),
+    let (two, one) = (both(), one());
+    for (app, (cols, height), here, (less_cols, less_height), before) in [
+        (&two, (78, 14), "full", (77, 14), "drawn"),
+        (&two, (78, 14), "full", (78, 13), "drawn beside a graph"),
+        (&two, (78, 8), "drawn beside a graph", (78, 7), "beside a graph"),
+        (&two, (78, 6), "beside a graph", (77, 6), "drawn beside"),
+        // Without a graph the fans are drawn from five rows on, and from four with their words beside
+        // them.
+        (&two, (74, 4), "drawn beside", (73, 4), "beside"),
+        (&two, (56, 5), "drawn beside", (56, 4), "beside"),
+        (&two, (56, 5), "drawn beside", (55, 5), "drawn"),
+        (&two, (56, 14), "drawn", (56, 13), "drawn beside"),
+        (&two, (56, 3), "beside", (56, 2), "one line"),
+        // Narrower, the temperatures come below.
+        (&two, (40, 5), "drawn", (40, 4), "lines"),
+        (&two, (30, 5), "drawn", (30, 4), "lines"),
+        (&two, (18, 5), "drawn", (17, 5), "lines"),
+        // One below the other.
+        (&two, (17, 10), "drawn", (17, 9), "lines"),
+        (&two, (12, 10), "drawn", (11, 10), "speeds"),
+        (&two, (30, 2), "lines", (30, 1), "one line"),
+        (&two, (12, 2), "lines", (11, 2), "speeds"),
+        (&one, (40, 5), "drawn", (40, 4), "lines"),
+        (&one, (12, 5), "drawn", (12, 4), "lines"),
+        (&one, (12, 5), "drawn", (11, 5), "speeds"),
         // Room for the fans' drawings with their words beside them.
-        ((96, 6), "drawn beside a graph", (95, 6), "beside a graph"),
-        ((96, 4), "drawn beside a graph", (95, 4), "beside a graph"),
-        ((200, 4), "drawn beside a graph", (200, 3), "beside a graph"),
+        (&two, (96, 6), "drawn beside a graph", (95, 6), "beside a graph"),
+        (&two, (96, 4), "drawn beside a graph", (95, 4), "beside a graph"),
+        (&two, (200, 4), "drawn beside a graph", (200, 3), "beside a graph"),
     ] {
-        assert_eq!(kind(&app, cols, height), here, "{cols}x{height}\n{}", draw(&app, cols, height));
-        let less = draw(&app, less_cols, less_height);
-        assert_eq!(kind(&app, less_cols, less_height), before, "{less_cols}x{less_height}\n{less}");
+        assert_eq!(kind(app, cols, height), here, "{cols}x{height}\n{}", draw(app, cols, height));
+        let less = draw(app, less_cols, less_height);
+        assert_eq!(kind(app, less_cols, less_height), before, "{less_cols}x{less_height}\n{less}");
+    }
+}
+
+#[test]
+fn a_narrow_and_low_pane_has_the_fans_turning_before_the_temperatures() {
+    let (state, foot) = (" ▸1,349 rpm Fixed     1,495 rpm Curve", "CPU 88° · GPU 63°        j/k · space · ?");
+    // How many rows the drawings have, and those below them.
+    for (cols, height, drawn, below) in [
+        (40, 5, 4, vec![state]),
+        (40, 6, 4, vec![state, foot]),
+        (40, 7, 5, vec![state, foot]),
+        (40, 10, 8, vec![state, foot]),
+        // How the fans run comes before the temperatures, and `rpm` goes before it does.
+        (30, 5, 4, vec![" ▸1,349 Fixed    1,495 Curve"]),
+        (20, 6, 4, vec!["▸1,349 rpm 1,495 rpm", "  Fixed     Curve"]),
+        (30, 7, 4, vec!["  ▸1,349 rpm      1,495 rpm", "     Fixed          Curve", "CPU 88° · GPU 63°       ? keys"]),
+    ] {
+        let screen = draw(&both(), cols, height);
+        let lines = rows(&screen);
+        let dots = |line: &str| line.chars().filter(|c| ('\u{2801}'..='\u{28FF}').contains(c)).count() > 7;
+        assert!(lines[..drawn].iter().all(|l| dots(l)), "{cols}x{height}\n{screen}");
+        assert_eq!(lines[drawn..], below, "{cols}x{height}\n{screen}");
+    }
+    let screen = draw(&one(), 40, 7);
+    let below = ["        ▸Fan 0 1,349 rpm Fixed", "CPU 88° · GPU 63°   space · +/- · ? keys"];
+    assert_eq!(rows(&screen)[5..], below, "{screen}");
+    // Beside the fans from 56 columns on.
+    let screen = draw(&both(), 60, 7);
+    assert_shows(
+        &screen,
+        &["▸1,349 rpm Fixed  1,495 rpm Curve", "● CPU · P cores   87.8°", "· Other", "j/k · space · ?"],
+    );
+}
+
+#[test]
+fn all_fans_picked_say_so_wherever_a_pick_shows() {
+    for (cols, height, line) in [
+        (40, 7, "All▸1,349 rpm Fixed All▸1,495 rpm Curve"),
+        (30, 7, " All▸1,349 rpm  All▸1,495 rpm"),
+        (18, 5, "All▸1.3k All▸1.5k"),
+        (28, 2, "All▸⣷ Fan 1  1,495 rpm"),
+        (12, 2, "All▸⣷ 1,495"),
+    ] {
+        let screen = draw(&all_picked(both()), cols, height);
+        assert!(rows(&screen).contains(&line), "{cols}x{height}\n{screen}");
+    }
+    assert_shows(&draw(&all_picked(both()), 200, 6), &["All▸Fan 0", "All▸Fan 1"]);
+    let (single, all) = (both(), all_picked(both()));
+    for (cols, height) in (12..78).flat_map(|c| (1..14).map(move |h| (c, h))) {
+        let (before, after) = (draw(&single, cols, height), draw(&all, cols, height));
+        assert!(!before.contains("All"), "{cols}x{height}\n{before}");
+        let picks = after.matches('▸').count();
+        assert_eq!(after.matches("All▸").count(), picks, "{cols}x{height}\n{after}");
+        assert_eq!(picks, if before.contains('▸') { 2 } else { 0 }, "{cols}x{height}\n{after}");
+        // The drawings stay where they are. (From 74 columns on the words stand beside them.)
+        assert_eq!(is_drawn(&before), is_drawn(&after), "{cols}x{height}\n{after}");
+        if is_drawn(&before) && cols < 74 {
+            assert_eq!(rows(&before)[..4], rows(&after)[..4], "{cols}x{height}");
+        }
+    }
+}
+
+#[test]
+fn a_view_names_no_key_that_sets_a_fan_and_says_what_it_is() {
+    for (cols, height, last) in [
+        (40, 7, "CPU 88° · GPU 63°     view only · ? keys"),
+        (30, 7, "CPU 88° · GPU 63°    view only"),
+        (40, 4, "view only · ? keys"),
+    ] {
+        let screen = draw(&view(), cols, height);
+        assert_eq!(rows(&screen).last(), Some(&last), "{cols}x{height}\n{screen}");
+    }
+    assert_shows(&draw(&view(), 60, 7), &["view only · ? keys"]);
+    let (views, controls) = (view(), both());
+    let mut waits = view();
+    waits.set_control(Err(ReadOnly::OtherAnemo), false);
+    for (cols, height) in (1..100).step_by(3).flat_map(|c| (1..24).map(move |h| (c, h))) {
+        if is_full(Rect::new(0, 0, cols, height)) {
+            continue;
+        }
+        for app in [&views, &waits] {
+            assert_hides(&draw(app, cols, height), &["space", "j/k", "+/-"]);
+        }
+        let screen = draw(&controls, cols, height);
+        assert_hides(&screen, &["view only"]);
+        // Nor are they named where they do nothing.
+        assert!(screen.contains('▸') || !screen.contains("space"), "{cols}x{height}\n{screen}");
+    }
+}
+
+#[test]
+fn what_is_wrong_comes_before_the_drawings_and_they_before_the_temperatures() {
+    for (what, app) in troubles() {
+        // A row for the words, and the fans still drawn; no more than the drawings give way first.
+        let screen = draw(&app, 40, 6);
+        assert!(is_drawn(&screen), "{what}\n{screen}");
+        assert_hides(&screen, &["GPU"]);
+        let low = draw(&app, 40, 5);
+        assert!(!is_drawn(&low), "{what}\n{low}");
+        for screen in [screen, low, draw(&app, 40, 7)] {
+            let last = *rows(&screen).last().unwrap();
+            let words = ["fan ", "too hot", "no CPU", "Ftst"];
+            assert!(words.iter().any(|w| last.contains(w)), "{what}\n{screen}");
+        }
+    }
+    let refused = first_held(HELD, FanControl::NotBack);
+    assert_shows(&draw(&refused, 40, 7), &["1,495 rpm NOT BACK", "CPU 88°"]);
+}
+
+#[test]
+fn every_small_size_draws_with_no_speed_cut() {
+    let wrong = || first_held(FanControl::Failed(ControlError::Timeout), FanControl::NotBack);
+    let apps = [one(), both(), view(), all_picked(both()), wrong(), all_picked(wrong())];
+    for (cols, height) in (1..FULL_COLS).flat_map(|c| (1..=15).map(move |h| (c, h))) {
+        for app in &apps {
+            let screen = draw(app, cols, height);
+            if cols >= 9 {
+                assert!(screen.contains("1,349") || screen.contains("1.3k"), "{cols}x{height}\n{screen}");
+                let second = screen.contains("1,495") || screen.contains("1.5k");
+                assert_eq!(second, app.snapshot().unwrap().fans.len() == 2, "{cols}x{height}\n{screen}");
+            }
+        }
     }
 }
 
@@ -257,6 +419,7 @@ fn what_is_as_it_should_be_does_not_look_wrong_at_any_size() {
         app.page = Page::Overview;
         let line = draw(&app, 60, 1);
         assert!(line.contains("Curve"), "{what}: {line}");
+        assert_shows(&draw(&app, 40, 7), &["1,495 rpm Curve"]);
     }
 }
 
@@ -450,7 +613,7 @@ fn every_key_of_the_help_is_reached_where_its_list_does_not_fit() {
 
 #[test]
 fn a_small_drawing_asks_for_a_frame_only_when_its_shape_changes() {
-    for (cols, rows) in [(60, 4), (40, 1), (11, 2)] {
+    for (cols, rows) in [(60, 4), (40, 1), (11, 2), (40, 7), (40, 11), (60, 7)] {
         let mut app = both();
         let mut now = Instant::now();
         app.advance_spin(now);

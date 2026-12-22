@@ -106,6 +106,13 @@ impl Spin {
         (self.turn(index) * SHAPES as f64) as usize % SHAPES
     }
 
+    /// How far a large drawing has turned that moves only as the one-cell one does: a quarter of the way
+    /// to the next blade with each of its shapes. It asks for no more frames than that one, and after
+    /// the last shape it looks as it did at the first.
+    pub fn stepped(&self, index: u8) -> f64 {
+        start(index) + self.shape(index) as f64 / f64::from(4 * BLADES)
+    }
+
     /// Whether this fan's drawing turns: the screen must be drawn again to show it.
     pub fn turning(&self, index: u8) -> bool {
         self.get(index).is_some_and(|t| t.pace > 0.0)

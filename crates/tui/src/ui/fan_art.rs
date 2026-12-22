@@ -162,7 +162,7 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, app: &App, fans: &[FanReadin
     let mut turning: Option<Rect> = None;
     for (i, (fan, slot)) in fans.iter().zip(slots.iter()).enumerate() {
         let drawing = Rect::new(slot.x + (slot.width - cols) / 2, top, cols, rows);
-        if one(frame, drawing, app, fan) {
+        if one(frame, drawing, app, fan, app.spin.turn(fan.index)) {
             turning = Some(turning.map_or(drawing, |t| t.union(drawing)));
         }
         let name = if app.together || i == app.selected {
@@ -179,8 +179,8 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, app: &App, fans: &[FanReadin
     turning
 }
 
-/// Draws one fan in the whole of `drawing`. Whether it turns.
-pub(super) fn one(frame: &mut Frame, drawing: Rect, app: &App, fan: &FanReading) -> bool {
+/// Draws one fan in the whole of `drawing`, turned `turn` of a turn. Whether it turns.
+pub(super) fn one(frame: &mut Frame, drawing: Rect, app: &App, fan: &FanReading, turn: f64) -> bool {
     let theme = &app.theme;
     let spins = app.spin.turning(fan.index);
     let (blade, hub) = if spins {
@@ -197,7 +197,7 @@ pub(super) fn one(frame: &mut Frame, drawing: Rect, app: &App, fan: &FanReading)
         };
         Span::styled(dots.symbol().to_string(), style)
     };
-    let rows = art(usize::from(drawing.width), usize::from(drawing.height), app.spin.turn(fan.index));
+    let rows = art(usize::from(drawing.width), usize::from(drawing.height), turn);
     let lines: Vec<Line> = rows.into_iter().map(|row| row.into_iter().map(dots).collect()).collect();
     frame.render_widget(Paragraph::new(lines), drawing);
     spins
