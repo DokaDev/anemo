@@ -138,7 +138,8 @@ The SMC enforces nothing, so anemo does:
   alone until that lets go of it.
 - While anemo holds a fan, the guard looks every second, whatever `--interval` is.
 - A held fan the system took back (after sleep) is taken again 5 seconds later, at most three
-  times in two minutes; then the system keeps it.
+  times in two minutes; then the system keeps it. If that fails, it is asked for once more 30
+  seconds after the Mac wakes for you.
 - Every fan anemo holds goes back to the system when anemo ends: `q`, Ctrl-C, SIGTERM, SIGHUP,
   SIGQUIT, a closed terminal, a panic. anemo says when one did not come back, and a fan that
   will not go back stays on screen as `NOT BACK` while anemo keeps trying. Nothing can hand a
@@ -230,10 +231,12 @@ going on with a curve once anemo quit, and back by itself after a restart; and t
 with `kill -9`, started again by launchd, which handed the fans back and then followed the curve
 again.
 
-Sleep and wake were seen with the daemon: as the Mac goes to sleep, macOS takes the fans back and
-puts them to rest. The daemon notices and takes the held fan again, and the other goes along; after
-waking it may be up to about a minute before the curve is followed again, and macOS runs the fans
-until then.
+Sleep and wake were seen with the daemon: as the Mac went to sleep, macOS took the fans back and
+rested them, and the daemon noticed and asked for the held fan again, with the other along. macOS
+has the fans during sleep. The daemon and an open anemo ask for a lost fan again about half a
+minute after the Mac wakes for you, so the curve is usually back within a minute. That timing has
+been tested with a simulated Mac only, and falling asleep while the fans are held on a cool Mac has
+not been seen on a real one.
 
 Uninstalling the daemon was seen too, while it held both fans: they went back to macOS, and its
 service and files were gone.
@@ -244,8 +247,9 @@ held, which anemo answers in the same way. Those are tried against a simulated S
 ## Layout
 
 - `crates/core`: the UI-free core: the SMC (`smc`; its IOKit calls in `smc::apple` and the calls
-  `geteuid`, `getpeereid` and `kill` in `system` are the only unsafe code), value types, sensor groups, the sampler and
-  its staleness rule, histories, fan control (`control`). No terminal code and no UI text.
+  `geteuid`, `getpeereid`, `kill` and `clock_gettime` in `system` are the only unsafe code), value
+  types, sensor groups, the sampler and its staleness rule, histories, fan control (`control`). No
+  terminal code and no UI text.
 - `crates/tui`: the `anemo` binary on ratatui and its daemon; the device thread (`device`) owns
   the SMC.
 - `spikes/smc-write`: a throwaway experiment that **writes to the SMC as root**: it takes one
