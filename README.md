@@ -17,6 +17,8 @@ Below 78 columns or 14 rows, as in a tmux pane beside other work, it shows what 
 first, down to one line, and always what is wrong with one. The keys that set a fan work there
 only while `▸` shows which.
 
+![The overview in a pane 200 columns wide and 6 rows high: both fans, a graph of the temperatures and their figures side by side](https://dokadev.github.io/anemo/demo/small.png)
+
 It also holds a fan at a speed you pick, or has it follow a
 temperature curve you draw, and hands it back to the system when you say so or when anemo
 ends. That needs root, so it asks for your password as it starts (through `sudo`); `anemo --view`
