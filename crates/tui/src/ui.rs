@@ -40,8 +40,9 @@ use crate::format;
 use crate::mode::Shown;
 use crate::theme::Theme;
 
-/// The fewest columns of the curve page: its points beside a chart that still shows a curve.
-const CURVE_COLS: u16 = 60;
+/// The fewest columns of the curve page: its points, cut before their speeds, beside a chart that
+/// still shows a curve.
+const CURVE_COLS: u16 = 44;
 /// Those of the sensors page with its header and the line for each fan, and the fewest rows of its
 /// list: two of them and what the keys do.
 const SENSORS_COLS: u16 = 56;

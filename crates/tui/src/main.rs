@@ -856,7 +856,7 @@ async fn event_loop(
             let drawn = terminal.draw(|frame| {
                 ui::render(frame, app);
                 #[cfg(feature = "demo")]
-                demo::stamp(frame.buffer_mut());
+                demo::stamp(frame.buffer_mut(), app.theme.error());
             });
             if let Err(e) = drawn {
                 break Err(e);

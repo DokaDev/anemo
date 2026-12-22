@@ -6,10 +6,11 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::buffer::Buffer;
 
 use super::super::tests::{
-    app_from, assert_hides, assert_shows, bar, down, drag, draw, draw_buffer, first_held, press,
+    app_from, assert_hides, assert_shows, bar, down, drag, draw, draw_buffer, first_held, press, up,
 };
 use super::*;
 use crate::app::{Daemons, Other, Page, ReadOnly, TOO_SMALL, UNLOCK_SAID_AFTER};
+use crate::mode::Mode;
 use crate::slider::Slides;
 use crate::theme::{Depth, Theme};
 
@@ -131,9 +132,11 @@ fn each_threshold_is_where_it_is_said_to_be() {
 fn the_other_pages_say_what_they_need_and_the_way_back() {
     let mut app = both();
     press(&mut app, KeyCode::Char('3'));
-    assert_shows(&draw(&app, 60, 14), &["Fan 0 curve", "   4    102    100%"]);
-    for (cols, rows) in [(59, 14), (60, 13), (100, 6)] {
-        assert_shows(&draw(&app, cols, rows), &["the curve page needs 60 × 14", "1 goes back"]);
+    for cols in [44, 59, 60] {
+        assert_shows(&draw(&app, cols, 14), &["Fan 0 curve", "   4    102    100%"]);
+    }
+    for (cols, rows) in [(43, 14), (44, 13), (100, 6)] {
+        assert_shows(&draw(&app, cols, rows), &["the curve page needs 44 × 14", "1 goes back"]);
     }
     press(&mut app, KeyCode::Char('2'));
     assert_shows(&draw(&app, 56, 14), &["╭ Sensors · "]);
@@ -207,7 +210,7 @@ fn tells(buffer: &Buffer) -> bool {
 }
 
 /// Both sides of every threshold, and some between.
-const WIDTHS: [u16; 21] = [1, 3, 5, 6, 8, 11, 12, 13, 17, 23, 29, 30, 43, 55, 56, 59, 60, 77, 78, 82, 200];
+const WIDTHS: [u16; 22] = [1, 3, 5, 6, 8, 11, 12, 13, 17, 23, 29, 30, 43, 44, 55, 56, 59, 60, 77, 78, 82, 200];
 const HEIGHTS: [u16; 13] = [1, 2, 3, 4, 6, 8, 11, 12, 13, 14, 16, 22, 45];
 
 #[test]
@@ -398,6 +401,51 @@ fn a_bar_dragged_as_the_pane_shrinks_sets_no_fan_any_more() {
     draw(&app, 140, 6);
     assert_eq!(app.on_mouse(drag(b.x + 20, b.y)), None);
     assert_eq!(app.thumb(FAN0), Some(2000.0), "the handle is where the fan is held");
+}
+
+#[test]
+fn a_mode_word_let_go_after_the_pane_shrank_picks_nothing() {
+    for (cols, rows, picks) in [(140, 45, true), (140, 6, false), (60, 20, false)] {
+        let mut app = both();
+        draw(&app, 140, 45);
+        let word = app.choices().into_iter().find(|c| c.slides == FAN0 && c.mode == Mode::Mac).unwrap().area;
+        app.on_mouse(down(word.x, word.y));
+        draw(&app, cols, rows);
+        assert_eq!(app.on_mouse(up(word.x, word.y)).is_some(), picks, "{cols}x{rows}");
+    }
+}
+
+#[test]
+fn every_key_of_the_help_is_reached_where_its_list_does_not_fit() {
+    let names = [
+        "quit",
+        "pick a fan",
+        "every fan Mac",
+        "add, delete, preset",
+        "curve: the other fan",
+        "first, last",
+        "held for 30s",
+    ];
+    for (cols, height) in [(78, 14), (200, 21), (80, 18), (60, 5), (200, 6)] {
+        let mut app = both();
+        press(&mut app, KeyCode::Char('?'));
+        let mut seen = draw(&app, cols, height);
+        assert_shows(&seen, &["Keys · j/k scroll", "quit"]);
+        for _ in 0..30 {
+            press(&mut app, KeyCode::Char('j'));
+            seen += &draw(&app, cols, height);
+        }
+        assert_shows(&seen, &names);
+        let last = app.help_scroll;
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!((app.help_scroll, app.selected), (last - 1, 0), "it stops at its end, {cols}x{height}");
+        press(&mut app, KeyCode::Char('?'));
+        press(&mut app, KeyCode::Char('?'));
+        assert_eq!(app.help_scroll, 0);
+    }
+    let mut app = both();
+    app.help = true;
+    assert_hides(&draw(&app, 78, 24), &["j/k scroll"]);
 }
 
 #[test]
