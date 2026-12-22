@@ -214,6 +214,8 @@ brew uninstall anemo
 rm -r ~/.config/anemo     # your own curves
 ```
 
+What stays is `/var/run/anemo/control.lock`, which anemo itself uses too and a restart clears.
+
 If anemo is gone already, the daemon's copy takes itself away:
 `sudo "/Library/Application Support/anemo/anemo" daemon uninstall`.
 
@@ -232,9 +234,11 @@ puts them to rest. The daemon notices and takes the held fan again, and the othe
 waking it may be up to about a minute before the curve is followed again, and macOS runs the fans
 until then.
 
+Uninstalling the daemon was seen too, while it held both fans: they went back to macOS, and its
+service and files were gone.
+
 Not seen there: any other model; macOS resting its fans because the Mac cooled down while one is
-held, which anemo answers in the same way; the daemon uninstalled. Those are tried against a
-simulated SMC only.
+held, which anemo answers in the same way. Those are tried against a simulated SMC only.
 
 ## Layout
 
