@@ -36,6 +36,8 @@
 //!   a few times at most. So is one whose target reads below its minimum, which anemo never writes:
 //!   it rests though its mode still reads manual. And the guard goes by the target that reads, not
 //!   by the one it wrote.
+//! - a fan that was asked for and could not be held is asked for once more after the Mac woke for
+//!   its user ([`Controller::again`]): in a dark wake the firmware does not let go of it.
 //!
 //! A fan can also follow a [`Curve`]: each sample, the hottest CPU or GPU sensor, smoothed over a
 //! few seconds (`curve::smoothed`, since that maximum jumps by degrees from second to second),
@@ -73,6 +75,8 @@ pub const RETAKE_EVERY: Duration = Duration::from_secs(5);
 /// How many retakes within [`RETAKE_WINDOW`] before anemo lets the system have the fan.
 pub const MAX_RETAKES: usize = 3;
 pub const RETAKE_WINDOW: Duration = Duration::from_secs(120);
+/// How long after the Mac woke for its user a fan it was not given in its sleep is asked for again.
+pub const AGAIN_AFTER: Duration = Duration::from_secs(30);
 /// How long before a fan that could not be taken along with another is tried again; twice that each
 /// time after, up to [`ALONG_LONGEST`]. When it is hot the guard does not wait for that.
 pub const ALONG_AGAIN: Duration = Duration::from_secs(60);
@@ -233,6 +237,8 @@ pub struct ControlStatus {
     /// `Ftst` is set, by anemo or another program, and not on its way back: the system runs no fan,
     /// and one that nobody holds stays at its minimum.
     pub unlocked: bool,
+    /// When the Mac last woke for its user, unless it slept since.
+    pub awake: Option<Instant>,
 }
 
 impl ControlStatus {
@@ -288,6 +294,8 @@ struct Slot {
     /// The recheck made it anemo's again (it would not go back): going back then starts no
     /// new recheck, so anemo cannot end up fighting a program that keeps taking the fan.
     reclaimed: bool,
+    /// While it failed: what it was asked for, when that may go better after a sleep.
+    wish: Option<Request>,
 }
 
 impl Slot {
@@ -333,6 +341,12 @@ impl Slot {
 
     /// It is not anemo's from now on, for this reason.
     fn fail(&mut self, why: ControlError, now: Instant) {
+        let may_pass = !matches!(why, ControlError::Busy | ControlError::NotPermitted | ControlError::Blind);
+        let fan = self.index;
+        self.wish = self.state.target().filter(|_| self.chosen && may_pass).map(|rpm| match self.curve.take() {
+            Some(curve) => Request::Follow { fan, curve },
+            None => Request::Hold { fan, rpm },
+        });
         // What it was held for until now says nothing of when to try again.
         (self.state, self.curve, self.last_try) = (FanControl::Failed(why), None, now);
         if why != ControlError::Busy {
@@ -388,6 +402,8 @@ pub struct Controller {
     left_last_try: Instant,
     /// [`ControlStatus::unlocked`], as last looked at.
     runs_none: bool,
+    /// [`ControlStatus::awake`].
+    awake: Option<Instant>,
 }
 
 impl Controller {
@@ -451,6 +467,7 @@ impl Controller {
                     handed_back: None,
                     written: None,
                     reclaimed: false,
+                    wish: None,
                 })
             })
             .collect();
@@ -475,6 +492,7 @@ impl Controller {
             left: Vec::new(),
             left_last_try: now,
             runs_none: false,
+            awake: None,
         }
     }
 
@@ -507,6 +525,7 @@ impl Controller {
             unlock_not_back: (self.unlocked && !self.owns_any()) || self.left.contains(&FTST),
             along: self.along(),
             unlocked: self.runs_none,
+            awake: self.awake,
         }
     }
 
@@ -778,11 +797,29 @@ impl Controller {
     }
 
     /// The Mac woke from sleep: held fans the system took back wait [`RETAKE_EVERY`] from now
-    /// before anemo takes them again, as the firmware settles.
+    /// before anemo takes them again, as the firmware settles. It may be in the dark, for its own
+    /// upkeep: that it woke for its user is for [`awake`](Self::awake) to say.
     pub fn woke(&mut self, now: Instant) {
+        self.awake = None;
         for slot in self.slots.iter_mut().filter(|s| s.state.owned()) {
             slot.last_try = now;
         }
+    }
+
+    /// The Mac woke for its user.
+    pub fn awake(&mut self, now: Instant) {
+        self.awake = Some(now);
+    }
+
+    /// What to request again now: each fan that failed while the Mac slept, or just after it, as it
+    /// was asked for, once each time the Mac wakes for its user. The caller marks them as held first,
+    /// as for any request.
+    pub fn again(&self, now: Instant) -> Vec<Request> {
+        let Some(awake) = self.awake.filter(|_| self.hottest.is_some()) else { return Vec::new() };
+        // One that failed was last tried when it did. Asked for again, that is too late for another.
+        let lost = |s: &&Slot| matches!(s.state, FanControl::Failed(_)) && s.last_try < awake + AGAIN_AFTER;
+        let waited = |s: &&Slot| now.saturating_duration_since(awake.max(s.last_try)) >= AGAIN_AFTER;
+        self.slots.iter().filter(lost).filter(waited).filter_map(|s| s.wish.clone()).collect()
     }
 
     /// Hands every fan anemo owns back to the system, and `Ftst` with them, waiting up to about

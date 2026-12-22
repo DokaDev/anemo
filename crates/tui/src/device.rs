@@ -10,8 +10,10 @@
 //!
 //! A tick it could not keep (the UI was busy, the process was stopped, the Mac slept) is
 //! skipped, never caught up with a burst, and counted as missed so the charts keep real time.
-//! `Instant` stops while the Mac sleeps, so the wall clock tells how many intervals passed, and
-//! the two clocks drifting apart tells that the Mac slept (for the controller's `woke`). While
+//! `Instant` stops while the Mac sleeps, so the wall clock tells how many intervals passed. The
+//! time since boot does not stop, and nobody sets it: running ahead, it tells that the Mac slept
+//! (for the controller's `woke`). And the kernel tells whether it is awake for its user again
+//! (`awake`), or in the dark. While
 //! anemo holds a fan, the guard reads the sensors every `GUARD_EVERY` even when the interval is
 //! longer; those readings do not reach the charts.
 
@@ -26,7 +28,8 @@ use std::time::{Duration, Instant, SystemTime};
 use anemo_core::control::{ControlStatus, Controller, GUARD_EVERY, RETRY_EVERY, Request};
 use anemo_core::fan::FanReading;
 use anemo_core::sample::{Sampler, Snapshot};
-use anemo_core::smc::SmcIo;
+use anemo_core::smc::{self, SmcIo};
+use anemo_core::system;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::TrySendError;
 
@@ -70,11 +73,12 @@ pub struct Device<S: SmcIo> {
     lease: Option<Lease>,
     /// How to take the lease, while another anemo has it.
     waiting: Option<Take<S>>,
+    power: Box<dyn FnMut() -> Power + Send>,
 }
 
 impl<S: SmcIo> Device<S> {
     pub fn new(sampler: Sampler<S>, control: Option<Controller>, lease: Option<Lease>) -> Device<S> {
-        Device { sampler, control, lease, waiting: None }
+        Device { sampler, control, lease, waiting: None, power: Box::new(Power::now) }
     }
 
     /// The same device, trying for the lease another anemo has with `take`.
@@ -99,7 +103,7 @@ impl<S: SmcIo> Device<S> {
         let mut next_guard = Instant::now() + GUARD_EVERY;
         let mut next_lock = Instant::now() + LOCK_EVERY;
         let mut last_sample_wall = SystemTime::now();
-        let mut clocks = Clocks::now();
+        let mut clocks = Clocks::new(Instant::now(), &(self.power)());
         let mut dropped = 0;
         loop {
             let owns = self.control.as_ref().is_some_and(Controller::owns_any);
@@ -147,14 +151,7 @@ impl<S: SmcIo> Device<S> {
                 let passed = wall.duration_since(last_sample_wall).unwrap_or(interval);
                 last_sample_wall = wall;
                 let intervals = (passed.as_secs_f64() / interval.as_secs_f64()).round() as usize;
-                let slept = clocks.slept(now);
-                let snapshot = self.sampler.sample(now);
-                if let Some(control) = &mut self.control {
-                    if slept {
-                        control.woke(now);
-                    }
-                    control.step(self.sampler.smc(), Some(&snapshot), now);
-                }
+                let snapshot = self.sample(&mut clocks, now);
                 let missed = intervals.saturating_sub(1) + dropped;
                 let control = self.control.as_ref().map(Controller::status);
                 match out.try_send(Message::Sample { snapshot, missed, control }) {
@@ -170,23 +167,40 @@ impl<S: SmcIo> Device<S> {
                 next_lock = Instant::now() + LOCK_EVERY;
                 continue;
             }
-            let Some(control) = &mut self.control else { continue };
-            let before = control.status();
+            let Some(before) = self.control.as_ref().map(Controller::status) else { continue };
             if guard_between && now >= next_guard {
                 next_guard = now + GUARD_EVERY;
-                let slept = clocks.slept(now);
-                let snapshot = self.sampler.sample(now);
-                if slept {
-                    control.woke(now);
-                }
-                control.step(self.sampler.smc(), Some(&snapshot), now);
-            } else if busy {
+                self.sample(&mut clocks, now);
+            } else if busy && let Some(control) = &mut self.control {
                 control.step(self.sampler.smc(), None, now);
             }
-            if control.status() != before {
-                let _ = out.try_send(Message::Control(control.status()));
+            if let Some(status) = self.control.as_ref().map(Controller::status).filter(|status| *status != before) {
+                let _ = out.try_send(Message::Control(status));
             }
         }
+    }
+
+    /// Reads the sensors and moves control along with that, and with whether the Mac slept.
+    fn sample(&mut self, clocks: &mut Clocks, now: Instant) -> Snapshot {
+        let (woke, awake) = clocks.look(now, &(self.power)());
+        let snapshot = self.sampler.sample(now);
+        let Some(control) = &mut self.control else { return snapshot };
+        if woke {
+            control.woke(now);
+        }
+        if awake {
+            control.awake(now);
+        }
+        control.step(self.sampler.smc(), Some(&snapshot), now);
+        for request in control.again(now) {
+            // One that cannot be marked stays as it is: not held.
+            if self.mark_for(&request).is_ok()
+                && let Some(control) = &mut self.control
+            {
+                control.request(self.sampler.smc(), request, now);
+            }
+        }
+        snapshot
     }
 
     /// Tries for the lease another anemo has, and with it takes up control: the lease, a killed
@@ -256,32 +270,52 @@ impl<S: SmcIo> Device<S> {
     }
 }
 
-/// Both clocks at the last reading. `Instant` stops while the Mac sleeps and the wall clock does
-/// not, so the wall clock running ahead means the Mac slept in between; a thread that was merely
-/// late moves both.
+/// What tells whether the Mac slept.
+#[derive(Clone, Copy)]
+struct Power {
+    /// The time since it started, its sleep included.
+    up: Duration,
+    /// It is awake only for its own upkeep.
+    dark: bool,
+}
+
+impl Power {
+    fn now() -> Power {
+        // When the kernel does not say, a wake counts as one for the user.
+        Power { up: system::since_boot(), dark: smc::dark_wake().unwrap_or(false) }
+    }
+}
+
+/// Both clocks at the last reading. `Instant` stops while the Mac sleeps and the time since it
+/// started does not, so that running ahead means the Mac slept in between; a thread that was merely
+/// late moves both, and a wall clock that is set moves neither.
 struct Clocks {
     mono: Instant,
-    wall: SystemTime,
+    up: Duration,
+    /// It slept, or was in the dark, and has not been awake for its user since. One may lead to the
+    /// other with no sleep between.
+    down: bool,
 }
 
 impl Clocks {
-    fn now() -> Clocks {
-        Clocks { mono: Instant::now(), wall: SystemTime::now() }
+    fn new(now: Instant, power: &Power) -> Clocks {
+        Clocks { mono: now, up: power.up, down: power.dark }
     }
 
-    /// Whether the Mac slept since the last call.
-    fn slept(&mut self, now: Instant) -> bool {
-        let wall = SystemTime::now();
-        let mono_passed = now.saturating_duration_since(self.mono);
-        let wall_passed = wall.duration_since(self.wall).unwrap_or(mono_passed);
-        *self = Clocks { mono: now, wall };
-        slept_between(mono_passed, wall_passed)
+    /// Whether the Mac slept, or went dark, since the last call; and whether it is awake for its
+    /// user since.
+    fn look(&mut self, now: Instant, power: &Power) -> (bool, bool) {
+        let slept = slept_between(now.saturating_duration_since(self.mono), power.up.saturating_sub(self.up));
+        let woke = slept || (power.dark && !self.down);
+        let awake = (self.down || woke) && !power.dark;
+        *self = Clocks { mono: now, up: power.up, down: power.dark };
+        (woke, awake)
     }
 }
 
-/// Whether the wall clock ran more than [`GUARD_EVERY`] ahead of the monotonic one.
-fn slept_between(mono: Duration, wall: Duration) -> bool {
-    wall.saturating_sub(mono) > GUARD_EVERY
+/// Whether the time since the start ran more than [`GUARD_EVERY`] ahead of the monotonic clock.
+fn slept_between(mono: Duration, up: Duration) -> bool {
+    up.saturating_sub(mono) > GUARD_EVERY
 }
 
 impl<S: SmcIo> Drop for Device<S> {

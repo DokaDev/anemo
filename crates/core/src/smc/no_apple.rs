@@ -33,3 +33,8 @@ impl SmcIo for AppleSmc {
         match *self {}
     }
 }
+
+/// It does not say: a wake counts as one for the user.
+pub fn dark_wake() -> Option<bool> {
+    None
+}

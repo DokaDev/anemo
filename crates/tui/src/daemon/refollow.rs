@@ -2,7 +2,9 @@
 //!
 //! In the terminal a fan that could not be held waits for the user. The daemon has none, so it
 //! asks again by itself, later each time, so a fan never goes back and forth. It knows no clock:
-//! it is given one, which stands still while the Mac sleeps and does not jump.
+//! it is given one, which stands still while the Mac sleeps and does not jump. In a dark wake the
+//! firmware keeps its fans, so the waits get long in a night: they start anew once the Mac wakes for
+//! its user, and only then. The controller asks once by itself before (`Controller::again`).
 
 #[cfg(test)]
 mod tests;
@@ -42,6 +44,8 @@ pub struct Refollow {
     sees_since: Option<Instant>,
     /// None did, and none has read for [`SEES_FOR`] since.
     was_blind: bool,
+    /// When the Mac last woke for its user.
+    awake: Option<Instant>,
 }
 
 impl Refollow {
@@ -58,7 +62,7 @@ impl Refollow {
                 asked: None,
             })
             .collect();
-        Refollow { fans, sees_since: None, was_blind: false }
+        Refollow { fans, sees_since: None, was_blind: false, awake: None }
     }
 
     /// What to ask for now, going by a reading and the state of control with it.
@@ -71,6 +75,16 @@ impl Refollow {
             self.was_blind &= now.saturating_duration_since(since) < SEES_FOR;
         }
         let blind = self.was_blind;
+        if status.awake.is_some() && status.awake != self.awake {
+            self.awake = status.awake;
+            for fan in &mut self.fans {
+                fan.wait = FIRST;
+                // Another program's stays left alone for as long as it was to be.
+                if matches!(status.fan(fan.index), Some(FanControl::Failed(e)) if e != ControlError::Busy) {
+                    fan.next = None;
+                }
+            }
+        }
         let manual = |index| snapshot.fans.iter().any(|f| f.index == index && f.mode == Some(FanMode::Manual));
         let due = |fan: &mut Fan| {
             // Held along with another, it goes on by itself once that one is asked for no more.

@@ -12,7 +12,7 @@ mod tests;
 
 use std::fmt;
 
-pub use apple::AppleSmc;
+pub use apple::{AppleSmc, dark_wake};
 
 /// A four-byte SMC key such as `F0Ac`, or a type code such as `flt `.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

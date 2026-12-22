@@ -940,6 +940,119 @@ fn after_a_wake_a_retake_waits() {
     assert_eq!(r.smc.u8_of("F0Md"), Some(1));
 }
 
+/// Both fans held, fan 1 on a curve, which the Mac took in its sleep and does not give back in a dark
+/// wake: both have failed by 30 s.
+fn lost_in_the_dark() -> Rig {
+    let smc = smc_at(60.0);
+    smc.lock_manual(0);
+    let mut r = rig(smc);
+    r.request(hold(0, 2500.0), 0);
+    r.request(Request::Follow { fan: 1, curve: Preset::Balanced.curve() }, 0);
+    r.step(100);
+    assert!(matches!([r.fan(0), r.fan(1)], [FanControl::Held { .. }, FanControl::Following { .. }]));
+    r.smc.set_u8("Ftst", 0);
+    ["F0Md", "F1Md"].iter().for_each(|key| r.smc.set_u8(key, 0));
+    r.smc.lock_manual(u32::MAX);
+    let woke = r.at(1000);
+    r.control.woke(woke);
+    r.ticks(1, 30);
+    assert_eq!([r.fan(0), r.fan(1)], [FanControl::Failed(ControlError::Timeout); 2]);
+    assert_eq!(r.smc.u8_of("Ftst"), Some(0));
+    r
+}
+
+impl Rig {
+    /// A tick each second, `from` to `to`, with what it asks for again carried out. The seconds at
+    /// which there was any.
+    fn ticks(&mut self, from: u64, to: u64) -> Vec<u64> {
+        let mut asked = Vec::new();
+        for s in from..=to {
+            self.tick(s * 1000);
+            let again = self.control.again(self.at(s * 1000));
+            if !again.is_empty() {
+                asked.push(s);
+            }
+            for request in again {
+                self.request(request, s * 1000);
+            }
+        }
+        asked
+    }
+
+    fn wakes_for_its_user(&mut self, s: u64) {
+        let now = self.at(s * 1000);
+        self.control.awake(now);
+    }
+}
+
+#[test]
+fn a_fan_lost_in_the_dark_is_asked_for_again_as_it_was_once_the_mac_wakes_for_its_user() {
+    let mut r = lost_in_the_dark();
+    assert!(r.ticks(31, 3600).is_empty(), "not in the dark");
+    r.smc.lock_manual(0);
+    r.wakes_for_its_user(3600);
+    assert_eq!(r.ticks(3601, 3700), [3630]);
+    assert_eq!(r.fan(0), held(2500.0));
+    assert!(matches!(r.fan(1), FanControl::Following { .. }), "{:?}", r.fan(1));
+}
+
+#[test]
+fn it_is_asked_for_once_each_time_the_mac_wakes_for_its_user() {
+    let mut r = lost_in_the_dark();
+    r.wakes_for_its_user(100);
+    assert_eq!(r.ticks(101, 4000), [130], "refused again, it is left at that");
+    assert_eq!((r.fan(0), r.smc.u8_of("Ftst")), (FanControl::Failed(ControlError::Timeout), Some(0)));
+    r.wakes_for_its_user(4000);
+    assert_eq!(r.ticks(4001, 4020), [0; 0]);
+    // Asleep again before it was due.
+    let woke = r.at(4_020_000);
+    r.control.woke(woke);
+    assert!(r.ticks(4021, 5000).is_empty());
+    r.wakes_for_its_user(5000);
+    assert_eq!(r.ticks(5001, 5100), [5030]);
+}
+
+#[test]
+fn while_no_temperature_reads_after_a_wake_it_waits_until_one_does() {
+    let mut r = lost_in_the_dark();
+    r.smc.lock_manual(0);
+    GUARDED_KEYS.iter().for_each(|key| r.smc.set_flt(key, -3.1));
+    r.wakes_for_its_user(50);
+    assert!(r.ticks(51, 100).is_empty());
+    GUARDED_KEYS.iter().for_each(|key| r.smc.set_flt(key, 60.0));
+    assert_eq!(r.ticks(101, 110), [101]);
+    assert_eq!(r.fan(0), held(2500.0));
+}
+
+#[test]
+fn a_fan_given_back_or_held_elsewhere_is_not_asked_for_again() {
+    let mut r = lost_in_the_dark();
+    r.smc.lock_manual(0);
+    r.request(Request::Release { fan: 0 }, 40_000);
+    // Another program has fan 1 since.
+    r.smc.set_u8("F1Md", 1);
+    r.smc.set_flt("F1Tg", 3000.0);
+    let written = r.written().len();
+    r.wakes_for_its_user(50);
+    r.ticks(51, 200);
+    assert_eq!((r.fan(0), r.fan(1)), (FanControl::System, FanControl::Failed(ControlError::Busy)));
+    assert_eq!(r.written().len(), written);
+}
+
+#[test]
+fn a_failure_long_after_the_mac_woke_waits_for_the_user() {
+    let mut r = lost_in_the_dark();
+    r.smc.lock_manual(0);
+    r.wakes_for_its_user(50);
+    r.ticks(51, 200);
+    assert_eq!(r.fan(0), held(2500.0));
+    r.smc.set_u8("Ftst", 0);
+    ["F0Md", "F1Md"].iter().for_each(|key| r.smc.set_u8(key, 0));
+    r.smc.lock_manual(u32::MAX);
+    assert!(r.ticks(201, 2000).is_empty());
+    assert_eq!(r.fan(0), FanControl::Failed(ControlError::Timeout));
+}
+
 #[test]
 fn a_retake_unlocks_again_when_the_unlock_was_lost() {
     let smc = FakeSmc::m3_pro();
