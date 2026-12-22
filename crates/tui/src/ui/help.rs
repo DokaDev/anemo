@@ -3,7 +3,7 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph, Wrap};
 
 use anemo_core::sample::STALE_AFTER;
 
@@ -43,13 +43,21 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) -> Rect {
     lines.push(Line::raw(""));
     lines.push(Line::styled(stale_note(), theme.dim()));
     lines.push(Line::styled(if app.daemon { DAEMON_NOTE } else { RESTORE_NOTE }, theme.dim()));
-    let width = 60.min(area.width);
-    let height = (lines.len() as u16 + 2).min(area.height);
+    let (width, height) = (60, lines.len() as u16 + 2);
+    if area.width < width || area.height < height {
+        frame.render_widget(Clear, area);
+        frame.render_widget(Paragraph::new(BRIEF).style(theme.text()).wrap(Wrap { trim: true }), area);
+        return area;
+    }
     let popup = Rect { x: area.x + (area.width - width) / 2, y: area.y + (area.height - height) / 2, width, height };
     frame.render_widget(Clear, popup);
     frame.render_widget(Paragraph::new(lines).block(panel(theme, format!("{}Keys", app.icons.keys()))), popup);
     popup
 }
+
+/// The keys, for a pane that has no room for the list, the way back first.
+const BRIEF: &str = "? back · q quit · 1 2 3 pages · j k fan · space Mac Fixed Curve · + - rpm · x max · a Mac · \
+                     A all Mac · c curve · w graph";
 
 /// What to do when anemo could not hand a fan back.
 pub(crate) const RESTORE_NOTE: &str = " killed while holding a fan? anemo --restore";

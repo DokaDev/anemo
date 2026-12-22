@@ -1,0 +1,452 @@
+use std::time::{Duration, Instant};
+
+use anemo_core::control::{ControlError, ControlStatus, FanControl, Guard, Request};
+use anemo_core::smc::fake::FakeSmc;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::buffer::Buffer;
+
+use super::super::tests::{
+    app_from, assert_hides, assert_shows, bar, down, drag, draw, draw_buffer, first_held, press,
+};
+use super::*;
+use crate::app::{Daemons, Other, Page, ReadOnly, TOO_SMALL, UNLOCK_SAID_AFTER};
+use crate::slider::Slides;
+use crate::theme::{Depth, Theme};
+
+const HELD: FanControl = FanControl::Held { target: 2000.0 };
+const ALONG: FanControl = FanControl::Following { target: 1500.0 };
+const FAN0: Slides = Slides::Fan { position: 0, index: 0 };
+
+/// Both fans held, the second along with the first, turning.
+fn both() -> App {
+    let mut app = first_held(HELD, ALONG);
+    app.advance_spin(Instant::now());
+    app
+}
+
+fn rows(screen: &str) -> Vec<&str> {
+    screen.lines().map(str::trim_end).collect()
+}
+
+/// Whether the fans are drawn large: a graph of one reading and the one-cell drawings have few dots.
+fn is_drawn(screen: &str) -> bool {
+    screen.chars().filter(|c| ('\u{2801}'..='\u{28FF}').contains(c)).count() > 20
+}
+
+#[test]
+fn six_rows_as_wide_as_a_screen_show_everything_side_by_side() {
+    let screen = draw(&both(), 200, 6);
+    assert!(is_drawn(&screen), "{screen}");
+    assert_shows(&screen, &["▸Fan 0", "Fan 1", "1,349 rpm", "1,495 rpm", "→ 2,000", "with fan 0", "100°│", "-5m"]);
+    assert_shows(&screen, &["CPU · P cores   87.8°  avg 82.5°     3/3", "Other           47.6°  at TaLP"]);
+    assert_hides(&screen, &["╭", "Overview", "rpm  ●"]);
+}
+
+#[test]
+fn a_narrow_and_tall_pane_has_the_fans_turning_with_their_speeds_below() {
+    let screen = draw(&both(), 30, 16);
+    assert!(is_drawn(&screen), "{screen}");
+    let lines = rows(&screen);
+    assert_eq!(lines[7], "  ▸1,349 rpm      1,495 rpm", "{screen}");
+    assert!(lines[8].contains("Fixed") && lines[8].contains("Curve"), "{screen}");
+    assert!(lines[10].contains("CPU · P cores   87.8°"), "{screen}");
+    // Narrower still, one below the other, for as large as they get.
+    let screen = draw(&both(), 14, 20);
+    let speeds: Vec<usize> =
+        rows(&screen).iter().enumerate().filter(|(_, l)| l.contains("rpm")).map(|(y, _)| y).collect();
+    assert_eq!(speeds, [6, 14], "{screen}");
+}
+
+#[test]
+fn each_size_shows_what_there_is_room_for() {
+    let line = "▸⣷ Fan 0  1,349 rpm  Fixed";
+    for (cols, height, wanted) in [
+        (30, 3, vec![line, " ⣷ Fan 1  1,495 rpm  Curve", "● CPU · P cores   87.8°   3/3"]),
+        (43, 2, vec!["▸⣷ Fan 0  1,349 rpm  Fixed", " ⣷ Fan 1  1,495 rpm  Curve  · with fan 0"]),
+        (28, 2, vec![line, " ⣷ Fan 1  1,495 rpm  Curve"]),
+        (19, 2, vec!["▸⣷ Fan 0  1,349 rpm", " ⣷ Fan 1  1,495 rpm"]),
+        (12, 2, vec!["▸⣷ 1,349 rpm", " ⣷ 1,495 rpm"]),
+        (11, 2, vec!["⣷ 1,349", "⣷ 1,495"]),
+        (6, 2, vec!["⣷1,349", "⣷1,495"]),
+        (5, 2, vec!["1,349", "1,495"]),
+        (9, 1, vec!["1.3k 1.5k"]),
+        (12, 1, vec!["1,349  1,495"]),
+        (16, 1, vec!["⣷ 1,349  ⣷ 1,495"]),
+        (24, 1, vec!["⣷ 1,349 rpm  ⣷ 1,495 rpm"]),
+        (40, 1, vec!["⣷ Fan 0 1,349 rpm  ⣷ Fan 1 1,495 rpm"]),
+        (60, 1, vec!["⣷ Fan 0 1,349 rpm Fixed   ⣷ Fan 1 1,495 rpm Curve"]),
+        (68, 1, vec!["⣷ Fan 0 1,349 rpm Fixed   ⣷ Fan 1 1,495 rpm Curve   CPU P 87.8°"]),
+    ] {
+        assert_eq!(rows(&draw(&both(), cols, height)), wanted, "{cols}x{height}");
+    }
+    let two = draw(&both(), 60, 2);
+    assert_eq!(rows(&two)[1], "CPU P 87.8°  CPU E 71.6°  GPU 63.2°  SSD 38.0°", "the second row, {two}");
+}
+
+/// Which layout a pane of this size has, by what only that one shows.
+fn kind(app: &App, cols: u16, height: u16) -> &'static str {
+    let screen = draw(app, cols, height);
+    let graph = screen.contains("°│") || screen.contains("° │");
+    match () {
+        _ if screen.contains("╭") => "full",
+        _ if graph && is_drawn(&screen) => "drawn beside a graph",
+        _ if graph => "beside a graph",
+        _ if is_drawn(&screen) => "drawn",
+        _ if rows(&screen)[0].contains("rpm") && rows(&screen)[0].contains('●') => "beside",
+        _ if rows(&screen)[0].starts_with('▸') => "lines",
+        _ if rows(&screen)[0].matches("1,").count() == 2 => "one line",
+        _ => "speeds",
+    }
+}
+
+#[test]
+fn each_threshold_is_where_it_is_said_to_be() {
+    let app = both();
+    for ((cols, height), here, (less_cols, less_height), before) in [
+        ((78, 14), "full", (77, 14), "drawn"),
+        ((78, 14), "full", (78, 13), "drawn beside a graph"),
+        ((78, 8), "drawn beside a graph", (78, 7), "beside a graph"),
+        ((78, 6), "beside a graph", (77, 6), "drawn"),
+        // Without a graph there is room for the drawings a little below that.
+        ((74, 6), "drawn", (73, 6), "beside"),
+        ((56, 6), "beside", (55, 6), "lines"),
+        ((56, 14), "drawn", (56, 13), "beside"),
+        ((55, 12), "drawn", (55, 11), "lines"),
+        ((56, 3), "beside", (56, 2), "one line"),
+        ((30, 2), "lines", (30, 1), "one line"),
+        ((12, 2), "lines", (11, 2), "speeds"),
+        ((12, 12), "drawn", (11, 12), "speeds"),
+        // Room for the fans' drawings with their words beside them.
+        ((96, 6), "drawn beside a graph", (95, 6), "beside a graph"),
+        ((96, 4), "drawn beside a graph", (95, 4), "beside a graph"),
+        ((200, 4), "drawn beside a graph", (200, 3), "beside a graph"),
+    ] {
+        assert_eq!(kind(&app, cols, height), here, "{cols}x{height}\n{}", draw(&app, cols, height));
+        let less = draw(&app, less_cols, less_height);
+        assert_eq!(kind(&app, less_cols, less_height), before, "{less_cols}x{less_height}\n{less}");
+    }
+}
+
+#[test]
+fn the_other_pages_say_what_they_need_and_the_way_back() {
+    let mut app = both();
+    press(&mut app, KeyCode::Char('3'));
+    assert_shows(&draw(&app, 60, 14), &["Fan 0 curve", "   4    102    100%"]);
+    for (cols, rows) in [(59, 14), (60, 13), (100, 6)] {
+        assert_shows(&draw(&app, cols, rows), &["the curve page needs 60 × 14", "1 goes back"]);
+    }
+    press(&mut app, KeyCode::Char('2'));
+    assert_shows(&draw(&app, 56, 14), &["╭ Sensors · "]);
+    assert_shows(&draw(&app, 56, 16), &["╭ Sensors · ", "⣷ Fan 0"]);
+    for (cols, rows) in [(55, 14), (56, 13), (200, 6), (13, 3)] {
+        let screen = draw(&app, cols, rows);
+        assert!(!screen.contains('╭') && screen.contains("CPU"), "{cols}x{rows}\n{screen}");
+    }
+    assert_shows(&draw(&app, 60, 6), &["Tp0c ▇  87.8°", "j/k scroll · 1 goes back"]);
+    assert_shows(&draw(&app, 40, 2), &["13 × 3 · 1 back"]);
+    // The list scrolls as on the full page, to its end.
+    press(&mut app, KeyCode::Char('G'));
+    assert_shows(&draw(&app, 60, 6), &["TaLP"]);
+}
+
+/// One of everything that can be wrong, each with what a line says of it.
+fn troubles() -> Vec<(&'static str, App)> {
+    let held = |status: ControlStatus| {
+        let mut app = first_held(HELD, ALONG);
+        app.set_control(Ok(status), false);
+        app
+    };
+    let status =
+        |fan0, fan1| ControlStatus { fans: vec![(0, fan0), (1, fan1)], unlocked: true, ..ControlStatus::default() };
+    let view = |other: Option<Other>, manual: bool, unlocked: bool| {
+        let smc = FakeSmc::m3_pro();
+        smc.set_u8("F1Md", u8::from(manual));
+        smc.set_u8("Ftst", u8::from(unlocked));
+        let mut app = app_from(smc, &[Duration::ZERO]);
+        app.other_anemo = other;
+        app
+    };
+    let daemon = |follows: &[u8], stuck: &[u8], hot| {
+        Some(Other::Daemon(Daemons { follows: follows.into(), stuck: stuck.into(), hot }))
+    };
+    let refused = FanControl::Failed(ControlError::Timeout);
+    let mut lingers = held(ControlStatus { unlock_not_back: true, ..status(FanControl::System, FanControl::System) });
+    lingers.watch_unlock(Instant::now());
+    lingers.watch_unlock(Instant::now() + UNLOCK_SAID_AFTER);
+    let mut troubles = vec![
+        ("not back", first_held(HELD, FanControl::NotBack)),
+        ("refused", first_held(HELD, refused)),
+        ("nobody's", first_held(HELD, FanControl::System)),
+        ("the unlock stays", lingers),
+        ("hot", held(ControlStatus { guard: Some(Guard::Hot(96.5)), ..status(HELD, HELD) })),
+        ("blind", held(ControlStatus { guard: Some(Guard::Blind), ..status(HELD, HELD) })),
+        ("another app's", view(Some(Other::Nobody), true, false)),
+        ("nobody's, in a view", view(None, false, true)),
+        ("the daemon's, not back", view(daemon(&[], &[1], false), true, false)),
+        ("the daemon's, hot", view(daemon(&[1], &[], true), true, false)),
+    ];
+    // Refused where no unlock was needed: that fan is the Mac's.
+    let mut own = first_held(HELD, refused);
+    own.set_control(Ok(ControlStatus { unlocked: false, ..status(HELD, refused) }), false);
+    troubles.push(("refused, and the Mac's", own));
+    for (_, app) in &mut troubles {
+        app.advance_spin(Instant::now());
+    }
+    troubles
+}
+
+/// Whether `screen` has anything in the colour of what is wrong, or says so of a fan in the full
+/// view's words.
+fn tells(buffer: &Buffer) -> bool {
+    let theme = Theme::new(Depth::TrueColor);
+    let red = theme.error().fg;
+    let cells = buffer.content.iter();
+    let coloured = cells.clone().any(|c| Some(c.fg) == red && c.symbol() != " ");
+    let words: String = cells.map(|c| c.symbol()).collect();
+    coloured || ["held elsewhere", "at its minimum", "at minimum"].iter().any(|w| words.contains(w))
+}
+
+/// Both sides of every threshold, and some between.
+const WIDTHS: [u16; 21] = [1, 3, 5, 6, 8, 11, 12, 13, 17, 23, 29, 30, 43, 55, 56, 59, 60, 77, 78, 82, 200];
+const HEIGHTS: [u16; 13] = [1, 2, 3, 4, 6, 8, 11, 12, 13, 14, 16, 22, 45];
+
+#[test]
+fn nothing_that_is_wrong_is_silent_at_any_size_on_any_page() {
+    let mut untold = Vec::new();
+    let (plain, nerd) = (crate::icons::Icons::NONE, crate::icons::Icons::NERD);
+    // A notice, such as that of a key pressed there, and the help take its place nowhere.
+    for (icons, notice, help) in
+        [(plain, None, false), (nerd, None, false), (plain, Some(TOO_SMALL), false), (plain, None, true)]
+    {
+        for (what, mut app) in troubles() {
+            (app.icons, app.notice, app.help) = (icons, notice.map(str::to_owned), help);
+            for page in Page::ALL {
+                app.page = page;
+                for (cols, rows) in WIDTHS.iter().flat_map(|w| HEIGHTS.map(|h| (*w, h))) {
+                    if !tells(&draw_buffer(&app, cols, rows)) {
+                        untold.push(format!("{what}, {page:?}, {cols}x{rows}, notice {notice:?}, help {help}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(untold.is_empty(), "{} untold, such as {:#?}", untold.len(), &untold[..untold.len().min(30)]);
+}
+
+#[test]
+fn what_is_as_it_should_be_does_not_look_wrong_at_any_size() {
+    let daemons = |hot| Some(Other::Daemon(Daemons { follows: vec![0, 1], hot, ..Daemons::default() }));
+    let smc = FakeSmc::m3_pro();
+    for key in ["F0Md", "F1Md", "Ftst"] {
+        smc.set_u8(key, 1);
+    }
+    let mut beside_the_daemon = app_from(smc, &[Duration::ZERO]);
+    beside_the_daemon.other_anemo = daemons(false);
+    for (what, mut app) in [("held", both()), ("beside the daemon", beside_the_daemon)] {
+        app.advance_spin(Instant::now());
+        for page in Page::ALL {
+            app.page = page;
+            for (cols, rows) in WIDTHS.iter().flat_map(|w| HEIGHTS.map(|h| (*w, h))) {
+                let buffer = draw_buffer(&app, cols, rows);
+                assert!(!tells(&buffer), "{what}, {page:?}, {cols}x{rows}\n{}", draw(&app, cols, rows));
+            }
+        }
+        app.page = Page::Overview;
+        let line = draw(&app, 60, 1);
+        assert!(line.contains("Curve"), "{what}: {line}");
+    }
+}
+
+#[test]
+fn what_is_wrong_is_said_in_words_where_there_is_a_row_for_them() {
+    let refused = first_held(HELD, FanControl::Failed(ControlError::Timeout));
+    for (cols, height, words) in [
+        (200, 6, "fan 1 not held: the firmware kept it"),
+        (60, 4, "fan 1 not held: the firmware kept it"),
+        (30, 16, "fan 1 not held"),
+        (30, 3, "fan 1 not held"),
+        (12, 3, "not held"),
+        (8, 3, "not held"),
+        (40, 1, "fan 1 not held"),
+        (80, 1, "fan 1 not held"),
+    ] {
+        let screen = draw(&refused, cols, height);
+        assert!(rows(&screen).last().unwrap().ends_with(words), "{cols}x{height}\n{screen}");
+    }
+    // With no room for words the fan has the mark, in place of its small drawing.
+    for (cols, height, line) in [(12, 2, " ! 1,495 rpm"), (11, 2, "! 1,495"), (19, 2, " ! Fan 1  1,495 rpm")] {
+        assert_eq!(rows(&draw(&refused, cols, height))[1], line, "{cols}x{height}");
+    }
+    assert_eq!(rows(&draw(&refused, 13, 1)), ["1,349  !1,495"]);
+}
+
+#[test]
+fn what_is_wrong_with_no_one_fan_is_said_even_in_as_many_rows_as_fans() {
+    let (_, hot) = troubles().into_iter().find(|(what, _)| *what == "hot").unwrap();
+    assert_eq!(rows(&draw(&hot, 30, 2)), ["⣷ 1,349 rpm  ⣷ 1,495 rpm", "too hot"]);
+    // Alone in a row the mark goes before the fans, and each small drawing turns where it is.
+    assert_eq!(rows(&draw(&hot, 17, 1)), ["!⣷ 1,349  ⣷ 1,495"]);
+    assert_eq!(hot.spinners(), [(0, Position::new(1, 0)), (1, Position::new(10, 0))]);
+}
+
+#[test]
+fn no_speed_is_cut_to_another_number() {
+    let refused = FanControl::Failed(ControlError::Timeout);
+    let both_wrong = first_held(refused, refused);
+    assert_eq!(rows(&draw(&both_wrong, 13, 1)), ["!1,349 !1,495"]);
+    assert_eq!(rows(&draw(&both_wrong, 12, 1)), ["1.3k 1.5k"]);
+    assert_eq!(rows(&draw(&both(), 4, 2)), ["1.3k", "1.5k"]);
+}
+
+#[test]
+fn the_help_leaves_what_is_wrong_in_view_and_the_way_back() {
+    let mut app = first_held(HELD, FanControl::NotBack);
+    app.help = true;
+    for (cols, height) in [(200, 50), (200, 6), (30, 3)] {
+        let screen = draw(&app, cols, height);
+        assert!(rows(&screen).last().unwrap().contains("fan 1"), "{cols}x{height}\n{screen}");
+    }
+    assert_shows(&draw(&app, 30, 3), &["? back", "fan 1 NOT BACK"]);
+    let line = draw(&app, 40, 1);
+    assert!(line.starts_with("? back") && line.trim_end().ends_with('!'), "{line}");
+}
+
+#[test]
+fn the_temperatures_there_is_no_room_for_are_the_coolest() {
+    let smc = FakeSmc::m3_pro();
+    for key in ["Tg0U", "Tg0V"] {
+        smc.set_flt(key, 99.0);
+    }
+    let app = app_from(smc, &[Duration::ZERO]);
+    let screen = draw(&app, 60, 3);
+    let order = ["GPU             99.0°", "CPU · P cores   87.8°", "CPU · E cores   71.6°"];
+    for (row, words) in rows(&screen).iter().zip(order) {
+        assert!(row.contains(words), "{screen}");
+    }
+    assert!(rows(&draw(&app, 80, 1))[0].contains("GPU 99.0°"));
+    // The full page too, when it is low; with room for all they keep their places.
+    let full = draw(&app, 80, 15);
+    assert!(full.find("GPU  ").unwrap() < full.find("CPU · P cores").unwrap(), "{full}");
+    let full = draw(&app, 80, 24);
+    assert!(full.find("CPU · P cores").unwrap() < full.find("GPU  ").unwrap(), "{full}");
+}
+
+#[test]
+fn a_pane_resized_back_and_forth_is_drawn_as_if_it_were_new() {
+    let sizes = [(200, 50), (200, 6), (40, 1), (30, 16), (80, 24), (11, 3), (60, 4), (78, 14), (77, 14), (200, 50)];
+    let mut app = both();
+    app.on_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    for (cols, rows) in sizes.into_iter().chain(sizes.into_iter().rev()) {
+        let mut anew = both();
+        anew.on_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(draw_buffer(&app, cols, rows), draw_buffer(&anew, cols, rows), "{cols}x{rows}");
+        let full = is_full(Rect::new(0, 0, cols, rows));
+        assert_eq!((app.sliders().is_empty(), app.choices().is_empty()), (!full, !full), "{cols}x{rows}");
+        assert_eq!((app.page, app.selected), (Page::Overview, 1));
+    }
+}
+
+#[test]
+fn a_key_sets_a_fan_only_where_that_fan_is_seen_to_be_picked() {
+    let key = |app: &mut App, code| app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+    for (cols, rows) in [(200, 50), (200, 6), (60, 4), (30, 16), (30, 2), (12, 2)] {
+        let mut app = both();
+        assert!(draw(&app, cols, rows).contains('▸'), "{cols}x{rows}");
+        let max = Some(Request::Hold { fan: 0, rpm: 5349.0 });
+        assert_eq!(key(&mut app, KeyCode::Char('x')), max, "{cols}x{rows}");
+    }
+    for (cols, rows) in [(200, 1), (60, 2), (40, 1), (11, 3), (5, 1)] {
+        for code in [KeyCode::Char('x'), KeyCode::Char('A'), KeyCode::Char(' '), KeyCode::Char('+'), KeyCode::Down] {
+            let mut app = both();
+            assert!(!draw(&app, cols, rows).contains('▸'), "{cols}x{rows}");
+            assert_eq!(key(&mut app, code), None, "{code:?} at {cols}x{rows}");
+            assert_eq!((app.notice.as_deref(), app.selected), (Some(TOO_SMALL), 0));
+        }
+    }
+    // It says so where there is room, until the next key; the others go on working.
+    let mut app = both();
+    draw(&app, 40, 1);
+    key(&mut app, KeyCode::Char('x'));
+    assert_shows(&draw(&app, 40, 1), &["⣷ 1,349  ⣷ 1,495", TOO_SMALL]);
+    key(&mut app, KeyCode::Char('w'));
+    assert_hides(&draw(&app, 40, 1), &[TOO_SMALL]);
+    assert_eq!(app.window(), Duration::from_secs(600));
+    key(&mut app, KeyCode::Char('?'));
+    assert_shows(&draw(&app, 40, 1), &["? back · q quit"]);
+    key(&mut app, KeyCode::Char('?'));
+    // Nor does a curve that is not to be seen change.
+    key(&mut app, KeyCode::Char('3'));
+    let before = app.curves.clone();
+    draw(&app, 40, 6);
+    for code in [KeyCode::Char('p'), KeyCode::Char('k'), KeyCode::Enter, KeyCode::Char('a')] {
+        assert_eq!(key(&mut app, code), None);
+    }
+    assert_eq!(app.curves, before);
+    key(&mut app, KeyCode::Char('1'));
+    assert_eq!(app.page, Page::Overview);
+    key(&mut app, KeyCode::Char('q'));
+    assert!(app.quit);
+}
+
+#[test]
+fn a_bar_dragged_as_the_pane_shrinks_sets_no_fan_any_more() {
+    let mut app = both();
+    draw(&app, 140, 45);
+    let b = bar(&app, FAN0);
+    app.on_mouse(down(b.x + 2, b.y));
+    assert!(app.on_mouse(drag(b.x + 9, b.y)).is_some());
+    draw(&app, 140, 6);
+    assert_eq!(app.on_mouse(drag(b.x + 20, b.y)), None);
+    assert_eq!(app.thumb(FAN0), Some(2000.0), "the handle is where the fan is held");
+}
+
+#[test]
+fn a_small_drawing_asks_for_a_frame_only_when_its_shape_changes() {
+    for (cols, rows) in [(60, 4), (40, 1), (11, 2)] {
+        let mut app = both();
+        let mut now = Instant::now();
+        app.advance_spin(now);
+        draw(&app, cols, rows);
+        assert_eq!(app.spinners().len(), 2, "{cols}x{rows}");
+        let (mut frames, mut shapes) = (0, vec![app.spin.shape(0)]);
+        // Ten seconds of ticks, each drawn only when it shows something new.
+        for _ in 0..143 {
+            now += Duration::from_millis(70);
+            app.advance_spin(now);
+            if app.spins_anew() {
+                frames += 1;
+                draw(&app, cols, rows);
+            }
+            if shapes.last() != Some(&app.spin.shape(0)) {
+                shapes.push(app.spin.shape(0));
+            }
+        }
+        // At 0.2 turns a second each fan shows 16 shapes in that time.
+        assert!((16..=36).contains(&frames), "{frames} frames of 143 at {cols}x{rows}");
+        assert!(shapes.windows(2).all(|s| s[1] == (s[0] + 1) % 8), "none is skipped: {shapes:?}");
+    }
+    // A large one shows every step, and fans at rest none.
+    let mut app = both();
+    draw(&app, 200, 6);
+    app.advance_spin(Instant::now() + Duration::from_millis(70));
+    assert!(app.spins_anew());
+    let smc = FakeSmc::m3_pro();
+    smc.set_flt("F0Ac", 0.0);
+    smc.set_flt("F1Ac", 0.0);
+    let mut rests = app_from(smc, &[Duration::ZERO]);
+    rests.advance_spin(Instant::now());
+    for (cols, rows) in [(200, 6), (60, 4), (40, 1)] {
+        draw(&rests, cols, rows);
+        assert!(!rests.spin_drawn(), "{cols}x{rows}");
+    }
+}
+
+#[test]
+fn a_view_says_why_it_only_reads_only_when_that_is_not_what_was_asked_for() {
+    let mut app = app_from(FakeSmc::m3_pro(), &[Duration::ZERO]);
+    assert_hides(&draw(&app, 200, 6), &["read-only"]);
+    app.set_control(Err(ReadOnly::OtherAnemo), false);
+    assert_shows(&draw(&app, 200, 6), &["another anemo controls the fans"]);
+    app.set_control(Ok(ControlStatus::default()), true);
+    assert_shows(&draw(&app, 200, 6), &["Macs Fan Control runs and may fight anemo"]);
+}

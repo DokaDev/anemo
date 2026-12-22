@@ -142,7 +142,12 @@ fn fan_lines(
     let shown = app.shown(fan);
     let mut second = vec![Span::raw(" ".repeat(NAME_W))];
     let words = mode_words(&mut second, Some(shown), icons, theme);
-    let failure = failure(control, shown, theme);
+    // At the fewest columns of the page there is room for this without its dot.
+    let used: usize = second.iter().map(Span::width).sum();
+    let failure = failure(control, shown, theme).map(|(words, style)| {
+        let whole = used + words.chars().count() <= width;
+        (if whole { words } else { words.replace(" ·", "") }, style)
+    });
     let target = match shown {
         Shown::In(_, Some(t)) => Some(format!(" → {}", format::rpm(t))),
         _ => None,

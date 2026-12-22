@@ -17,7 +17,7 @@ use anemo_core::sample::Snapshot;
 use anemo_core::sensor::Group;
 use anemo_core::system::Machine;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 
 use crate::config::Curves;
 use crate::device::Message;
@@ -58,6 +58,9 @@ impl ReadOnly {
 /// What `m` says.
 pub const MOUSE_ON: &str = "mouse on: drag a fan's bar to set its speed · m lets the terminal select text";
 pub const MOUSE_OFF: &str = "mouse off: the terminal selects text · m to drag the fans' bars again";
+
+/// What a key for a fan says where the pane does not show which fan is picked.
+pub const TOO_SMALL: &str = "too small to set a fan";
 
 /// How far back the histories go.
 pub const HISTORY_SPAN: Duration = Duration::from_secs(600);
@@ -142,6 +145,10 @@ pub struct App {
     pub spin: Spin,
     /// Where the last frame drew fans that turn, if it did: the screen must be drawn again soon.
     spin_area: Cell<Option<Rect>>,
+    /// The one-cell drawings that turn in the last frame: the fan, the shape it showed, and where.
+    spinners: RefCell<Vec<(u8, usize, Position)>>,
+    /// The last frame showed which fan the fan keys act on. Where it did not they do nothing.
+    shows_pick: Cell<bool>,
     /// On the overview, the fans together are picked (the line below the fans), not one fan.
     pub together: bool,
     /// The fans' bars as the last frame drew them, for the mouse.
@@ -197,6 +204,8 @@ impl App {
             smoothed: None,
             spin: Spin::default(),
             spin_area: Cell::new(None),
+            spinners: RefCell::default(),
+            shows_pick: Cell::new(true),
             together: false,
             sliders: RefCell::new(Vec::new()),
             choices: RefCell::new(Vec::new()),
@@ -251,14 +260,14 @@ impl App {
     }
 
     /// Why this fan does not go to the Mac when it is given back, if it does not.
-    fn stays(&self, index: u8) -> Option<String> {
+    pub fn stays(&self, index: u8) -> Option<String> {
         if let Some(other) = self.along_with(index) {
             return Some(format!(
                 "fan {index} goes with fan {other}: the Mac runs none until fan {other} is given back too"
             ));
         }
         let fan = self.snapshot.as_ref()?.fans.iter().find(|f| f.index == index)?;
-        let held = self.control()?.fans.iter().find(|(_, state)| state.owned());
+        let held = self.control().and_then(|c| c.fans.iter().find(|(_, state)| state.owned()));
         // Who set it is not known then.
         let why = held.map_or_else(|| "Ftst is set".into(), |(other, _)| format!("fan {other} is held"));
         (self.shown(fan) == Shown::Parked)
@@ -453,12 +462,50 @@ impl App {
 
     /// Whether the last frame showed a fan that turns.
     pub fn spin_drawn(&self) -> bool {
-        self.spin_area.get().is_some()
+        self.spin_area.get().is_some() || !self.spinners.borrow().is_empty()
     }
 
-    /// Where the last frame drew fans that turn, if it did.
-    pub fn spin_area(&self) -> Option<Rect> {
-        self.spin_area.get()
+    /// Whether the fans turned so far since the last frame that another shows it. A one-cell drawing
+    /// has few shapes: most frames would be the same again.
+    pub fn spins_anew(&self) -> bool {
+        let turned = |(fan, shape, _): &(u8, usize, Position)| self.spin.shape(*fan) != *shape;
+        self.spin_area.get().is_some() || self.spinners.borrow().iter().any(turned)
+    }
+
+    /// Called as a frame begins: it shows nothing that turns yet, and no pick.
+    pub fn begin_frame(&self) {
+        self.spin_area.set(None);
+        self.spinners.borrow_mut().clear();
+        self.shows_pick.set(false);
+        self.set_sliders(Vec::new());
+        self.set_choices(Vec::new());
+    }
+
+    /// Called as a one-cell drawing of a fan is drawn at `at`.
+    pub fn set_spinner(&self, index: u8, at: Position) {
+        if self.spin.turning(index) {
+            self.spinners.borrow_mut().push((index, self.spin.shape(index), at));
+        }
+    }
+
+    /// The one-cell drawings that turn in the last frame, and where.
+    #[cfg(test)]
+    pub fn spinners(&self) -> Vec<(u8, Position)> {
+        self.spinners.borrow().iter().map(|(fan, _, at)| (*fan, *at)).collect()
+    }
+
+    /// Called as something is drawn over the whole of `area`: what turns wholly under it needs no
+    /// frames; any part in view does.
+    pub fn cover(&self, area: Rect) {
+        if self.spin_area.get().is_some_and(|fans| fans.intersection(area) == fans) {
+            self.spin_area.set(None);
+        }
+        self.spinners.borrow_mut().retain(|(_, _, at)| !area.contains(*at));
+    }
+
+    /// Called as a frame draws which fan the fan keys act on.
+    pub fn set_shows_pick(&self) {
+        self.shows_pick.set(true);
     }
 
     /// Called as a frame draws: where it drew fans that turn, or none.
@@ -664,6 +711,8 @@ impl App {
 
     /// The dragged bar at this column: a request when the speed there is new.
     fn slide(&mut self, column: u16) -> Option<Request> {
+        // The bar is not where it was, or gone: the pane was resized under the button.
+        self.drag.take_if(|drag| !self.sliders.borrow().contains(&drag.slider));
         let drag = self.drag.as_mut()?;
         let rpm = drag.slider.rpm_at(column);
         if drag.last == Some(rpm) {
@@ -717,8 +766,10 @@ impl App {
                 self.notice = Some(format!("{}{words}", self.icons.mouse()));
             }
             _ if self.page == Page::Sensors => self.scroll_sensors(key.code, ctrl),
+            KeyCode::Char('c') if self.page == Page::Overview => self.page = Page::Curve,
+            // A key for a fan that is not to be seen could set any of them.
+            _ if !self.shows_pick.get() => self.notice = Some(TOO_SMALL.into()),
             _ if self.page == Page::Curve => return self.curve_key(key.code),
-            KeyCode::Char('c') => self.page = Page::Curve,
             _ => return self.fan_key(key.code),
         }
         None

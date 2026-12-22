@@ -10,7 +10,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::{group_label, panel};
+use super::{group_label, group_short, panel};
 use crate::app::{App, charted};
 use crate::format;
 
@@ -24,13 +24,43 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
     let block = panel(theme, format!("{}Temperatures", app.icons.sensors()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let lines: Vec<Line> =
-        snapshot.groups().into_iter().map(|g| line(&snapshot.summary(g), usize::from(inner.width), app)).collect();
-    if lines.is_empty() {
+    if snapshot.sensors.is_empty() {
         frame.render_widget(Paragraph::new("no temperature sensors found").style(theme.dim()), inner);
         return;
     }
-    frame.render_widget(Paragraph::new(lines), inner);
+    column(frame, inner, app, snapshot);
+}
+
+/// The groups' temperatures in `area`, a line each.
+pub(super) fn column(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
+    let width = usize::from(area.width);
+    let lines = groups(snapshot, usize::from(area.height)).into_iter().map(|s| match width {
+        FIXED_W.. => line(&s, width, app),
+        _ => Line::from(short(&s, app)),
+    });
+    frame.render_widget(Paragraph::new(lines.collect::<Vec<_>>()), area);
+}
+
+/// The groups there is room for: in their order when that is all of them, else the hottest first.
+/// Other comes last then: its parts have nothing to do with each other.
+pub(super) fn groups(snapshot: &Snapshot, room: usize) -> Vec<GroupSummary> {
+    let mut groups: Vec<GroupSummary> = snapshot.groups().into_iter().map(|g| snapshot.summary(g)).collect();
+    if groups.len() > room {
+        let heat = |s: &GroupSummary| s.max.filter(|_| charted(s.group)).unwrap_or(f64::MIN);
+        groups.sort_by(|a, b| heat(b).total_cmp(&heat(a)));
+        groups.truncate(room);
+    }
+    groups
+}
+
+/// `CPU P 87.8°`: for where a line is too much.
+pub(super) fn short(s: &GroupSummary, app: &App) -> Vec<Span<'static>> {
+    let theme = &app.theme;
+    let max = match s.max {
+        Some(c) => Span::styled(format::celsius(c), Style::new().fg(theme.heat(c)).add_modifier(Modifier::BOLD)),
+        None => Span::styled("—", theme.dim()),
+    };
+    vec![Span::styled(format!("{} ", group_short(s.group)), Style::new().fg(theme.group_series(s.group))), max]
 }
 
 fn line(s: &GroupSummary, width: usize, app: &App) -> Line<'static> {

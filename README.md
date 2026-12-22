@@ -9,6 +9,10 @@ time-series charts follow the fans and the hottest sensor of each group over the
 10 minutes, and when the terminal has room, each fan is drawn turning, faster as it speeds up
 (a pace of its own: a real fan turns far faster than a terminal can show).
 
+Below 78 columns or 14 rows, as in a tmux pane beside other work, it shows what fits: the fans
+first, down to one line, and always what is wrong with one. The keys that set a fan work there
+only while `▸` shows which.
+
 It also holds a fan at a speed you pick, or has it follow a
 temperature curve you draw, and hands it back to the system when you say so or when anemo
 ends. That needs root, so it asks for your password as it starts (through `sudo`); `anemo --view`

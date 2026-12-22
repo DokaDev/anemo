@@ -22,6 +22,8 @@ pub const FASTEST: f64 = 0.9;
 /// Further, and the eye may read the blades as turning back; a late frame turns it this far and
 /// no further.
 pub const MOST_A_STEP: f64 = 1.0 / (3.0 * BLADES as f64);
+/// The shapes a one-cell drawing goes through in a turn.
+pub const SHAPES: usize = 8;
 /// When a fan's range is unknown, the speed taken as its maximum.
 const FALLBACK_MAX_RPM: f64 = 6000.0;
 /// How quickly the pace follows a new speed: about two thirds of the way in this time.
@@ -96,6 +98,12 @@ impl Spin {
     /// How far this fan's drawing has turned, in turns, `0..1`.
     pub fn turn(&self, index: u8) -> f64 {
         self.get(index).map_or(0.0, |t| t.turn)
+    }
+
+    /// Which of [`SHAPES`] a one-cell drawing of this fan shows. A frame turns a fan less than one of
+    /// them ([`MOST_A_STEP`]), so none is skipped.
+    pub fn shape(&self, index: u8) -> usize {
+        (self.turn(index) * SHAPES as f64) as usize % SHAPES
     }
 
     /// Whether this fan's drawing turns: the screen must be drawn again to show it.

@@ -14,6 +14,7 @@
 //! and above the curve page, a line for each fan (`strip`) when there is room.
 
 mod chart;
+mod compact;
 mod curve;
 mod fan_art;
 mod fans;
@@ -28,48 +29,95 @@ use anemo_core::sample::Snapshot;
 use anemo_core::sensor::Group;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Paragraph};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
 use anemo_core::control::{FanControl, GUARD_CELSIUS, GUARD_HYSTERESIS, Guard};
 
-use crate::app::{App, Page, ReadOnly, elsewhere_words};
+use crate::app::{App, Page, ReadOnly, control_error, elsewhere_words};
 use crate::format;
+use crate::mode::Shown;
 use crate::theme::Theme;
+
+/// The fewest columns of the curve page: its points beside a chart that still shows a curve.
+const CURVE_COLS: u16 = 60;
+/// Those of the sensors page with its header and the line for each fan, and the fewest rows of its
+/// list: two of them and what the keys do.
+const SENSORS_COLS: u16 = 56;
+const SENSORS_ROWS: u16 = 3;
 
 /// The width of the left column (fans, temperature figures) on a wide terminal.
 const LEFT: u16 = 46;
 
 pub fn render(frame: &mut Frame, app: &App) {
-    // The fans panel or the strip says where it draws fans that turn; the panel, where its bars are.
-    app.set_spin_area(None);
-    app.set_sliders(Vec::new());
-    app.set_choices(Vec::new());
+    // What draws a fan that turns, a bar for the mouse or the picked fan says so.
+    app.begin_frame();
     let area = frame.area();
-    let [header, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
-    render_header(frame, header, app);
     match (app.snapshot(), app.page) {
-        (None, _) => frame.render_widget(Paragraph::new("reading the SMC…").style(app.theme.dim()), body),
-        (Some(snapshot), Page::Overview) => render_overview(frame, body, app, snapshot),
-        (Some(snapshot), Page::Sensors) => {
-            let [page, status] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(body);
-            let page = strip::render(frame, page, app, snapshot, sensors::ROWS);
-            sensors::render(frame, page, app, snapshot);
-            render_status(frame, status, app);
+        (None, _) => {
+            app.set_shows_pick();
+            let body = if compact::is_full(area) { with_header(frame, area, app) } else { area };
+            frame.render_widget(Paragraph::new("reading the SMC…").style(app.theme.dim()), body);
+        }
+        (Some(snapshot), Page::Overview) if !compact::is_full(area) => compact::render(frame, area, app, snapshot),
+        (Some(snapshot), Page::Overview) => {
+            let body = with_header(frame, area, app);
+            render_overview(frame, body, app, snapshot);
+        }
+        (Some(snapshot), Page::Sensors) => render_sensors(frame, area, app, snapshot),
+        (Some(_), Page::Curve) if area.width < CURVE_COLS || area.height < compact::FULL_ROWS => {
+            compact::too_small(frame, area, app, "the curve page", (CURVE_COLS, compact::FULL_ROWS));
         }
         (Some(snapshot), Page::Curve) => {
-            let [page, status] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(body);
-            let page = strip::render(frame, page, app, snapshot, curve::ROWS);
+            let body = with_header(frame, area, app);
+            let [body, status] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(body);
+            let page = strip::render(frame, body, app, snapshot, curve::ROWS);
+            app.set_shows_pick();
             curve::render(frame, page, app);
-            render_status(frame, status, app);
+            render_status(frame, status, app, page == body);
         }
     }
     if app.help {
-        let popup = help::render(frame, area, app);
-        // Fans that turn wholly under the help need no frames; any part in view does.
-        if app.spin_area().is_some_and(|fans| fans.intersection(popup) == fans) {
-            app.set_spin_area(None);
+        app.cover(help::render(frame, area, app));
+        // Not even the help hides what is wrong.
+        if let Some(said) = said_alone(app).filter(|s| s.wrong.is_some() && !area.is_empty()) {
+            let last = Rect { y: area.bottom() - 1, height: 1, ..area };
+            if area.height > 1 {
+                frame.render_widget(Clear, last);
+                frame.render_widget(said.line(area.width), last);
+            } else {
+                // The way back is said at the start of the row.
+                frame.render_widget(Span::styled("!", said.style), Rect { x: area.right() - 1, width: 1, ..last });
+            }
         }
+    }
+}
+
+/// The header above, and what is left below it.
+fn with_header(frame: &mut Frame, area: Rect, app: &App) -> Rect {
+    let [header, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    render_header(frame, header, app);
+    body
+}
+
+/// Every sensor below a line for each fan; in a small pane without the header and the border.
+fn render_sensors(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
+    let status = Constraint::Length(1);
+    if area.width >= SENSORS_COLS && area.height >= compact::FULL_ROWS {
+        let [body, status] = Layout::vertical([Constraint::Min(0), status]).areas(with_header(frame, area, app));
+        let page = strip::render(frame, body, app, snapshot, sensors::ROWS);
+        sensors::render(frame, page, app, snapshot);
+        render_status(frame, status, app, page == body);
+    } else if usize::from(area.width) >= sensors::CELL_W && area.height >= SENSORS_ROWS {
+        let [body, status] = Layout::vertical([Constraint::Min(0), status]).areas(area);
+        let page = strip::render(frame, body, app, snapshot, sensors::ROWS);
+        sensors::list(frame, page, app, snapshot);
+        let said = if page == body { said_alone(app) } else { said(app) };
+        let hint = || Line::styled("j/k scroll · 1 goes back", app.theme.dim());
+        frame.render_widget(said.map_or_else(hint, |s| s.line(area.width)), status);
+    } else {
+        compact::too_small(frame, area, app, "the sensors page", (sensors::CELL_W as u16, SENSORS_ROWS));
     }
 }
 
@@ -90,49 +138,113 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot
     chart::fan_speeds(frame, speed_area, app, snapshot);
     temps::render(frame, temps_area, app, snapshot);
     chart::temperatures(frame, temp_chart_area, app, snapshot);
-    render_status(frame, status, app);
+    app.set_shows_pick();
+    render_status(frame, status, app, false);
 }
 
-/// The overview's bottom line, the most pressing first: a fan or the unlock that did not go
-/// back, the guard, the last notice, a fan another program holds, why anemo only reads, else what
-/// the fan keys do. The action comes early, so it shows on 80 columns.
-fn render_status(frame: &mut Frame, area: Rect, app: &App) {
-    let theme = &app.theme;
-    let control = app.control();
+/// Something to say.
+struct Said {
+    /// In full.
+    long: String,
+    /// When it is something wrong: with which fan, and what, in a few words.
+    wrong: Option<(Option<u8>, &'static str)>,
+    style: Style,
+}
+
+/// The most pressing there is to say below the fans: what did not go back, the guard, the last notice,
+/// a fan another program holds.
+fn said(app: &App) -> Option<Said> {
+    pressing(app).or_else(|| noticed(app)).or_else(|| elsewhere(app))
+}
+
+/// The same where no fan is to be seen: what its own line would say of it comes before a notice.
+fn said_alone(app: &App) -> Option<Said> {
+    let of_a_fan = || elsewhere(app).or_else(|| of_fans(app)).map(|s| Said { style: app.theme.error(), ..s });
+    pressing(app).or_else(of_a_fan).or_else(|| noticed(app))
+}
+
+fn wrong(app: &App, long: String, fan: Option<u8>, what: &'static str) -> Said {
+    Said { long, wrong: Some((fan, what)), style: app.theme.error() }
+}
+
+/// A fan or the unlock that did not go back, and the guard. The action comes early, so it shows on
+/// 80 columns.
+fn pressing(app: &App) -> Option<Said> {
+    let (icons, control) = (app.icons, app.control());
+    let wrong = |long, fan, what| wrong(app, long, fan, what);
     let not_back = control.and_then(|c| c.fans.iter().find(|(_, f)| *f == FanControl::NotBack)).map(|(i, _)| *i);
-    let icons = app.icons;
-    let line = if let Some(fan) = not_back {
-        Line::styled(
-            format!(" {}fan {fan} did not go back · {} if it stays", icons.alert(), if_it_stays(app)),
-            theme.error(),
-        )
-    } else if let Some(fan) = app.daemons().and_then(|d| d.stuck.first()) {
-        Line::styled(format!(" {}fan {fan} did not go back · the anemo daemon tries on", icons.alert()), theme.error())
-    } else if app.unlock_stays {
-        Line::styled(
-            format!(" {}Ftst did not go back · {} if it stays", icons.alert(), if_it_stays(app)),
-            theme.error(),
-        )
-    } else if let Some(guard) = control.and_then(|c| c.guard) {
-        let why = match guard {
-            Guard::Hot(c) => format!("{} reached", format::celsius(c)),
-            Guard::Blind => "no CPU temperature reads".into(),
+    if let Some(fan) = not_back {
+        let long = format!("{}fan {fan} did not go back · {} if it stays", icons.alert(), if_it_stays(app));
+        return Some(wrong(long, Some(fan), "NOT BACK"));
+    }
+    if let Some(&fan) = app.daemons().and_then(|d| d.stuck.first()) {
+        let long = format!("{}fan {fan} did not go back · the anemo daemon tries on", icons.alert());
+        return Some(wrong(long, Some(fan), "NOT BACK"));
+    }
+    if app.unlock_stays {
+        let long = format!("{}Ftst did not go back · {} if it stays", icons.alert(), if_it_stays(app));
+        return Some(wrong(long, None, "Ftst NOT BACK"));
+    }
+    if let Some(guard) = control.and_then(|c| c.guard) {
+        let (why, short) = match guard {
+            Guard::Hot(c) => (format!("{} reached", format::celsius(c)), "too hot"),
+            Guard::Blind => ("no CPU temperature reads".into(), "no CPU °C"),
         };
         let below = format::celsius(GUARD_CELSIUS - GUARD_HYSTERESIS);
-        Line::styled(
-            format!(" {}{why}: fans at max until below {below} · a/A give them back", icons.hot()),
-            theme.error(),
-        )
-    } else if app.daemons().is_some_and(|d| d.hot) {
-        Line::styled(format!(" {}too hot: the anemo daemon has the fans at max", icons.hot()), theme.error())
-    } else if let Some(notice) = &app.notice {
-        Line::styled(format!(" {notice}"), theme.manual())
-    } else if let Some(fan) = app.held_elsewhere() {
-        let words = match app.read_only().filter(|why| *why == ReadOnly::OtherAnemo) {
-            Some(why) => format!(" {}{}", icons.read_only(), why.words()),
-            None => format!(" {}", elsewhere_words(fan, app.other_anemo.as_ref(), app.read_only().is_none())),
-        };
-        Line::styled(words, theme.manual())
+        let long = format!("{}{why}: fans at max until below {below} · a/A give them back", icons.hot());
+        return Some(wrong(long, None, short));
+    }
+    if app.daemons().is_some_and(|d| d.hot) {
+        return Some(wrong(format!("{}too hot: the anemo daemon has the fans at max", icons.hot()), None, "too hot"));
+    }
+    None
+}
+
+fn noticed(app: &App) -> Option<Said> {
+    Some(Said { long: app.notice.clone()?, wrong: None, style: app.theme.manual() })
+}
+
+/// A fan another program holds.
+fn elsewhere(app: &App) -> Option<Said> {
+    let fan = app.held_elsewhere()?;
+    let long = match app.read_only().filter(|why| *why == ReadOnly::OtherAnemo) {
+        Some(why) => format!("{}{}", app.icons.read_only(), why.words()),
+        None => elsewhere_words(fan, app.other_anemo.as_ref(), app.read_only().is_none()),
+    };
+    Some(Said { long, wrong: Some((Some(fan), "elsewhere")), style: app.theme.manual() })
+}
+
+/// What else a fan's own line says is wrong with it: it is not held, or stays at its minimum.
+fn of_fans(app: &App) -> Option<Said> {
+    for (fan, state) in app.control().map_or(&[][..], |c| &c.fans) {
+        if let FanControl::Failed(e) = state {
+            let long = format!("fan {fan} not held: {}", control_error(*e));
+            return Some(wrong(app, long, Some(*fan), "not held"));
+        }
+    }
+    let fan = app.snapshot()?.fans.iter().find(|f| app.shown(f) == Shown::Parked)?.index;
+    Some(wrong(app, app.stays(fan)?, Some(fan), "at minimum"))
+}
+
+/// What a small pane says when nothing else is to be: another fan app, and why anemo only reads,
+/// but for a view, which is meant to.
+fn aside(app: &App) -> Option<Said> {
+    let long = match app.read_only() {
+        Some(ReadOnly::View | ReadOnly::NoFans) | None => app.other_app.then(|| OTHER_APP.to_owned())?,
+        Some(why) => format!("{}{}", app.icons.read_only(), why.words()),
+    };
+    Some(Said { long, wrong: None, style: app.theme.manual() })
+}
+
+/// What a full page says of another fan app.
+const OTHER_APP: &str = "Macs Fan Control runs and may fight anemo";
+
+/// The bottom line of a full page: what there is to say, else what the keys do. `alone`: no fan's
+/// line is on the page.
+fn render_status(frame: &mut Frame, area: Rect, app: &App, alone: bool) {
+    let theme = &app.theme;
+    let line = if let Some(said) = if alone { said_alone(app) } else { said(app) } {
+        Line::styled(format!(" {}", said.long), said.style)
     } else if let (Page::Curve, Some(problem)) = (app.page, &app.curves_problem) {
         Line::styled(format!(" {problem}"), theme.manual())
     } else if app.page == Page::Curve {
@@ -140,11 +252,11 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     } else if app.page == Page::Sensors {
         Line::styled(" j/k scroll · ^d/^u ten lines · g/G ends · m mouse", theme.dim())
     } else if let Some(why) = app.read_only() {
-        Line::styled(format!(" {}{}", icons.read_only(), why.words()), theme.dim())
+        Line::styled(format!(" {}{}", app.icons.read_only(), why.words()), theme.dim())
     } else {
         let mut spans = Vec::new();
         if app.other_app {
-            spans.push(Span::styled(" Macs Fan Control runs and may fight anemo ·", theme.manual()));
+            spans.push(Span::styled(format!(" {OTHER_APP} ·"), theme.manual()));
         }
         spans.push(Span::styled(
             " space Mac/Fixed/Curve · j/k fan · +/- 100 · x max · a Mac · A all Mac · c curve",
@@ -193,7 +305,10 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         Span::styled("?", theme.heading()),
         Span::styled(" help ", theme.dim()),
     ]);
-    let right_w = (right.width() as u16).min(area.width);
+    // Whole, or not at all.
+    let left_w: usize = left.iter().map(Span::width).sum();
+    let right = if left_w + right.width() <= usize::from(area.width) { right } else { Line::default() };
+    let right_w = right.width() as u16;
     let [left_area, right_area] = Layout::horizontal([Constraint::Min(0), Constraint::Length(right_w)]).areas(area);
     // The machine whole or not at all, with its icon only when that fits too: never a stub of
     // it, nor an icon whose space is cut against the right part.
