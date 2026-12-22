@@ -71,6 +71,9 @@ jobs:
         run: bash .github/scripts/check-tools.sh actionlint
       - run: actionlint -color
       - run: shellcheck .github/scripts/*.sh scripts/*.sh docs/demo/*.sh
+      # Every picture the README shows is one a tape makes, so none is a link to nothing.
+      - name: The pictures the README shows
+        run: bash .github/scripts/demo-refs.sh
 
   # Advisories, licences (permissive only), bans and sources of the dependencies: deny.toml.
   deny:

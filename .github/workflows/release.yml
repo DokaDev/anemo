@@ -127,6 +127,21 @@ jobs:
             gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes --notes "$notes" dist/*
           fi
 
+  # The README's recordings, made from the released code and put on GitHub Pages. After the
+  # release, and nothing waits for them: a failed run leaves the release and the tap as they are,
+  # and can be run again.
+  demo:
+    name: demo recordings
+    needs: [build, release]
+    if: needs.build.outputs.publish == 'true'
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/demo.yml
+    with:
+      publish: true
+
   homebrew:
     name: Homebrew tap
     needs: [build, release]
