@@ -3,14 +3,16 @@
 //!
 //! - low and wide: the fans, a graph of the temperatures and their figures side by side, the fans
 //!   drawn turning when there is room, else a line each;
-//! - narrow and tall: the fans drawn turning, with their speed below, then the temperatures;
-//! - narrow and low: a line for each fan, then the temperatures;
+//! - narrow: the fans drawn turning, with their speed and how they run below, then the temperatures
+//!   in the rows left;
+//! - narrow and too low for the drawings: a line for each fan, then the temperatures;
 //! - one or two rows: all of it in a line; and under [`LINE_COLS`], the speeds alone.
 //!
 //! Space runs out in this order: the graph, the temperatures, how a fan runs, its name. Its speed
 //! stays to the last, and so does a sign of what is wrong: said in words where there is room, else
 //! a red `!` in place of the fan's small drawing. Nothing here is for the mouse, and the fan keys
-//! work where it shows which fan they act on (`▸`).
+//! work where it shows which fan they act on (`▸`, or `All▸` before each). A row to spare says what
+//! the keys are, or that this anemo only looks.
 
 #[cfg(test)]
 mod tests;
@@ -18,14 +20,15 @@ mod tests;
 use anemo_core::control::FanControl;
 use anemo_core::fan::FanReading;
 use anemo_core::sample::Snapshot;
+use anemo_core::sensor::Group;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::Modifier;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::{Said, aside, chart, fan_art, fans, of_fans, said, said_alone, strip, temps};
-use crate::app::App;
+use super::{Said, aside, chart, fan_art, fans, group_short, of_fans, said, said_alone, strip, temps};
+use crate::app::{App, ReadOnly, charted};
 use crate::format;
 use crate::mode::Shown;
 
@@ -35,7 +38,8 @@ pub(super) const FULL_COLS: u16 = 78;
 pub(super) const FULL_ROWS: u16 = 14;
 /// From here on the fans and the temperatures stand side by side.
 const SIDE_COLS: u16 = 56;
-/// From here on a narrow pane has its fans drawn large.
+/// From here on a narrow pane's fans turn as smoothly as the full page's. Lower, as in a pane left open
+/// all day, they turn in steps: no more frames than a line for each fan takes.
 const TALL_ROWS: u16 = 12;
 /// The fewest columns of a line that says more than a speed: `▸⣷ 1,349 rpm`.
 const LINE_COLS: u16 = 12;
@@ -86,14 +90,10 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapsh
             area
         };
         app.set_shows_pick();
-        let tall = if cols < SIDE_COLS { rows >= TALL_ROWS } else { rows >= FULL_ROWS };
-        if tall {
-            drawn(frame, area, app, snapshot);
-        } else if cols >= SIDE_COLS && rows > 2 {
+        if cols >= SIDE_COLS && (3..FULL_ROWS).contains(&rows) {
             side_by_side(frame, area, app, snapshot);
         } else {
-            lines(frame, area, app, &snapshot.fans);
-            temps::column(frame, below(area, fans), app, snapshot);
+            drawn(frame, area, app, snapshot, rows < TALL_ROWS);
         }
     }
 }
@@ -126,10 +126,14 @@ fn briefly(fan: &FanReading, app: &App) -> Vec<Span<'static>> {
     vec![Span::styled(words, app.theme.error())]
 }
 
-/// `▸`, before the fan that the fan keys act on, or before each when they act on all.
+/// `▸`, before the fan that the fan keys act on, or `All▸` before each when they act on all.
 fn pick(position: usize, app: &App) -> Span<'static> {
-    let picked = app.together || position == app.selected;
-    Span::styled(if picked { "▸" } else { " " }, app.theme.heading())
+    let sign = match () {
+        () if app.together => "All▸",
+        () if position == app.selected => "▸",
+        () => " ",
+    };
+    Span::styled(sign, app.theme.heading())
 }
 
 fn speed(fan: &FanReading, app: &App) -> Span<'static> {
@@ -160,7 +164,9 @@ fn lines(frame: &mut Frame, area: Rect, app: &App, fans: &[FanReading]) {
         let speed = speed(fan, app);
         let before = if form < 4 { 7 } else { 6 };
         spans.extend([Span::raw(" ".repeat(usize::saturating_sub(before, speed.width()))), speed]);
-        spans.push(Span::styled(" rpm", theme.dim()));
+        if form < 5 {
+            spans.push(Span::styled(" rpm", theme.dim()));
+        }
         spans.extend(match form {
             0 | 1 => [vec![Span::raw(" ")], fans::mode_now(fan, form == 0, app)].concat(),
             2 => [vec![Span::raw(" ")], briefly(fan, app)].concat(),
@@ -170,10 +176,10 @@ fn lines(frame: &mut Frame, area: Rect, app: &App, fans: &[FanReading]) {
     };
     let all = |form| fans.iter().enumerate().map(|(i, fan)| line(i, fan, form)).collect::<Vec<_>>();
     let fits = |lines: &Vec<Line>| lines.iter().all(|l| l.width() <= usize::from(area.width));
-    let lines = (0..5).map(all).find(fits).unwrap_or_else(|| all(4));
+    let lines = (0..6).map(all).find(fits).unwrap_or_else(|| all(5));
     frame.render_widget(Paragraph::new(lines), area);
     for (y, fan) in (area.y..area.bottom()).zip(fans) {
-        app.set_spinner(fan.index, Position::new(area.x + 1, y));
+        app.set_spinner(fan.index, Position::new(area.x + pick(0, app).width() as u16, y));
     }
 }
 
@@ -209,22 +215,24 @@ fn side_by_side(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
             let x = fans_area.x + i as u16 * (card(rows) + GAP);
             let y = area.y + (area.height - rows) / 2;
             let drawing = Rect::new(x, y, rows * 2, rows);
-            if fan_art::one(frame, drawing, app, fan) {
+            if fan_art::one(frame, drawing, app, fan, app.spin.turn(fan.index)) {
                 turning = Some(turning.map_or(drawing, |t| t.union(drawing)));
             }
             let words = Rect::new(drawing.right() + 1, y + (rows - 4) / 2, CARD_W, 4);
             frame.render_widget(Paragraph::new(card_lines(i, fan, app)), words);
         }
         app.set_spin_area(turning);
-    } else if graph && area.height >= DRAWN_ROWS {
-        drawings(frame, fans_area, app, fans);
+    } else if let Some(plan) = plan(fans_area, app, fans, !graph, true).filter(|_| !graph || area.height >= DRAWN_ROWS)
+    {
+        drawings(frame, fans_area, app, fans, &plan, !graph);
     } else {
         lines(frame, fans_area, app, fans);
     }
     if graph {
         chart::bare_temperatures(frame, graph_area, app, snapshot);
     }
-    temps::column(frame, temps_area, app, snapshot);
+    let spare = usize::from(area.height) > snapshot.groups().len();
+    temps_and_hint(frame, temps_area, app, snapshot, spare);
 }
 
 /// What stands beside a fan's drawing: its name, its speed, how it runs, and more of that.
@@ -254,33 +262,87 @@ fn card_lines(position: usize, fan: &FanReading, app: &App) -> Vec<Line<'static>
     ]
 }
 
-/// The fans drawn turning, then the temperatures, for a narrow and tall pane.
-fn drawn(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
+/// The fans drawn turning, or a line each where that does not fit, then the temperatures and what the
+/// keys do in the rows left. `low`: with little height.
+fn drawn(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot, low: bool) {
+    let fans = &snapshot.fans;
     let groups = u16::try_from(snapshot.groups().len()).unwrap_or(u16::MAX);
-    // Wide enough for both, the temperatures have their rows first; else the fans do.
-    let kept = if area.width >= SIDE_COLS { groups.saturating_add(1) } else { 0 };
-    let fans_area = Rect { height: area.height.saturating_sub(kept), ..area };
-    let used = drawings(frame, fans_area, app, &snapshot.fans);
-    temps::column(frame, below(area, used + 1), app, snapshot);
+    // Wide enough for both, the temperatures have their rows first; else the fans do, but for one row
+    // that they can do without.
+    let narrow = area.width < SIDE_COLS;
+    let kept = if narrow { 1 } else { groups.saturating_add(1) };
+    let less = Rect { height: area.height.saturating_sub(kept), ..area };
+    let plan = [(less, false), (area, false), (less, true), (area, true)]
+        .into_iter()
+        .find_map(|(room, bare)| plan(room, app, fans, low, bare));
+    let Some(plan) = plan else {
+        lines(frame, area, app, fans);
+        let rest = below(area, u16::try_from(fans.len()).unwrap_or(u16::MAX));
+        return temps_and_hint(frame, rest, app, snapshot, rest.height > 1);
+    };
+    drawings(frame, area, app, fans, &plan, low);
+    let rest = below(area, plan.height(fans.len()));
+    match rest.height {
+        0 => {}
+        1 => foot(frame, rest, app, snapshot, true),
+        2 => {
+            foot(frame, Rect { height: 1, ..rest }, app, snapshot, false);
+            hint(frame, below(rest, 1), app);
+        }
+        rows => temps_and_hint(frame, below(rest, 1), app, snapshot, narrow || rows > groups + 1),
+    }
 }
 
-/// Each fan drawn turning, its speed and how it runs below, as large as `area` lets them all be:
-/// side by side, or one below the other. A line each when that is too small. The rows it took.
-fn drawings(frame: &mut Frame, area: Rect, app: &App, fans: &[FanReading]) -> u16 {
+/// How the fans are drawn large: each `rows` high with `words` lines below, `across` side by side.
+struct Plan {
+    rows: u16,
+    words: u16,
+    across: u16,
+}
+
+impl Plan {
+    /// The rows that this many fans take.
+    fn height(&self, fans: usize) -> u16 {
+        (self.rows + self.words) * (fans as u16).div_ceil(self.across)
+    }
+}
+
+/// The fans drawn as large as `area` lets them all be, side by side or one below the other. `None`
+/// when that is too small for a drawing; unless `bare`, also when it leaves no room for how they run.
+fn plan(area: Rect, app: &App, fans: &[FanReading], low: bool, bare: bool) -> Option<Plan> {
     let count = u16::try_from(fans.len()).unwrap_or(u16::MAX);
     let size = |cols: u16, rows: u16| rows.min(cols.saturating_sub(2).div_ceil(2));
-    // With both lines below when that leaves the drawings large enough, else with the speed alone.
     let large = |words: u16| {
         let beside = size(area.width / count, area.height.saturating_sub(words));
         let stacked = size(area.width, (area.height / count).saturating_sub(words));
         let (rows, across) = if stacked > beside { (stacked, 1) } else { (beside, count) };
-        (rows >= fan_art::MIN_ROWS).then_some((words, rows, across))
+        (rows >= fan_art::MIN_ROWS).then_some(Plan { rows, words, across })
     };
-    let Some((words, rows, across)) = large(2).or_else(|| large(1)) else {
-        lines(frame, area, app, fans);
-        return count.min(area.height);
+    // Whether a line has room for the speed and how the fan runs. Not by which fan is picked: the
+    // drawings stay as they are when another is.
+    let fits = |plan: &Plan, form: usize| {
+        let cols = usize::from(area.width / plan.across);
+        fans.iter().all(|fan| in_a_line(Span::raw(" "), fan, app, form).width() <= cols)
     };
+    let two = large(2);
+    // Low, a line saved makes the drawings larger.
+    let in_one = large(1).filter(|one| low && fits(one, 1) && two.as_ref().is_none_or(|two| one.rows > two.rows));
+    in_one.or(two).or_else(|| large(1).filter(|one| bare || fits(one, 2)))
+}
+
+/// Each fan drawn turning, its speed and how it runs below, as `plan` has it. `stepped`: turning only
+/// as often as the one-cell drawing does.
+fn drawings(frame: &mut Frame, area: Rect, app: &App, fans: &[FanReading], plan: &Plan, stepped: bool) {
+    let Plan { rows, words, across } = *plan;
     let slot_w = area.width / across;
+    let slot_cols = usize::from(slot_w);
+    // `All▸` has no blank before it, as an unpicked fan has: one column keeps neighbours apart.
+    let speed_cols = slot_cols - usize::from(app.together && across > 1);
+    let one_line = |form| -> Vec<Line> {
+        fans.iter().enumerate().map(|(i, fan)| in_a_line(pick(i, app), fan, app, form)).collect()
+    };
+    let fits = |lines: &Vec<Line>| lines.iter().all(|l| l.width() <= slot_cols);
+    let one_line = (0..3).map(one_line).find(fits).filter(|_| words == 1);
     let mut turning: Option<Rect> = None;
     for (i, fan) in fans.iter().enumerate() {
         let at = i as u16;
@@ -288,25 +350,118 @@ fn drawings(frame: &mut Frame, area: Rect, app: &App, fans: &[FanReading]) -> u1
             Rect::new(area.x + at % across * slot_w, area.y + at / across * (rows + words), slot_w, rows + words);
         let cols = (rows * 2).min(slot_w - 2);
         let drawing = Rect::new(slot.x + (slot_w - cols) / 2, slot.y, cols, rows);
-        if fan_art::one(frame, drawing, app, fan) {
+        let turn = if stepped { app.spin.stepped(fan.index) } else { app.spin.turn(fan.index) };
+        let turns = fan_art::one(frame, drawing, app, fan, turn);
+        if stepped {
+            app.set_spinner(fan.index, drawing.as_position());
+        } else if turns {
             turning = Some(turning.map_or(drawing, |t| t.union(drawing)));
         }
         let row = |n: u16| Rect::new(slot.x, slot.y + rows + n, slot_w, 1);
-        frame.render_widget(speed_below(i, fan, app, words == 1, usize::from(slot_w)).centered(), row(0));
+        let line = one_line.as_ref().map_or_else(|| speed_below(i, fan, app, words == 1, speed_cols), |l| l[i].clone());
+        frame.render_widget(line.centered(), row(0));
         if words == 2 {
             let forms = [fans::mode_now(fan, true, app), fans::mode_now(fan, false, app), briefly(fan, app)];
-            let state = forms.into_iter().find(|s| width(s) <= usize::from(slot_w)).unwrap_or_else(|| vec![mark(app)]);
+            let state = forms.into_iter().find(|s| width(s) <= slot_cols).unwrap_or_else(|| vec![mark(app)]);
             frame.render_widget(Line::from(state).centered(), row(1));
         }
     }
     app.set_spin_area(turning);
-    (rows + words) * count.div_ceil(across)
+}
+
+/// `▸Fan 0 1,349 rpm Fixed` in the one line below a drawing; without the name in form 1, nor `rpm` in
+/// form 2.
+fn in_a_line(pick: Span<'static>, fan: &FanReading, app: &App, form: usize) -> Line<'static> {
+    let theme = &app.theme;
+    let mut spans = vec![pick];
+    if form < 1 {
+        spans.push(Span::styled(format!("Fan {} ", fan.index), theme.text()));
+    }
+    spans.push(speed(fan, app));
+    if form < 2 {
+        spans.push(Span::styled(" rpm", theme.dim()));
+    }
+    if is_wrong(fan, app) {
+        spans.push(Span::raw(" "));
+        spans.extend(briefly(fan, app));
+        // Before the next fan's `All▸`.
+        spans.extend(app.together.then(|| Span::raw(" ")));
+    } else {
+        // The badge has a space on either side.
+        spans.extend(fans::mode_word(fan, app));
+    }
+    Line::from(spans)
+}
+
+/// The groups' temperatures in `area`, and in its last row what the keys do, when that is `spare`.
+fn temps_and_hint(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot, spare: bool) {
+    let hinted = spare && hint(frame, below(area, area.height.saturating_sub(1)), app);
+    temps::column(frame, Rect { height: area.height - u16::from(hinted), ..area }, app, snapshot);
+}
+
+/// What the keys do where they act on a fan, or that this anemo only looks; from long to short. None
+/// where it only reads for another reason: that is said instead.
+fn hints(app: &App) -> &'static [&'static str] {
+    let fans = app.snapshot().map_or(0, |s| s.fans.len());
+    match app.read_only() {
+        Some(ReadOnly::View) => &["view only · ? keys", "view only"],
+        Some(_) => &[],
+        None if fans > 1 => {
+            &["j/k fan · space mode · +/- rpm · ? keys", "j/k · space · +/- · ? keys", "j/k · space · ?", "? keys"]
+        }
+        None => &["space mode · +/- rpm · ? keys", "space · +/- · ? keys", "space · ?", "? keys"],
+    }
+}
+
+/// The longest hint there is room for in a row. Whether there was one.
+fn hint(frame: &mut Frame, row: Rect, app: &App) -> bool {
+    let words = hints(app).iter().find(|h| h.chars().count() <= usize::from(row.width));
+    let Some(words) = words.filter(|_| !row.is_empty()) else { return false };
+    frame.render_widget(Line::styled(*words, app.theme.dim()), row);
+    true
+}
+
+/// `CPU 88° · GPU 63°` in the one row left below the drawings, and at its end a hint, when there is
+/// room for one beside the two hottest, or the hottest.
+fn foot(frame: &mut Frame, row: Rect, app: &App, snapshot: &Snapshot, hinted: bool) {
+    let theme = &app.theme;
+    let cols = usize::from(row.width);
+    let mut parts: Vec<[Span; 2]> = Vec::new();
+    let mut cpu = false;
+    // The hottest first, so the first of the two kinds of cores is the hotter.
+    for s in temps::groups(snapshot, snapshot.groups().len().saturating_sub(1)) {
+        let of_cpu = matches!(s.group, Group::CpuPerformance | Group::CpuEfficiency);
+        let Some(max) = s.max.filter(|_| charted(s.group) && !(of_cpu && cpu)) else { continue };
+        cpu |= of_cpu;
+        let name = if of_cpu { "CPU" } else { group_short(s.group) };
+        let name = Span::styled(format!("{name} "), Style::new().fg(theme.group_series(s.group)));
+        let heat = Style::new().fg(theme.heat(max)).add_modifier(Modifier::BOLD);
+        parts.push([name, Span::styled(format!("{max:.0}°"), heat)]);
+    }
+    let shown = |most: usize| {
+        let mut spans = Vec::new();
+        for part in &parts[..most.min(parts.len())] {
+            spans.extend((!spans.is_empty()).then(|| Span::styled(" · ", theme.dim())));
+            spans.extend(part.clone());
+        }
+        Line::from(spans)
+    };
+    let words = [2, 1].into_iter().filter(|_| hinted).find_map(|most| {
+        let room = cols.checked_sub(shown(most).width() + 2)?;
+        hints(app).iter().find(|h| h.chars().count() <= room)
+    });
+    let room = cols - words.map_or(0, |w| w.chars().count() + 2);
+    let figures = (0..=parts.len()).rev().map(shown).find(|l| l.width() <= room).unwrap_or_default();
+    frame.render_widget(figures, row);
+    if let Some(words) = words {
+        frame.render_widget(Line::styled(*words, theme.dim()).right_aligned(), row);
+    }
 }
 
 /// `▸Fan 0 1,349 rpm` below a drawing, or less of it; with the mark when it has to tell alone.
 fn speed_below(position: usize, fan: &FanReading, app: &App, alone: bool, cols: usize) -> Line<'static> {
     let theme = &app.theme;
-    let forms = (0..3).map(|form| {
+    let forms = (0..4).map(|form| {
         let mut spans = vec![pick(position, app)];
         if alone && is_wrong(fan, app) {
             spans.push(mark(app));
@@ -314,14 +469,14 @@ fn speed_below(position: usize, fan: &FanReading, app: &App, alone: bool, cols: 
         if form < 1 {
             spans.push(Span::styled(format!("Fan {} ", fan.index), theme.text()));
         }
-        spans.push(speed(fan, app));
+        spans.push(if form < 3 { speed(fan, app) } else { kilo(fan, app) });
         if form < 2 {
             spans.push(Span::styled(" rpm", theme.dim()));
         }
         Line::from(spans)
     });
     let forms: Vec<Line> = forms.collect();
-    forms.iter().find(|l| l.width() <= cols).unwrap_or(&forms[2]).clone()
+    forms.iter().find(|l| l.width() <= cols).unwrap_or(&forms[3]).clone()
 }
 
 /// The fans in a row, from all that is said of each down to the speeds: `⣷ Fan 0 1,349 rpm Curve`.

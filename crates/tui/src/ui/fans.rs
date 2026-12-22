@@ -207,6 +207,13 @@ pub(super) fn mode_now(fan: &FanReading, company: bool, app: &App) -> Vec<Span<'
     state.into_iter().chain(beside.into_iter().chain(note).map(|(n, style)| Span::styled(n, style))).collect()
 }
 
+/// The mode a fan runs in or is on its way to, alone and without its icon: for where there is little
+/// room.
+pub(super) fn mode_word(fan: &FanReading, app: &App) -> Option<Span<'static>> {
+    let shown = app.shown(fan);
+    shown.mode().map(|mode| lit_word(mode, matches!(shown, Shown::Going(_)), Icons::NONE, &app.theme))
+}
+
 /// The fans together: a gauge over the range they share, filled to their average speed, the
 /// handle at the speed anemo holds them all at; then whether it does, and the range.
 fn together_lines(
