@@ -38,11 +38,17 @@ class Anemo < Formula
         anemo --view
       If anemo is ever killed while it holds a fan, hand the fans back with:
         anemo --restore
+      To have fans follow their curves with no anemo open, install the daemon:
+        anemo daemon install
+      It keeps its own copy of anemo: after brew upgrade, run that again.
+      Before brew uninstall anemo, take the daemon away:
+        anemo daemon uninstall
     EOS
   end
 
   test do
     assert_equal "anemo #{version}", shell_output("#{bin}/anemo --version").strip
+    assert_match "uninstall", shell_output("#{bin}/anemo daemon --help")
   end
 end
 FORMULA

@@ -9,12 +9,15 @@ pub const USAGE: &str = "anemo: fans and temperatures of your Mac, in the termin
 
 usage: anemo [--view] [--interval SECONDS] [--no-icons]
        anemo --restore
+       anemo daemon install|status|apply|uninstall
 
 Controlling the fans needs root: anemo runs itself through sudo, which asks for your
 password. sudo anemo does the same. A Mac without fans is not asked.
 
 To hold one fan some Macs must let go of all of them, an M3 Pro while its fans rest.
 Then the others follow their own curves, and go back to the Mac with that one.
+
+The daemon has fans follow their curves with no anemo open: anemo daemon --help.
 
   --view         only read, with no password (not with --restore)
   --interval S   seconds between reads (default 1, from 0.25 to 10)

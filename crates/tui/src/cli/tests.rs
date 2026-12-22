@@ -80,7 +80,7 @@ fn a_view_does_not_restore() {
 }
 
 #[test]
-fn the_daemon_has_commands_of_its_own_which_the_usage_does_not_tell_of_yet() {
+fn the_daemon_has_commands_of_its_own_which_the_usage_tells_of() {
     for (words, daemon) in [
         (&["run"][..], Daemon::Run { log: false }),
         (&["run", "--log"], Daemon::Run { log: true }),
@@ -97,5 +97,5 @@ fn the_daemon_has_commands_of_its_own_which_the_usage_does_not_tell_of_yet() {
         assert_eq!(parse_str(help), Parsed::Exit(DAEMON_USAGE.into()));
     }
     assert!(matches!(parse_str(&["daemon", "stop"]), Parsed::Fail(_)));
-    assert!(!USAGE.contains("daemon"));
+    assert!(USAGE.contains("anemo daemon install|status|apply|uninstall"));
 }
