@@ -838,6 +838,8 @@ async fn event_loop(
     let mut frames = time::interval(spin::FRAME);
     frames.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut others = Others::new();
+    // Woken only to turn the fans, which most frames of a small drawing do not show.
+    let mut only_turns = false;
     let result = loop {
         edits.hand_on(app, files, Instant::now());
         // A simulated Mac runs no other anemo, and the processes of this one say nothing about it.
@@ -845,13 +847,15 @@ async fn event_loop(
         others.look(app, Instant::now(), who_else);
         app.advance_spin(Instant::now());
         app.watch_unlock(Instant::now());
-        let drawn = terminal.draw(|frame| {
-            ui::render(frame, app);
-            #[cfg(feature = "demo")]
-            demo::stamp(frame.buffer_mut());
-        });
-        if let Err(e) = drawn {
-            break Err(e);
+        if !std::mem::take(&mut only_turns) || app.spins_anew() {
+            let drawn = terminal.draw(|frame| {
+                ui::render(frame, app);
+                #[cfg(feature = "demo")]
+                demo::stamp(frame.buffer_mut());
+            });
+            if let Err(e) = drawn {
+                break Err(e);
+            }
         }
         tokio::select! {
             message = messages.recv() => match message {
@@ -896,7 +900,7 @@ async fn event_loop(
                 None => break Ok(()),
             },
             Some(found) = others.answers.recv() => others.found(app, found, Instant::now()),
-            _ = frames.tick(), if app.spin_drawn() => {}
+            _ = frames.tick(), if app.spin_drawn() => only_turns = true,
             told = signals.next() => match told {
                 Told::End => break Ok(()),
                 Told::Resumed => {

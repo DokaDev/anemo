@@ -31,7 +31,7 @@ use crate::theme::Theme;
 /// SMC keys are four characters.
 const KEY_W: usize = 4;
 /// `Tp0c ▇  87.8°`: the key, the bar, the value right-aligned in five, and its mark.
-const CELL_W: usize = KEY_W + 1 + 1 + 1 + 5 + 1;
+pub(super) const CELL_W: usize = KEY_W + 1 + 1 + 1 + 5 + 1;
 /// The room between cells.
 const GAP: usize = 3;
 /// The bar, by eighths, over this range of °C.
@@ -48,7 +48,12 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
     let block = panel(theme, title).padding(Padding::horizontal(1));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    list(frame, inner, app, snapshot);
+}
 
+/// The sensors themselves, in the whole of `inner`.
+pub(super) fn list(frame: &mut Frame, inner: Rect, app: &App, snapshot: &Snapshot) {
+    let theme = &app.theme;
     let width = usize::from(inner.width);
     let per_row = ((width + GAP) / (CELL_W + GAP)).max(1);
     let mut lines = Vec::new();

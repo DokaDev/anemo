@@ -78,8 +78,38 @@ pub fn fan_speeds(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot)
 }
 
 pub fn temperatures(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
+    let series = groups(app, snapshot);
+    let (lo, hi) = temperature_bounds(values(&series));
+    let labels = [lo, (lo + hi) / 2.0, hi].map(|v| format!("{v:.0}°")).to_vec();
+    let title = format!("{}Hottest °C", app.icons.hottest());
+    draw(frame, area, &app.theme, &title, &series, (lo, hi), labels, app.window());
+}
+
+/// The same lines alone, for a pane with few rows: no border, no legend (the figures beside it have
+/// its colours), and how far back it reaches in its corner.
+pub fn bare_temperatures(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
+    let theme = &app.theme;
+    let series = groups(app, snapshot);
+    let (lo, hi) = temperature_bounds(values(&series));
+    let labels = [lo, hi].map(|v| format!("{v:.0}°")).to_vec();
+    let chart = Chart::new(datasets(&series))
+        .style(theme.text())
+        .x_axis(Axis::default().bounds([-app.window().as_secs_f64(), 0.0]))
+        .y_axis(Axis::default().bounds([lo, hi]).labels(labels).style(theme.dim()))
+        .legend_position(None);
+    frame.render_widget(chart, area);
+    let back = format!("-{}", format::span(app.window()));
+    let left = 5;
+    if area.height > 2 && area.width > left + back.len() as u16 {
+        let corner = Rect::new(area.x + left, area.bottom() - 1, back.len() as u16, 1);
+        frame.render_widget(Line::styled(back, theme.dim()), corner);
+    }
+}
+
+/// The hottest sensor of each charted group over the window.
+fn groups(app: &App, snapshot: &Snapshot) -> Vec<Series> {
     let (step, window) = (app.interval.as_secs_f64(), app.window().as_secs_f64());
-    let series: Vec<Series> = snapshot
+    snapshot
         .groups()
         .into_iter()
         .filter(|g| charted(*g))
@@ -91,11 +121,7 @@ pub fn temperatures(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapsho
                 runs: runs(app.group_history(g)?, step, window),
             })
         })
-        .collect();
-    let (lo, hi) = temperature_bounds(values(&series));
-    let labels = [lo, (lo + hi) / 2.0, hi].map(|v| format!("{v:.0}°")).to_vec();
-    let title = format!("{}Hottest °C", app.icons.hottest());
-    draw(frame, area, &app.theme, &title, &series, (lo, hi), labels, app.window());
+        .collect()
 }
 
 /// The y range for fan speeds: the window's data with 300 rpm of room, in steps of 500, at
@@ -125,6 +151,19 @@ fn min_max(values: impl Iterator<Item = f64>) -> (f64, f64) {
     values.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)))
 }
 
+fn datasets(series: &[Series]) -> Vec<Dataset<'_>> {
+    let lines = series.iter().flat_map(|s| s.runs.iter().map(move |run| (s, run)));
+    lines
+        .map(|(s, run)| {
+            Dataset::default()
+                .marker(Marker::Braille)
+                .graph_type(GraphType::Line)
+                .style(Style::new().fg(s.color))
+                .data(run)
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw(
     frame: &mut Frame,
@@ -136,22 +175,10 @@ fn draw(
     y_labels: Vec<String>,
     window: Duration,
 ) {
-    let datasets: Vec<Dataset> = series
-        .iter()
-        .flat_map(|s| {
-            s.runs.iter().map(|run| {
-                Dataset::default()
-                    .marker(Marker::Braille)
-                    .graph_type(GraphType::Line)
-                    .style(Style::new().fg(s.color))
-                    .data(run)
-            })
-        })
-        .collect();
     let x_labels =
         vec![format!("-{}", format::span(window)), format!("-{}", format::span(window / 2)), "now".to_owned()];
     // The legend goes in the title, where it covers no data.
-    let chart = Chart::new(datasets)
+    let chart = Chart::new(datasets(series))
         .block(
             panel_titled(legend_title(theme, title, series, usize::from(area.width).saturating_sub(4)))
                 .border_style(theme.border()),

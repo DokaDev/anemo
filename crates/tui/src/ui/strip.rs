@@ -12,7 +12,7 @@
 use anemo_core::fan::FanReading;
 use anemo_core::sample::Snapshot;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
@@ -20,10 +20,10 @@ use ratatui::widgets::Paragraph;
 use super::fans;
 use crate::app::App;
 use crate::format;
+use crate::spin::SHAPES;
 
-/// A turn of the small drawing, clockwise: a gap going round the cell's eight dots. A frame turns
-/// a fan less than an eighth (`spin::MOST_A_STEP`), so none is skipped.
-const TURN: [&str; 8] = ["⣷", "⣯", "⣟", "⡿", "⢿", "⣻", "⣽", "⣾"];
+/// A turn of the small drawing, clockwise: a gap going round the cell's eight dots.
+const TURN: [&str; SHAPES] = ["⣷", "⣯", "⣟", "⡿", "⢿", "⣻", "⣽", "⣾"];
 
 /// Draws the strip at the top of `area` when that leaves the page the `need` rows it takes, and
 /// returns what is left for the page. Without fans that is all of it.
@@ -40,28 +40,26 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot, nee
     let Some(lines) = fitting else { return area };
     let [strip, page] = Layout::vertical([Constraint::Length(rows), Constraint::Min(0)]).areas(area);
     frame.render_widget(Paragraph::new(lines), strip);
-    let turning = (strip.y..)
-        .zip(fans)
-        .filter(|(_, fan)| app.spin.turning(fan.index))
-        .map(|(y, _)| Rect::new(strip.x + 1, y, 1, 1))
-        .reduce(Rect::union);
-    app.set_spin_area(turning);
+    for (y, fan) in (strip.y..).zip(fans) {
+        app.set_spinner(fan.index, Position::new(strip.x + 1, y));
+    }
     page
 }
 
-fn line(fan: &FanReading, speed: bool, company: bool, app: &App) -> Line<'static> {
+/// The small drawing of a fan, in the colour of its place in its range as it turns.
+pub(super) fn small(fan: &FanReading, app: &App) -> Span<'static> {
     let theme = &app.theme;
-    let drawing = if app.spin.turning(fan.index) {
+    let colour = if app.spin.turning(fan.index) {
         fan.fraction().map_or(theme.text(), |place| Style::new().fg(theme.fan_level(place)))
     } else {
         theme.dim()
     };
-    let at = (app.spin.turn(fan.index) * TURN.len() as f64) as usize % TURN.len();
-    let mut spans = vec![
-        Span::raw(" "),
-        Span::styled(TURN[at], drawing),
-        Span::styled(format!(" Fan {} ", fan.index), theme.text()),
-    ];
+    Span::styled(TURN[app.spin.shape(fan.index)], colour)
+}
+
+fn line(fan: &FanReading, speed: bool, company: bool, app: &App) -> Line<'static> {
+    let theme = &app.theme;
+    let mut spans = vec![Span::raw(" "), small(fan, app), Span::styled(format!(" Fan {} ", fan.index), theme.text())];
     if speed {
         let rpm = fan.actual.map_or_else(|| "—".to_owned(), format::rpm);
         spans.push(Span::styled(format!("{rpm:>6}"), theme.text().add_modifier(Modifier::BOLD)));

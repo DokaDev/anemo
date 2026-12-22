@@ -161,36 +161,10 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, app: &App, fans: &[FanReadin
     let theme = &app.theme;
     let mut turning: Option<Rect> = None;
     for (i, (fan, slot)) in fans.iter().zip(slots.iter()).enumerate() {
-        let x = slot.x + (slot.width - cols) / 2;
-        let spins = app.spin.turning(fan.index);
-        let drawing = Rect::new(x, top, cols, rows);
-        if spins {
+        let drawing = Rect::new(slot.x + (slot.width - cols) / 2, top, cols, rows);
+        if one(frame, drawing, app, fan) {
             turning = Some(turning.map_or(drawing, |t| t.union(drawing)));
         }
-        let (blade, hub) = if spins {
-            let blade = fan.fraction().map_or(theme.text(), |place| Style::new().fg(theme.fan_level(place)));
-            (blade, theme.text())
-        } else {
-            (theme.dim(), theme.dim())
-        };
-        let lines: Vec<Line> = art(usize::from(cols), usize::from(rows), app.spin.turn(fan.index))
-            .into_iter()
-            .map(|row| {
-                Line::from(
-                    row.into_iter()
-                        .map(|dots| {
-                            let style = match dots.part() {
-                                Some(Part::Blade) => blade,
-                                Some(Part::Hub) => hub,
-                                Some(Part::Ring) | None => theme.border(),
-                            };
-                            Span::styled(dots.symbol().to_string(), style)
-                        })
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .collect();
-        frame.render_widget(Paragraph::new(lines), drawing);
         let name = if app.together || i == app.selected {
             Line::from(vec![
                 Span::styled("▸", theme.heading()),
@@ -203,4 +177,28 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, app: &App, fans: &[FanReadin
         frame.render_widget(Paragraph::new(name), Rect::new(slot.x, top + rows, slot.width, 1));
     }
     turning
+}
+
+/// Draws one fan in the whole of `drawing`. Whether it turns.
+pub(super) fn one(frame: &mut Frame, drawing: Rect, app: &App, fan: &FanReading) -> bool {
+    let theme = &app.theme;
+    let spins = app.spin.turning(fan.index);
+    let (blade, hub) = if spins {
+        let blade = fan.fraction().map_or(theme.text(), |place| Style::new().fg(theme.fan_level(place)));
+        (blade, theme.text())
+    } else {
+        (theme.dim(), theme.dim())
+    };
+    let dots = |dots: Dots| {
+        let style = match dots.part() {
+            Some(Part::Blade) => blade,
+            Some(Part::Hub) => hub,
+            Some(Part::Ring) | None => theme.border(),
+        };
+        Span::styled(dots.symbol().to_string(), style)
+    };
+    let rows = art(usize::from(drawing.width), usize::from(drawing.height), app.spin.turn(fan.index));
+    let lines: Vec<Line> = rows.into_iter().map(|row| row.into_iter().map(dots).collect()).collect();
+    frame.render_widget(Paragraph::new(lines), drawing);
+    spins
 }

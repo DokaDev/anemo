@@ -9,7 +9,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::Color;
 
 use super::render;
@@ -27,7 +27,7 @@ fn machine() -> Machine {
 }
 
 /// An app fed one snapshot from `smc` at each of `times` (after a common start).
-fn app_from(smc: FakeSmc, times: &[Duration]) -> App {
+pub(super) fn app_from(smc: FakeSmc, times: &[Duration]) -> App {
     let mut sampler = Sampler::discover(smc).unwrap();
     let mut app = App::new(machine(), Duration::from_secs(1), Theme::new(Depth::TrueColor));
     let t0 = Instant::now();
@@ -41,11 +41,11 @@ fn app() -> App {
     app_from(FakeSmc::m3_pro(), &(0..5).map(Duration::from_secs).collect::<Vec<_>>())
 }
 
-fn press(app: &mut App, code: KeyCode) {
+pub(super) fn press(app: &mut App, code: KeyCode) {
     app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
 }
 
-fn draw(app: &App, width: u16, height: u16) -> String {
+pub(super) fn draw(app: &App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|frame| render(frame, app)).unwrap();
     text(terminal.backend().buffer())
@@ -62,14 +62,14 @@ fn text(buffer: &Buffer) -> String {
 }
 
 #[track_caller]
-fn assert_shows(screen: &str, wanted: &[&str]) {
+pub(super) fn assert_shows(screen: &str, wanted: &[&str]) {
     for w in wanted {
         assert!(screen.contains(w), "{w:?} is not on the screen:\n{screen}");
     }
 }
 
 #[track_caller]
-fn assert_hides(screen: &str, unwanted: &[&str]) {
+pub(super) fn assert_hides(screen: &str, unwanted: &[&str]) {
     for u in unwanted {
         assert!(!screen.contains(u), "{u:?} is on the screen:\n{screen}");
     }
@@ -685,9 +685,14 @@ fn every_page_draws_the_fans_turning() {
     }
 }
 
-/// The rows of the screen the strip draws in, below the header, as text.
+/// The rows of the screen the strip draws in, below the header if there is one, as text.
 fn strip_lines(screen: &str) -> Vec<&str> {
-    screen.lines().skip(1).take_while(|l| l.contains(" Fan ") && !l.contains('╭')).map(str::trim_end).collect()
+    screen
+        .lines()
+        .skip(usize::from(screen.starts_with(" anemo")))
+        .take_while(|l| l.contains(" Fan ") && !l.contains('╭'))
+        .map(str::trim_end)
+        .collect()
 }
 
 #[test]
@@ -752,7 +757,7 @@ fn the_strip_turns_with_its_fans_and_nothing_else_moves() {
     for (i, page) in (0u32..).zip(['2', '3']) {
         press(&mut app, KeyCode::Char(page));
         let before = draw(&app, 80, 24);
-        assert_eq!(app.spin_area(), Some(Rect::new(1, 1, 1, 2)), "page {page}");
+        assert_eq!(app.spinners(), [(0, Position::new(1, 1)), (1, Position::new(1, 2))], "page {page}");
         for step in 1..=20 {
             app.advance_spin(t0 + FRAME * (i * 20 + step));
         }
@@ -785,7 +790,7 @@ fn a_stopped_fan_is_still_in_the_strip_and_asks_for_no_frames() {
         }
         let before = (draw(&one, 80, 24), draw(&none, 80, 24));
         // Only fan 1 turns; then neither.
-        assert_eq!(one.spin_area(), Some(Rect::new(1, 2, 1, 1)));
+        assert_eq!(one.spinners(), [(1, Position::new(1, 2))]);
         assert!(!none.spin_drawn(), "a still screen is drawn again every frame");
         for app in [&mut one, &mut none] {
             for step in 1..=20 {
@@ -856,15 +861,14 @@ fn the_strip_has_nothing_for_the_mouse() {
 fn a_narrow_strip_drops_the_speeds_then_goes_but_never_cuts_how_a_fan_runs() {
     let mut app = with_control(app(), vec![(0, FanControl::Failed(ControlError::Busy)), (1, FanControl::System)], None);
     app.advance_spin(Instant::now());
-    for page in ['2', '3'] {
-        press(&mut app, KeyCode::Char(page));
-        assert_eq!(strip_lines(&draw(&app, 37, 24))[0], " ⣷ Fan 0  1,349 rpm   Mac  · not held");
-        for width in [36, 25] {
-            assert_eq!(strip_lines(&draw(&app, width, 24)), [" ⣷ Fan 0  Mac  · not held", " ⣷ Fan 1  Mac"]);
-        }
-        assert!(strip_lines(&draw(&app, 24, 24)).is_empty());
-        assert!(!app.spin_drawn());
+    // The curve page is never that narrow.
+    press(&mut app, KeyCode::Char('2'));
+    assert_eq!(strip_lines(&draw(&app, 37, 24))[0], " ⣷ Fan 0  1,349 rpm   Mac  · not held");
+    for width in [36, 25] {
+        assert_eq!(strip_lines(&draw(&app, width, 24)), [" ⣷ Fan 0  Mac  · not held", " ⣷ Fan 1  Mac"]);
     }
+    assert!(strip_lines(&draw(&app, 24, 24)).is_empty());
+    assert!(!app.spin_drawn());
 }
 
 #[test]
@@ -931,16 +935,16 @@ fn the_fans_keep_turning_beside_the_help_and_rest_under_it() {
     let screen = draw(&app, 140, 45);
     assert!(fan_drawing(&screen) > 100, "{screen}");
     assert!(app.spin_drawn());
-    // At 60×40 the help covers them both: nothing turning is in view.
+    // At 60×20 the help covers them both: nothing turning is in view.
     press(&mut app, KeyCode::Char('?'));
-    draw(&app, 60, 40);
-    assert!(app.spin_drawn(), "no drawings at 60×40 to cover");
+    draw(&app, 60, 20);
+    assert!(app.spin_drawn(), "no drawings at 60×20 to cover");
     press(&mut app, KeyCode::Char('?'));
-    let screen = draw(&app, 60, 40);
-    assert_eq!(braille_in(&screen, 0..40, 0..28), 0, "{screen}");
+    let screen = draw(&app, 60, 20);
+    assert_eq!(braille_in(&screen, 0..20, 0..28), 0, "{screen}");
     assert!(!app.spin_drawn());
     press(&mut app, KeyCode::Char('?'));
-    draw(&app, 60, 40);
+    draw(&app, 60, 20);
     assert!(app.spin_drawn());
 }
 
@@ -977,7 +981,7 @@ fn drawing_rects(buffer: &Buffer) -> Vec<(u16, u16, u16, u16)> {
         .collect()
 }
 
-fn draw_buffer(app: &App, width: u16, height: u16) -> Buffer {
+pub(super) fn draw_buffer(app: &App, width: u16, height: u16) -> Buffer {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|frame| render(frame, app)).unwrap();
     terminal.backend().buffer().clone()
@@ -1041,11 +1045,11 @@ fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
     MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }
 }
 
-fn down(column: u16, row: u16) -> MouseEvent {
+pub(super) fn down(column: u16, row: u16) -> MouseEvent {
     mouse(MouseEventKind::Down(MouseButton::Left), column, row)
 }
 
-fn drag(column: u16, row: u16) -> MouseEvent {
+pub(super) fn drag(column: u16, row: u16) -> MouseEvent {
     mouse(MouseEventKind::Drag(MouseButton::Left), column, row)
 }
 
@@ -1054,7 +1058,7 @@ fn up(column: u16, row: u16) -> MouseEvent {
 }
 
 /// The bar of what `slides` moves, as the last frame drew it.
-fn bar(app: &App, slides: Slides) -> Rect {
+pub(super) fn bar(app: &App, slides: Slides) -> Rect {
     app.sliders().into_iter().find(|s| s.slides == slides).unwrap_or_else(|| panic!("no bar for {slides:?}")).bar
 }
 
@@ -1280,6 +1284,7 @@ fn the_wheel_scrolls_the_sensors_and_picks_fans_but_leaves_curves_alone() {
     wheel(&mut app, MouseEventKind::ScrollUp);
     assert_eq!(app.scroll, 1);
     press(&mut app, KeyCode::Char('1'));
+    draw(&app, 140, 45);
     wheel(&mut app, MouseEventKind::ScrollDown);
     assert_eq!(app.selected, 1);
     press(&mut app, KeyCode::Char('3'));
@@ -1467,7 +1472,7 @@ fn each_fan_shows_mac_fixed_and_curve_with_the_one_it_runs_in_lit() {
 }
 
 /// Fan 0 held on a Mac that runs none therefore, and fan 1 so; the fans read as they would.
-fn first_held(fan0: FanControl, fan1: FanControl) -> App {
+pub(super) fn first_held(fan0: FanControl, fan1: FanControl) -> App {
     let smc = FakeSmc::m3_pro();
     smc.set_u8("Ftst", 1);
     smc.set_u8("F0Md", 1);
@@ -1565,6 +1570,10 @@ fn the_strip_and_the_curve_page_say_with_which_fan_one_goes() {
         let strip = |app: &App, width| strip_lines(&draw(app, width, 24)).iter().map(|l| l.to_string()).collect();
         let lines: Vec<String> = strip(&app, 80);
         assert_eq!(lines, [first, " ⣷ Fan 1  1,495 rpm   Curve  · with fan 0"]);
+        if page == '3' {
+            // The curve page is never narrower than its chart takes.
+            continue;
+        }
         // Narrower: which one goes first, then the speeds. How it runs is never cut.
         let lines: Vec<String> = strip(&app, 41);
         assert_eq!(lines, [first, " ⣷ Fan 1  1,495 rpm   Curve  · with fan 0"]);
