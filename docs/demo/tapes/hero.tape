@@ -34,7 +34,7 @@ Sleep 5s
 Screenshot overview.png
 Sleep 500ms
 Type "2"
-Wait+Screen /Battery/
+Wait+Screen /Sensors · 243/
 Sleep 1s
 Screenshot sensors.png
 Sleep 1500ms

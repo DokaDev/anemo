@@ -4,7 +4,7 @@ Set Shell "bash"
 Set FontFamily "JetBrainsMono Nerd Font"
 Set FontSize 15
 Set Columns 150
-Set Rows 40
+Set Rows 37
 Set Padding 12
 Set Theme "TokyoNight"
 Set TypingSpeed 70ms
