@@ -33,7 +33,9 @@
 //! - a mode key must be a one-byte `ui8 ` and a target a four-byte `flt `, else the fan is left
 //!   alone.
 //! - a held fan the system took back (after sleep, say) is taken again after [`RETAKE_EVERY`],
-//!   a few times at most.
+//!   a few times at most. So is one whose target reads below its minimum, which anemo never writes:
+//!   it rests though its mode still reads manual. And the guard goes by the target that reads, not
+//!   by the one it wrote.
 //!
 //! A fan can also follow a [`Curve`]: each sample, the hottest CPU or GPU sensor, smoothed over a
 //! few seconds (`curve::smoothed`, since that maximum jumps by degrees from second to second),
@@ -257,6 +259,8 @@ struct Slot {
     chosen: bool,
     /// The speed it turned at in the last sample.
     actual: Option<f64>,
+    /// The target it read in the last sample, unless anemo has written one since.
+    reads: Option<f64>,
     /// When the mode was last written or retried.
     last_try: Instant,
     /// When taking began, or the unlock for it, for the timeouts.
@@ -314,6 +318,11 @@ impl Slot {
         read_u8(smc, self.mode) == Ok(1)
             && read_f32(smc, self.target)
                 .is_ok_and(|t| at(t, 0.0) || at(t, self.min) || self.written.is_some_and(|w| at(t, w)))
+    }
+
+    /// Its target reads lower than `rpm`, by more than a rounding.
+    fn reads_below(&self, rpm: f64) -> bool {
+        self.reads.is_some_and(|target| target < rpm - 1.0)
     }
 
     /// It follows this curve, or is being taken to.
@@ -429,6 +438,7 @@ impl Controller {
                     state: FanControl::System,
                     chosen: false,
                     actual: f.actual,
+                    reads: None,
                     last_try: now,
                     taking_since: now,
                     unlocking: false,
@@ -622,7 +632,8 @@ impl Controller {
         self.now = now;
         if let Some(snap) = snapshot {
             for slot in &mut self.slots {
-                slot.actual = snap.fans.iter().find(|f| f.index == slot.index).and_then(|f| f.actual);
+                let fan = snap.fans.iter().find(|f| f.index == slot.index);
+                (slot.actual, slot.reads) = (fan.and_then(|f| f.actual), fan.and_then(|f| f.target));
             }
             self.hottest = snap.hottest();
             self.smoothed =
@@ -685,7 +696,8 @@ impl Controller {
                     let mode =
                         snapshot.and_then(|s| s.fans.iter().find(|f| f.index == slot.index)).and_then(|f| f.mode);
                     let taken_back = mode.is_some_and(|m| m != FanMode::Manual);
-                    if taken_back && since_try >= RETAKE_EVERY {
+                    let rests = snapshot.is_some() && slot.reads_below(slot.min);
+                    if (taken_back || rests) && since_try >= RETAKE_EVERY {
                         self.retake(smc, i, target, now);
                     }
                 }
@@ -939,7 +951,7 @@ impl Controller {
         match write_f32(smc, self.slots[i].target, rpm) {
             Ok(()) => {
                 let slot = &mut self.slots[i];
-                slot.written = Some(rpm);
+                (slot.written, slot.reads) = (Some(rpm), None);
                 slot.state = if slot.curve.is_some() {
                     slot.eased = rpm;
                     FanControl::Following { target: rpm }
@@ -1101,7 +1113,9 @@ impl Controller {
                     FanControl::Held { .. } | FanControl::Following { .. } | FanControl::Taking { .. } if hand_back => {
                         self.give_up(smc, i, ControlError::Blind)
                     }
-                    FanControl::Held { target } | FanControl::Following { target } if target < max => {
+                    FanControl::Held { target } | FanControl::Following { target }
+                        if target < max || self.slots[i].reads_below(max) =>
+                    {
                         self.hold_at(smc, i, max)
                     }
                     FanControl::Taking { .. } => self.slots[i].state = FanControl::Taking { target: max },

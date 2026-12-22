@@ -830,6 +830,104 @@ fn a_fan_the_system_took_back_is_taken_again_a_few_times_at_most() {
 }
 
 #[test]
+fn a_held_fan_whose_target_reads_as_at_rest_is_taken_again() {
+    // The system may write the target of a fan to 0 and leave its mode: it stops, held.
+    let mut r = one_along();
+    let along = r.fan(1);
+    for s in 1..8 {
+        r.tick(s * 1000);
+    }
+    let along_rpm = r.fan(1).target().unwrap();
+    for (at, key, rpm) in [(8000, "F0Tg", 2000.0), (9000, "F1Tg", along_rpm)] {
+        r.smc.set_flt(key, 0.0);
+        r.tick(at);
+        assert_eq!(r.smc.flt_of(key), Some(rpm as f32), "{key}, at the next reading");
+    }
+    assert_eq!((r.fan(0), modes(&r)), (held(2000.0), [Some(1); 3]));
+    assert!(matches!((r.fan(1), along), (FanControl::Following { .. }, FanControl::Following { .. })));
+    assert_eq!(r.control.status().along, [(1, 0)], "as before");
+}
+
+#[test]
+fn the_guard_goes_by_the_target_that_reads_and_not_by_the_one_it_wrote() {
+    let mut r = one_along();
+    heat(&mut r, 101.0, 1, 10);
+    assert_eq!((r.fan(0), r.fan(1)), (held(5349.0), following(5777.0)));
+    // Again and again, for longer than a fan is taken again otherwise.
+    for s in 10..60 {
+        r.smc.set_flt("F0Tg", 0.0);
+        r.smc.set_flt("F1Tg", 1458.0);
+        r.tick(s * 1000);
+        assert_eq!((r.smc.flt_of("F0Tg"), r.smc.flt_of("F1Tg")), (Some(5349.0), Some(5777.0)), "at {s} s");
+    }
+    assert_eq!((r.fan(0), r.fan(1)), (held(5349.0), following(5777.0)), "and not given up");
+    // Cooler, but not cool enough for the guard to let go, a fan at rest is still seen.
+    heat(&mut r, 92.0, 60, 75);
+    assert!(r.control.status().guard.is_some());
+    r.smc.set_flt("F0Tg", 0.0);
+    r.tick(75_000);
+    assert_eq!(r.smc.flt_of("F0Tg"), Some(5349.0));
+}
+
+#[test]
+fn a_target_that_only_shows_late_is_not_taken_for_one_at_rest() {
+    let mut r = one_held_by_the_unlock(|smc| {
+        // As a resting fan's is until anemo's own shows, some readings later.
+        smc.set_flt("F0Tg", 0.0);
+        smc.lag_writes("F0Tg", 4);
+    });
+    for s in 1..5 {
+        r.tick(s * 1000);
+    }
+    let taken = r.written().iter().filter(|w| *w == "F0Md=1").count();
+    assert_eq!((r.fan(0), taken, r.smc.flt_of("F0Tg")), (held(2000.0), 1, Some(2000.0)));
+}
+
+#[test]
+fn a_resting_fan_that_is_being_unlocked_is_not_counted_as_taken_back() {
+    let smc = FakeSmc::m3_pro();
+    smc.lock_manual(80);
+    for fan in ["F0Tg", "F1Tg"] {
+        smc.set_flt(fan, 0.0);
+    }
+    let mut r = rig(smc);
+    r.request(hold(0, 2000.0), 0);
+    for tenth in 1..=80 {
+        r.tick(tenth * 100);
+        assert!(matches!(r.fan(0), FanControl::Taking { .. }), "at {tenth}");
+    }
+    r.tick(8100);
+    assert_eq!((r.fan(0), modes(&r)), (held(2000.0), [Some(1); 3]));
+}
+
+#[test]
+fn a_target_another_program_sets_on_a_held_fan_is_not_fought_over() {
+    let mut r = one_along();
+    for s in 1..8 {
+        r.tick(s * 1000);
+    }
+    for target in [1350.0, 3000.0] {
+        r.smc.set_flt("F0Tg", target);
+        for s in 8..12 {
+            r.tick(s * 1000);
+        }
+        assert_eq!(r.smc.flt_of("F0Tg"), Some(target));
+    }
+}
+
+#[test]
+fn a_fan_the_system_keeps_at_rest_is_let_go_after_a_few_times() {
+    let mut r = one_along();
+    for n in 1..=MAX_RETAKES as u64 + 1 {
+        assert_eq!(r.fan(0), held(2000.0), "time {n}");
+        r.smc.set_flt("F0Tg", 0.0);
+        r.tick(1000 + n * 6000);
+    }
+    assert_eq!(r.fan(0), FanControl::Failed(ControlError::TakenBack));
+    assert_eq!((modes(&r), r.control.owns_any()), (BACK, false));
+}
+
+#[test]
 fn after_a_wake_a_retake_waits() {
     let mut r = rig(FakeSmc::m3_pro());
     r.request(hold(0, 2500.0), 0);
