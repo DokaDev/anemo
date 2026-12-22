@@ -203,8 +203,9 @@ anemo daemon uninstall   # hand the fans back, and take all of it away
 - `anemo --restore` is refused while it runs: it hands back by itself what a killed anemo held. To
   have a fan it follows back, set it to Mac in anemo.
 - `brew upgrade` replaces only the anemo you run. The daemon keeps its copy until you run
-  `anemo daemon install` again, and anemo tells you so as it opens. anemo 0.3 and older only read
-  while the daemon follows.
+  `anemo daemon install` again, and anemo tells you so as it opens.
+- anemo 0.3 only reads while the daemon follows. Quit any anemo older than 0.3 first: it knows
+  nothing of the daemon, and can take a fan that the daemon does not hold.
 
 To undo everything, in this order:
 
