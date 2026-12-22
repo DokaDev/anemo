@@ -2,6 +2,10 @@
 
 Fans and temperatures of your Apple Silicon Mac, in the terminal.
 
+![anemo on its three pages: both fans turning, one put on its curve and speeding up on a warm Mac while the other stays the Mac's, then the sensors and the curve](https://dokadev.github.io/anemo/demo/hero.gif)
+
+These are simulated values from a demo build of anemo that is not shipped, marked DEMO on screen.
+
 anemo reads the System Management Controller (SMC) directly: every fan's speed against its
 own minimum and maximum, and every temperature sensor the Mac has, found at run time and
 grouped into CPU performance cores, efficiency cores, GPU, SSD, battery and the rest. Two
@@ -9,19 +13,16 @@ time-series charts follow the fans and the hottest sensor of each group over the
 10 minutes, and when the terminal has room, each fan is drawn turning, faster as it speeds up
 (a pace of its own: a real fan turns far faster than a terminal can show).
 
-Below 78 columns or 14 rows, as in a tmux pane beside other work, it shows what fits: the fans
-first, down to one line, and always what is wrong with one. The keys that set a fan work there
-only while `▸` shows which.
-
 It also holds a fan at a speed you pick, or has it follow a
 temperature curve you draw, and hands it back to the system when you say so or when anemo
 ends. That needs root, so it asks for your password as it starts (through `sudo`); `anemo --view`
-only reads, and asks for nothing. A small root daemon that keeps curves running without the TUI comes next.
+only reads, and asks for nothing. A small root daemon can keep your curves running [with no anemo
+open](#with-no-anemo-open-the-daemon).
 
 ## Requirements
 
 - An Apple Silicon Mac (it is developed on an M3 Pro, `Mac15,7`). It does not build elsewhere.
-- Rust 1.93 (pinned in `rust-toolchain.toml`; rustup picks it up).
+- To build it, Rust 1.89 or newer (`rust-toolchain.toml` pins 1.93; rustup picks it up).
 - A terminal with truecolor for the full palette; others get the nearest 256 colours.
 - A [Nerd Font](https://www.nerdfonts.com) (v3) for the icons, or run with `--no-icons`.
 
@@ -33,15 +34,37 @@ brew install dokadev/tap/anemo
 
 Or build it (below), or unpack the archive of a [release](https://github.com/DokaDev/anemo/releases).
 
+## The pages
+
+**Overview** (`1`): every fan's speed against its own range, the hottest sensor and the average of
+each group, and a chart of each over time.
+
+![The overview: two fans turning, their speeds and the temperatures with a chart of each](https://dokadev.github.io/anemo/demo/overview.png)
+
+**Sensors** (`2`): every temperature sensor the Mac has, group by group.
+
+![The sensors page: every temperature sensor, grouped](https://dokadev.github.io/anemo/demo/sensors.png)
+
+**Curve** (`3`): the curve a fan follows, to edit point by point or start from a preset.
+
+![The curve page: a fan's curve over temperature, with the fan following it](https://dokadev.github.io/anemo/demo/curve.png)
+
+**Small panes.** Below 78 columns or 14 rows, as in a tmux pane beside other work, it shows what fits: the fans
+first, down to one line, and always what is wrong with one. The keys that set a fan work there
+only while `▸` shows which.
+
+![The overview in a pane 200 columns wide and 6 rows high: both fans, a graph of the temperatures and their figures side by side](https://dokadev.github.io/anemo/demo/small.png)
+
 ## Run
 
 ```sh
-cargo build --release -p anemo-tui
-./target/release/anemo                    # asks for your password, to control the fans
-./target/release/anemo --view             # only read, no password
-./target/release/anemo --interval 0.5     # read every half second
-./target/release/anemo --no-icons         # for a font without Nerd Font icons
+anemo                    # asks for your password, to control the fans
+anemo --view             # only read, no password
+anemo --interval 0.5     # read every half second
+anemo --no-icons         # for a font without Nerd Font icons
 ```
+
+From a checkout, `cargo build --release -p anemo-tui` makes it as `./target/release/anemo`.
 
 Started as you, anemo runs itself again through `/usr/bin/sudo`, which asks for the password (or
 does not, as your sudo is set up); anemo never sees it. Without the right one it does not open.
@@ -151,12 +174,67 @@ A value marked `~` on the sensors page has held exactly for 30 seconds: core and
 park at a fixed value while their cluster idles, so such a sensor is left out of its group's
 figures. The SSD and the battery move slowly and are never marked.
 
+## With no anemo open: the daemon
+
+anemo follows your curves while it is open. The daemon goes on with them when it is not, from the
+start of the Mac on: launchd runs a copy of anemo, as root.
+
+```sh
+anemo daemon install     # install it, or put this version in place of the one installed
+anemo daemon status      # whether it runs and what it does; needs no password
+anemo daemon apply       # have it follow the curves in your file, all of them, as they are now
+anemo daemon uninstall   # hand the fans back, and take all of it away
+```
+
+`install`, `apply` and `uninstall` ask for your password, through `sudo`.
+
+- It follows the fans you have on **Curve**. A fan you set to Mac or Fixed is the Mac's after you
+  quit, except that when the Mac must let go of all fans for one that follows, it goes along on its
+  own curve. To pause the daemon, set every fan to Mac (`A`).
+- While anemo is open the daemon steps aside, and it goes on when anemo ends. `anemo --view`
+  leaves it at work, and shows the fans it has as `by the daemon`.
+- It goes by its own file, `/Library/Application Support/anemo/curves.toml`, which anemo writes as
+  you change curves. What you change in `anemo --view` or by hand in your own file reaches it with
+  `anemo daemon apply`.
+- The guard is the same, with one difference: with no temperature to read, the daemon hands the
+  fans back to the Mac instead of taking them to their maximum, and follows again later.
+- A watchdog hands the fans back if it hangs, and after too many starts that did not end well it
+  leaves them to the Mac. It logs to `/var/log/anemo.log`.
+- `anemo --restore` is refused while it runs: it hands back by itself what a killed anemo held. To
+  have a fan it follows back, set it to Mac in anemo.
+- `brew upgrade` replaces only the anemo you run. The daemon keeps its copy until you run
+  `anemo daemon install` again, and anemo tells you so as it opens. anemo 0.3 and older only read
+  while the daemon follows.
+
+To undo everything, in this order:
+
+```sh
+anemo daemon uninstall    # the daemon, its copy, its curves and its log
+brew uninstall anemo
+rm -r ~/.config/anemo     # your own curves
+```
+
+If anemo is gone already, the daemon's copy takes itself away:
+`sudo "/Library/Application Support/anemo/anemo" daemon uninstall`.
+
+## What has been tried on a real Mac
+
+anemo is developed against one Mac, a 16-inch M3 Pro MacBook Pro, on macOS 27.2 and 27.3. Seen
+there: a resting fan taken and handed back; on a warm Mac a fan taken at once while the other
+stayed the Mac's, and held for twenty minutes; a second anemo only reading; the next anemo handing
+back after `kill -9`; the daemon installed, following a curve, and back by itself after a restart.
+
+Not seen there: any other model; macOS wanting its fans at rest while one is held, which anemo
+answers by taking the fan again; sleep and wake with the daemon; the daemon killed; the daemon
+uninstalled. Those are tried against a simulated SMC only.
+
 ## Layout
 
 - `crates/core`: the UI-free core: the SMC (`smc`; its IOKit calls in `smc::apple` and
   `geteuid` in `system` are the only unsafe code), value types, sensor groups, the sampler and
   its staleness rule, histories, fan control (`control`). No terminal code and no UI text.
-- `crates/tui`: the `anemo` binary on ratatui; the device thread (`device`) owns the SMC.
+- `crates/tui`: the `anemo` binary on ratatui and its daemon; the device thread (`device`) owns
+  the SMC.
 - `spikes/smc-write`: a throwaway experiment that **writes to the SMC as root**: it takes one
   fan to a fixed speed for a few seconds and gives it back (`--restore` hands every fan back).
   It is not part of the workspace. Read its source before running it.
@@ -168,6 +246,11 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+The pictures above are made again from each release, from the demo build (feature `demo`: a simulated Mac, never
+shipped) with [VHS](https://github.com/charmbracelet/vhs). With `vhs`, `ttyd`, `ffmpeg` and
+JetBrainsMono Nerd Font installed, `bash docs/demo/render.sh <out-dir>` makes them again, and
+fails when a screen no longer matches its tape.
 
 ## License
 
