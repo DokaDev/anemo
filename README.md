@@ -50,10 +50,11 @@ each group, and a chart of each over time.
 ![The curve page: a fan's curve over temperature, with the fan following it](https://dokadev.github.io/anemo/demo/curve.png)
 
 **Small panes.** Below 78 columns or 14 rows, as in a tmux pane beside other work, it shows what fits: the fans
-first, and always what is wrong with one. From 18 columns and 5 rows two fans are drawn turning, each with its
-speed and how it runs below, and the temperatures take the rows left; smaller, each fan has a line, down to one
-line for all. The keys that set a fan work there only while `▸` shows which (`All▸`: every fan). Where there is
-room it names the keys, or says `view only` with `--view`.
+first, and always what is wrong with one, or that no CPU temperature reads. Below 78 columns two fans are drawn
+turning from 18 columns and 5 rows, each with its speed below and, where that fits, how it runs. The temperatures
+take the room left, and a hint of the keys what they leave (`view only` with `--view`). Smaller, each fan has a
+line, down to one line for all. Wide and low, as below, the fans stand beside a graph: drawn where there is room,
+else a line each. The keys that set a fan work only while `▸` shows which (`All▸`: every fan).
 
 ![The overview in a pane 200 columns wide and 6 rows high: both fans, a graph of the temperatures and their figures side by side](https://dokadev.github.io/anemo/demo/small.png)
 
