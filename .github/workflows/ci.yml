@@ -34,6 +34,8 @@ jobs:
       # anemo on a simulated Mac (feature `demo`), which is never shipped.
       - run: cargo clippy -p anemo-tui --all-targets --features demo --locked -- -D warnings
       - run: cargo test -p anemo-tui --features demo --locked --bins
+      # The demo in a pseudo-terminal. These mostly wait, so more of them than the runner has cores.
+      - run: cargo test -p anemo-tui --features demo --locked --test terminal -- --test-threads=8
       # So that the release's check cannot pass for want of anything to find.
       - name: The demo build is told apart
         run: |
