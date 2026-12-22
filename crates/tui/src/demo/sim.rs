@@ -2,9 +2,16 @@
 //! load that repeats every minute, and fans that answer writes as that machine was measured to
 //! answer them. The heat figures are made to look alive on screen and model no real Mac.
 //!
-//! What was measured, and is copied here:
-//! - at rest the system holds the fans (mode 3, target 0) and they stand;
-//! - [`SETTLE`] after `Ftst` is set their mode reads 0, and they turn at their minimum;
+//! What was measured, and is copied here. While `Ftst` is clear the system is in one of two ways:
+//! - cool, its fans rest: it holds them (mode 3, target 0), they stand, and a mode write is
+//!   refused until an unlock;
+//! - warm, it runs them (mode 0, from their minimum up): a mode write is taken at once, and a fan
+//!   nobody holds stays the system's;
+//! - cooling, it rests them again, held ones too: the targets read 0, and [`RESTING`] later the
+//!   mode 3.
+//!
+//! The temperatures it goes between the two at are the demo's own. With `Ftst` set:
+//! - [`SETTLE`] after it the fans' mode reads 0, and they turn at their minimum;
 //! - a mode write is refused (0x82) until [`UNLOCK`] after it (7.5 to 11.4 s were seen);
 //! - [`SETTLE`] after `Ftst` is cleared the system takes the fans back, and a mode write made in
 //!   between succeeds and is undone.
@@ -27,6 +34,10 @@ use anemo_core::smc::{Key, KeyInfo, SmcError, SmcIo};
 
 const SETTLE: Duration = Duration::from_millis(2100);
 const UNLOCK: Duration = Duration::from_secs(8);
+const RESTING: Duration = Duration::from_secs(1);
+/// The hottest CPU or GPU sensor at which the system starts its fans, and under which it rests them.
+const WARM: f32 = 85.0;
+const COOL: f32 = 65.0;
 /// The result byte of a write to a fan the system keeps to itself.
 const LOCKED: u8 = 0x82;
 /// The result byte of a write this simulation does not take.
@@ -80,6 +91,10 @@ struct Fan {
 struct Mac {
     fans: [Fan; 2],
     ftst: u8,
+    /// The system runs its fans.
+    running: bool,
+    /// When the mode reads 3, the system having put its targets to 0.
+    resting_at: Option<Duration>,
     /// How far the simulation has come.
     now: Duration,
     /// While `Ftst` is set: when the fans' mode reads 0, and when a mode write is taken.
@@ -98,6 +113,8 @@ impl Sim {
         let mut mac = Mac {
             fans: [rest; 2],
             ftst: 0,
+            running: false,
+            resting_at: None,
             now: clock(),
             unlock: None,
             reclaim_at: None,
@@ -181,6 +198,7 @@ impl Sim {
             (b"Ftst", [1]) => {
                 if mac.ftst == 0 {
                     (mac.ftst, mac.unlock, mac.reclaim_at) = (1, Some((now + SETTLE, now + UNLOCK)), None);
+                    (mac.running, mac.resting_at) = (false, None);
                 }
             }
             (b"Ftst", [0]) => {
@@ -190,15 +208,17 @@ impl Sim {
             }
             ([b'F', n @ (b'0' | b'1'), b'M', b'd'], [mode]) => {
                 let waiting = mac.unlock.is_some_and(|(_, taken)| now < taken);
-                let closed = mac.ftst == 0 && mac.reclaim_at.is_none();
+                let locked = mac.ftst == 0;
+                let running = mac.running;
                 let fan = &mut mac.fans[usize::from(n - b'0')];
                 match mode {
                     1 if fan.mode == 1 => {}
-                    1 if waiting || closed || fan.mode == 3 && mac.ftst == 0 => return Err(LOCKED),
+                    1 if waiting || locked && fan.mode == 3 => return Err(LOCKED),
                     1 => fan.mode = 1,
                     0 if fan.mode == 1 => {
                         fan.mode = 0;
-                        if mac.ftst == 0 {
+                        // Cool, the system has it again in a moment.
+                        if locked && !running {
                             mac.reclaim_at.get_or_insert(now + SETTLE);
                         }
                     }
@@ -231,10 +251,8 @@ impl Mac {
             };
         }
         self.unlock = (self.ftst == 1).then_some((self.now, self.now));
-        // A fan left reading 0 with no unlock is the system's again in a moment.
-        if self.ftst == 0 && self.fans.iter().any(|f| f.mode == 0) {
-            self.reclaim_at = Some(self.now + SETTLE);
-        }
+        // A fan reading 0 with no unlock: the system was running them.
+        self.running = self.ftst == 0 && self.fans.iter().any(|f| f.mode == 0);
     }
 
     fn advance(&mut self, step: Duration) {
@@ -247,17 +265,36 @@ impl Mac {
                 }
             }
         }
+        let hottest = self.temperatures[..7].iter().fold(0.0f32, |a, &b| a.max(b));
         if self.reclaim_at.is_some_and(|at| self.now >= at) {
             self.reclaim_at = None;
+            self.running = hottest >= WARM;
+            for fan in &mut self.fans {
+                (fan.mode, fan.target) = if self.running { (0, 0.0) } else { (3, 0.0) };
+            }
+        }
+        if self.ftst == 0 && self.reclaim_at.is_none() {
+            if !self.running && hottest >= WARM {
+                (self.running, self.resting_at) = (true, None);
+                for fan in self.fans.iter_mut().filter(|f| f.mode == 3) {
+                    fan.mode = 0;
+                }
+            } else if self.running && hottest < COOL {
+                (self.running, self.resting_at) = (false, Some(self.now + RESTING));
+                for fan in &mut self.fans {
+                    fan.target = 0.0;
+                }
+            }
+        }
+        if self.resting_at.is_some_and(|at| self.now >= at) {
+            self.resting_at = None;
             for fan in &mut self.fans {
                 (fan.mode, fan.target) = (3, 0.0);
             }
         }
-        let hottest = self.temperatures[..7].iter().fold(0.0f32, |a, &b| a.max(b));
         for (fan, (min, max)) in self.fans.iter_mut().zip(RANGES) {
-            // The system starts its fans late, and leaves them standing when it is cool.
-            if fan.mode == 3 {
-                fan.target = if hottest < 80.0 { 0.0 } else { min + (max - min) * ((hottest - 80.0) / 25.0).min(1.0) };
+            if self.running && fan.mode == 0 {
+                fan.target = min + (max - min) * ((hottest - 75.0) / 50.0).clamp(0.0, 1.0);
             }
             fan.rpm += (fan.target - fan.rpm).clamp(-SLEW * dt, SLEW * dt);
         }

@@ -153,3 +153,41 @@ fn the_heat_moves_with_the_load_and_stays_below_the_guard() {
     // No fan is held here: the hottest it gets.
     assert!(low > 40.0 && high < 95.0 && high - low > 20.0, "{low} to {high}");
 }
+
+#[test]
+fn a_warm_mac_runs_its_fans_and_lets_one_be_taken_at_once() {
+    let rig = Rig::new("warm");
+    // Where the recording takes its fan (docs/demo): a build into the second minute.
+    rig.at(86.0);
+    assert_eq!((rig.u8_of("Ftst"), rig.modes()), (0, (0, 0)));
+    assert!(rig.flt_of("F0Tg") >= 1350.0 && rig.flt_of("F1Ac") >= 1458.0);
+    assert_eq!(rig.write("F0Md", &[1]), Ok(()));
+    rig.write("F0Tg", &4000.0f32.to_le_bytes()).unwrap();
+    rig.at(92.0);
+    assert_eq!(rig.modes(), (1, 0));
+    assert_eq!(rig.flt_of("F0Ac"), 4000.0);
+    assert!(rig.flt_of("F1Ac") >= 1458.0);
+    // Handed back while warm: the system's at once, and it stays running.
+    rig.write("F0Md", &[0]).unwrap();
+    rig.at(95.0);
+    assert_eq!(rig.modes(), (0, 0));
+}
+
+#[test]
+fn a_cooling_mac_rests_its_fans_and_a_held_one_with_them() {
+    let rig = Rig::new("cooling");
+    rig.at(86.0);
+    rig.write("F0Md", &[1]).unwrap();
+    rig.write("F0Tg", &4000.0f32.to_le_bytes()).unwrap();
+    // The build is over 105 s in; the targets go first, the modes a second later.
+    let mut at = 105.0;
+    while rig.flt_of("F0Tg") != 0.0 {
+        at += 0.1;
+        assert!(at < 120.0, "the fans are never rested");
+        rig.at(at);
+    }
+    assert_eq!(rig.modes(), (1, 0));
+    rig.at(at + 1.1);
+    assert_eq!(rig.modes(), (3, 3));
+    assert_eq!(rig.write("F0Md", &[1]), Err(SmcError::Result(LOCKED)));
+}
