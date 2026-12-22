@@ -23,6 +23,7 @@
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -68,12 +69,68 @@ const SENSORS: [Sensor; 10] = [
     Sensor("TaLP", 6.0, 18.0, 8.0, 30.0),
 ];
 
+/// How many sensors of each group a real M3 Pro has: the key's second letter, how many, the sensor
+/// of [`SENSORS`] they go by, and how far below it the coolest of them reads. They only fill the
+/// sensors page: none reads hotter than the one it goes by, so the guard and the curves see the
+/// same Mac.
+const MORE: [(&str, usize, usize, f32); 13] = [
+    ("p", 48, 1, 9.0),
+    ("e", 13, 3, 6.0),
+    ("g", 18, 6, 8.0),
+    ("H", 3, 7, 4.0),
+    ("B", 9, 8, 3.0),
+    ("a", 22, 9, 16.0),
+    ("s", 24, 9, 18.0),
+    ("m", 22, 9, 14.0),
+    ("c", 18, 9, 12.0),
+    ("w", 12, 9, 20.0),
+    ("D", 20, 9, 15.0),
+    ("M", 16, 9, 17.0),
+    ("V", 18, 9, 13.0),
+];
+/// What the last part of a key is made of.
+const LETTERS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/// One of the sensors of [`MORE`].
+struct Extra {
+    by: usize,
+    below: f32,
+    phase: f32,
+}
+
+/// The keys of the sensors of [`MORE`], beside those `keys` has already, up to each count.
+fn fill(keys: &FakeSmc) -> BTreeMap<Key, Extra> {
+    let have: Vec<String> =
+        (0..keys.key_count().unwrap_or(0)).filter_map(|i| keys.key_at(i).ok()).map(|k| k.to_string()).collect();
+    let mut extras = BTreeMap::new();
+    for (kind, count, by, below) in MORE {
+        let prefix = format!("T{kind}");
+        // The battery's gas gauge is `TG*`, and counts with it.
+        let had = have.iter().filter(|k| k.starts_with(&prefix) || kind == "B" && k.starts_with("TG")).count();
+        let names = (0..LETTERS.len() * LETTERS.len())
+            .map(|i| {
+                let (a, b) = (LETTERS[i / LETTERS.len()], LETTERS[i % LETTERS.len()]);
+                format!("{prefix}{}{}", char::from(a), char::from(b))
+            })
+            .filter(|name| !have.contains(name));
+        for (n, name) in names.take(count.saturating_sub(had)).enumerate() {
+            // Spread over the range, in no order.
+            let extra = Extra { by, below: below * ((n * 7 % 11) as f32 / 10.0), phase: n as f32 * 1.3 };
+            keys.set_flt(&name, 40.0);
+            extras.extend(Key::parse(&name).map(|key| (key, extra)));
+        }
+    }
+    extras
+}
+
 /// The time since the simulation began.
 pub type Clock = Box<dyn Fn() -> Duration + Send + Sync>;
 
 pub struct Sim {
     /// The keys as they read.
     keys: FakeSmc,
+    /// Those of them whose value is worked out as they are read.
+    extras: BTreeMap<Key, Extra>,
     clock: Clock,
     log: PathBuf,
     state: PathBuf,
@@ -127,14 +184,12 @@ impl Sim {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let sim = Sim {
-            keys: FakeSmc::m3_pro(),
-            clock,
-            log: dir.join("smc.log"),
-            state,
-            sag: dir.join("sag"),
-            mac: Mutex::new(mac),
-        };
+        let keys = FakeSmc::m3_pro();
+        // A sentinel of the fake's, which would show as a sensor that does not read.
+        keys.remove("TaXX");
+        let extras = fill(&keys);
+        let sim =
+            Sim { keys, extras, clock, log: dir.join("smc.log"), state, sag: dir.join("sag"), mac: Mutex::new(mac) };
         sim.note(&format!("pid {}", std::process::id()));
         sim.show(&mut sim.lock());
         Ok(sim)
@@ -336,7 +391,11 @@ impl SmcIo for Sim {
     }
 
     fn read_with(&self, key: Key, info: KeyInfo) -> Result<Vec<u8>, SmcError> {
-        let _mac = self.run();
+        let mac = self.run();
+        if let Some(Extra { by, below, phase }) = self.extras.get(&key) {
+            let wobble = (mac.now.as_secs_f32() * 1.7 + phase).sin() * 0.4;
+            return Ok((mac.temperatures[*by] - below + wobble).to_le_bytes().to_vec());
+        }
         self.keys.read_with(key, info)
     }
 

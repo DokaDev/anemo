@@ -314,7 +314,7 @@ fn the_next_anemo_hands_back_what_a_killed_one_held() {
 fn view_writes_nothing_and_demo_shows_on_every_page_of_a_small_terminal() {
     let folder = Folder::new("view");
     let mut demo = Demo::sized(&folder, &["--view"], (24, 80));
-    for (keys, title) in [("1", "Fans"), ("2", "Battery"), ("3", "Balanced"), ("?", "quit")] {
+    for (keys, title) in [("1", "Fans"), ("2", "Sensors · 243"), ("3", "Balanced"), ("?", "quit")] {
         demo.press(keys);
         demo.shows(title);
         let screen = demo.screen();
@@ -325,4 +325,15 @@ fn view_writes_nothing_and_demo_shows_on_every_page_of_a_small_terminal() {
     demo.shows("exit=0");
     assert_eq!(folder.log(), Vec::<String>::new());
     assert!(!folder.marked());
+}
+
+#[test]
+fn demo_shows_in_a_wide_and_low_pane() {
+    let folder = Folder::new("low");
+    let mut demo = Demo::sized(&folder, &["--view"], (6, 200));
+    demo.shows("Fan 1");
+    demo.shows("DEMO");
+    demo.press("q");
+    // Six rows: what the shell says after it scrolls the status away.
+    wait_for("exit=0", || String::from_utf8_lossy(&demo.bytes.lock().unwrap()).contains("exit=0"), || demo.screen());
 }
