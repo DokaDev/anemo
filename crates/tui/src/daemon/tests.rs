@@ -413,7 +413,15 @@ fn starts_that_end_badly_too_often_leave_the_fans_to_the_mac() {
     let smc = killed(&s);
     let recent = format!("{}\n", unix_now() - 5).repeat(MAX_CRASHES);
     fs::write(s.run_dir("starts"), &recent).unwrap();
-    let (code, log) = s.run(|| Ok(smc.clone()), |log| log.contains("ended badly too often"));
+    let mut status = String::new();
+    let (code, log) = s.run(
+        || Ok(smc.clone()),
+        |log| {
+            status = fs::read_to_string(s.run_dir("status.toml")).unwrap_or_default();
+            log.ends_with("idle\n")
+        },
+    );
+    assert!(log.contains("ended badly too often") && status.contains("state = \"crashed\""), "{status}");
     assert_eq!((code, modes(&smc)), (0, BACK), "what the last one held is handed back still: {log}");
     assert!(!log.contains("following its curve"));
     // Ended by hand: it starts afresh.

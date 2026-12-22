@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use anemo_core::smc::{SmcError, SmcIo};
 
 use super::aside::{self, Asked};
-use super::{Status, logfile};
+use super::{CRASHED, Status, logfile};
 use crate::config::Curves;
 use crate::lease::{self, Lease, Refused};
 use crate::system_curves::{self, Place};
@@ -498,9 +498,13 @@ pub fn status(places: &Places, launchd: &impl Launchd, version: &str, told: Opti
                     "running" => "following curves",
                     "aside" => "standing aside for an anemo with a screen",
                     "idle" => "no curve to follow",
+                    CRASHED => "it ended badly too often lately, and follows no curve until it is started anew",
                     _ => "doing something this anemo does not know",
                 }
             ));
+            if told.state == CRASHED {
+                words.push(format!("why is in {}; to start it anew: {INSTALL}", places.log.display()));
+            }
             if told.hot {
                 words.push("a sensor is too hot: the fans it follows are at their maximum".into());
             }

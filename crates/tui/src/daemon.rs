@@ -486,7 +486,7 @@ async fn go<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
         wanted.clear();
     }
     if wanted.is_empty() && !stuck {
-        files.status("idle", None, log);
+        files.idle(log);
         drop((taken, leased));
         return idle(setup, log, past, wake).await;
     }
@@ -527,7 +527,7 @@ async fn go<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
         log.say(format!("fan {} did not read: looked at again once every fan went back", unread.join(" and ")));
     }
     if wanted.is_empty() && !stuck {
-        files.status("idle", None, log);
+        files.idle(log);
         drop((lease, leased));
         return idle(setup, log, past, wake).await;
     }
@@ -739,7 +739,7 @@ async fn follow<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
                     files.status("running", Some(&told), log);
                 }
                 if until_back && !told.stuck {
-                    files.status("idle", None, log);
+                    files.idle(log);
                     return if running.end() { None } else { Some(End::Over { back: false }) };
                 }
                 for request in refollow.due(&status, &snapshot, Instant::now()) {
@@ -805,7 +805,7 @@ fn words(state: FanControl, manual: bool, along: Option<u8>, runs_none: bool) ->
 pub struct Status {
     pub version: String,
     pub pid: u32,
-    /// `running`; `idle`: nothing to follow; or `aside`, for an anemo with a screen.
+    /// `running`; `idle`: nothing to follow; [`CRASHED`]; or `aside`, for an anemo with a screen.
     pub state: String,
     /// A CPU or GPU sensor is too hot, and every followed fan at its maximum.
     pub hot: bool,
@@ -838,6 +838,8 @@ impl Status {
 }
 
 const STATUS: &str = "status.toml";
+/// The state of one that ended badly too often lately, and follows nothing until it is started anew.
+pub const CRASHED: &str = "crashed";
 /// Not with the Mac, which runs no fan while one is held.
 const AT_ITS_MINIMUM: &str = "at its minimum, while another is held";
 const ELSEWHERE: &str = "held elsewhere, left alone";
@@ -880,6 +882,11 @@ impl Files {
             Ok(()) => self.said = true,
             Err(e) => log.say(format!("cannot write {}: {e}", self.status.display())),
         }
+    }
+
+    /// It follows nothing: there is nothing to, or it ended badly too often.
+    fn idle(&mut self, log: &mut Log<'_>) {
+        self.status(if self.counted == Some(true) { CRASHED } else { "idle" }, None, log);
     }
 
     /// Counts this start, once, as one that did not end well, which [`end`](Self::end) takes back.

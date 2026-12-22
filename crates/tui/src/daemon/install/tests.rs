@@ -505,6 +505,11 @@ fn status_says_what_there_is_and_what_to_run() {
         assert!(words.contains(part), "{part}: {words}");
     }
     assert!(status("1.0.0", Some(told("aside"))).0.contains("standing aside"));
+    assert!(status("1.0.0", Some(told("idle"))).0.contains("no curve to follow"));
+    let (words, _) = status("1.0.0", Some(told(CRASHED)));
+    for part in ["ended badly too often lately", "to start it anew: anemo daemon install", "anemo.log"] {
+        assert!(words.contains(part), "{part}: {words}");
+    }
     // After an upgrade of the other.
     let (words, _) = status("2.0.0", Some(told("running")));
     assert!(
