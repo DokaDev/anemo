@@ -781,12 +781,53 @@ fn one_kind_of_core_does_not_pose_as_the_cpu_when_the_other_does_not_read() {
                 let screen = draw(&app, cols, height);
                 let kind = if lost == "CPU P" { "CPU · P cores       —" } else { "CPU · E cores       —" };
                 let says = screen.contains(&format!("{lost} —")) || screen.contains(kind);
-                let figures = ["CPU", "GPU", "SSD", "Battery"].iter().any(|w| screen.contains(w));
-                assert!(says || !figures, "{whose}, {cols}x{height}\n{screen}");
+                let figures = ["CPU", "GPU", "SSD", "Battery"].iter().map(|w| screen.matches(w).count()).sum::<usize>();
+                // Where only one fits, it is the hottest.
+                let hottest = [reads, &reads[..5].replace(' ', " · ")].iter().any(|w| screen.contains(w))
+                    || screen.contains(if lost == "CPU P" { "CPU E 71.6°" } else { "CPU P 87.8°" });
+                assert!(says || figures == 0 || figures == 1 && hottest, "{whose}, {cols}x{height}\n{screen}");
+                // Nor is it left out for what does not read, but in a line with room for no reading.
+                assert!(hottest || figures == 0 || height == 1, "{whose}, {cols}x{height}\n{screen}");
                 assert_hides(&screen, &["CPU 7", "CPU 8"]);
             }
         }
     }
+}
+
+#[test]
+fn the_hottest_is_shown_where_there_is_room_for_only_one_temperature() {
+    let [(_, app), ..] = without(&P_CORES);
+    for (cols, height, last) in [
+        (12, 3, "CPU E 72°"),
+        (18, 3, "CPU E 72°"),
+        (12, 11, "CPU E 72°"),
+        (18, 7, "CPU E 72°"),
+        (19, 3, "CPU P — · CPU E 72°"),
+    ] {
+        assert_eq!(*rows(&draw(&app, cols, height)).last().unwrap(), last, "{cols}x{height}");
+    }
+    assert_shows(&draw(&app, 60, 1), &["CPU E 71.6°"]);
+    assert_shows(&draw(&app, 72, 1), &["CPU P —  CPU E 71.6°"]);
+}
+
+#[test]
+fn cores_that_come_to_rest_leave_the_temperatures_in_their_form() {
+    // The names of the lines, one to a group.
+    let lines = |screen: &str| -> Vec<String> {
+        let names = screen.lines().filter_map(|l| l.split_once('●'));
+        names.map(|(_, rest)| rest.chars().take(15).collect()).collect()
+    };
+    let [(_, app), ..] = without(&P_CORES);
+    for (cols, height) in [(40, 16), (78, 5), (60, 5), (60, 4), (40, 4), (30, 4)] {
+        let (awake, rest) = (draw(&view(), cols, height), draw(&app, cols, height));
+        assert!(lines(&awake).len() > 1, "{cols}x{height}\n{awake}");
+        assert_eq!(lines(&rest), lines(&awake), "{cols}x{height}\n{rest}");
+        assert_shows(&rest, &["CPU · P cores       —", "CPU · E cores   71.6°"]);
+    }
+    // With no line for the hottest and each that does not read, all of it in short.
+    assert_shows(&draw(&app, 40, 3), &["CPU P — · CPU E 72° · GPU 63°"]);
+    let [(_, app), ..] = without(&[&P_CORES[..], &["Tg0U", "Tg0V"]].concat());
+    assert_shows(&draw(&app, 40, 4), &["CPU P — · CPU E 72° · GPU —"]);
 }
 
 #[test]
@@ -839,6 +880,16 @@ fn all_fans_picked_costs_a_wide_pane_no_words() {
     }
     assert_shows(&draw(&both_refused(), 80, 6), &["fans 0, 1 not held: the firmware kept it"]);
     assert_shows(&draw(&both_refused(), 30, 7), &["fans 0, 1 not held"]);
+}
+
+#[test]
+fn several_refused_fans_keep_their_numbers_in_a_very_narrow_pane() {
+    let mut app = both_refused();
+    for (cols, words) in [(18, "fans 0, 1 not held"), (17, "0, 1 not held"), (13, "0, 1 not held"), (12, "not held")] {
+        assert_eq!(rows(&draw(&app, cols, 3))[2], words, "{cols}");
+    }
+    app.page = Page::Curve;
+    assert_eq!(rows(&draw(&app, 14, 1))[0], "0, 1 not held");
 }
 
 #[test]

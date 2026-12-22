@@ -240,8 +240,12 @@ fn of_fans(app: &App) -> Option<Said> {
 
 /// `fan 1`, or `fans 0, 1`.
 fn fans_named(fans: &[u8]) -> String {
-    let numbers: Vec<String> = fans.iter().map(u8::to_string).collect();
-    format!("fan{} {}", if fans.len() > 1 { "s" } else { "" }, numbers.join(", "))
+    format!("fan{} {}", if fans.len() > 1 { "s" } else { "" }, numbers(fans))
+}
+
+/// `0, 1`.
+fn numbers(fans: &[u8]) -> String {
+    fans.iter().map(u8::to_string).collect::<Vec<_>>().join(", ")
 }
 
 /// What a small pane says when nothing else is to be: another fan app, and why anemo only reads,
