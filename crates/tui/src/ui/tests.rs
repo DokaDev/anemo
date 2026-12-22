@@ -13,7 +13,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Color;
 
 use super::render;
-use crate::app::{App, MOUSE_OFF, MOUSE_ON, Other, Page, ReadOnly, UNLOCK_SAID_AFTER};
+use crate::app::{App, Daemons, MOUSE_OFF, MOUSE_ON, Other, Page, ReadOnly, UNLOCK_SAID_AFTER};
 use crate::icons::Icons;
 use crate::mode::Mode;
 use crate::slider::Slides;
@@ -1831,20 +1831,51 @@ fn a_fan_held_elsewhere_is_not_said_to_be_anyones_in_particular() {
     }
 }
 
+/// A view beside a daemon that has fan 0, with fan 1 the Mac's.
+fn beside_the_daemon(daemons: Daemons) -> App {
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("F0Md", 1);
+    smc.set_flt("F0Tg", 2683.0);
+    let mut app = app_from(smc, &[Duration::ZERO]);
+    app.other_anemo = Some(Other::Daemon(daemons));
+    app
+}
+
+#[test]
+fn a_fan_the_daemon_has_is_on_its_curve_and_no_trouble() {
+    let badge = Theme::new(Depth::TrueColor).badge();
+    let app = beside_the_daemon(Daemons { follows: vec![0], ..Daemons::default() });
+    let screen = draw(&app, 140, 45);
+    assert_shows(&screen, &["· by the daemon", ReadOnly::View.words()]);
+    assert_hides(&screen, &["elsewhere"]);
+    let buffer = draw_buffer(&app, 140, 45);
+    assert_eq!(word_on(&buffer, &app, FAN0, Mode::Curve).1.bg, badge.bg);
+    // It is only being taken yet, with every fan unlocked for that.
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("Ftst", 1);
+    let mut taking = app_from(smc, &[Duration::ZERO]);
+    taking.other_anemo = app.other_anemo.clone();
+    assert!(modes_line(&taking, FAN0, 140).contains("taking…"));
+    assert!(modes_line(&taking, FAN1, 140).contains("at its minimum"), "which it does not have");
+}
+
+#[test]
+fn what_goes_wrong_with_the_daemons_fans_is_said() {
+    let hot = beside_the_daemon(Daemons { follows: vec![0], hot: true, ..Daemons::default() });
+    assert_shows(&draw(&hot, 80, 45), &["too hot: the anemo daemon has the fans at max"]);
+    let stuck = beside_the_daemon(Daemons { stuck: vec![0], ..Daemons::default() });
+    assert_shows(&draw(&stuck, 80, 45), &["NOT BACK", "fan 0 did not go back · the anemo daemon tries on"]);
+}
+
 #[test]
 fn where_a_daemon_is_installed_the_words_do_not_send_to_restore() {
     let smc = FakeSmc::m3_pro();
     smc.set_u8("F0Md", 1);
     let mut held = app_from(smc, &[Duration::ZERO]);
-    for (other, words) in [
-        (Other::Daemon(vec![0]), "fan 0 held elsewhere · the anemo daemon has it follow its curve"),
-        (Other::Daemon(vec![1]), "fan 0 held elsewhere · by another app: the anemo daemon leaves it"),
-    ] {
-        held.other_anemo = Some(other);
-        let screen = draw(&held, 80, 45);
-        assert_shows(&screen, &[words]);
-        assert!(!screen.contains("--restore"));
-    }
+    held.other_anemo = Some(Other::Daemon(Daemons { follows: vec![1], ..Daemons::default() }));
+    let screen = draw(&held, 80, 45);
+    assert_shows(&screen, &["fan 0 held elsewhere · by another app: the anemo daemon leaves it"]);
+    assert!(!screen.contains("--restore"));
     let mut stuck = with_control(app(), vec![(0, FanControl::NotBack)], None);
     let mut unlock = app();
     unlock_not_back(&mut unlock, UNLOCK_SAID_AFTER);

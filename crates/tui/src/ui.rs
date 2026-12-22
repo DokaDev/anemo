@@ -106,6 +106,8 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
             format!(" {}fan {fan} did not go back · {} if it stays", icons.alert(), if_it_stays(app)),
             theme.error(),
         )
+    } else if let Some(fan) = app.daemons().and_then(|d| d.stuck.first()) {
+        Line::styled(format!(" {}fan {fan} did not go back · the anemo daemon tries on", icons.alert()), theme.error())
     } else if app.unlock_stays {
         Line::styled(
             format!(" {}Ftst did not go back · {} if it stays", icons.alert(), if_it_stays(app)),
@@ -121,6 +123,8 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
             format!(" {}{why}: fans at max until below {below} · a/A give them back", icons.hot()),
             theme.error(),
         )
+    } else if app.daemons().is_some_and(|d| d.hot) {
+        Line::styled(format!(" {}too hot: the anemo daemon has the fans at max", icons.hot()), theme.error())
     } else if let Some(notice) = &app.notice {
         Line::styled(format!(" {notice}"), theme.manual())
     } else if let Some(fan) = app.held_elsewhere() {

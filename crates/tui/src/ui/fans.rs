@@ -168,13 +168,17 @@ fn failure(control: Option<FanControl>, shown: Shown, theme: &Theme) -> Option<(
     }
 }
 
-/// What goes right after the modes of a fan that is not the Mac's though nobody asked for it: that
-/// it goes along with another, or that nobody runs it. In shorter and shorter words, for the width.
+/// What goes right after the modes of a fan that is not the Mac's though nobody asked for it here:
+/// that it goes along with another, that the daemon has it, or that nobody runs it. In shorter and
+/// shorter words, for the width.
 fn beside(fan: &FanReading, shown: Shown, app: &App) -> Option<([String; 3], Style)> {
     let theme = &app.theme;
     if let Some(other) = app.along_with(fan.index) {
         let words = [format!(" · with fan {other}"), format!(" with fan {other}"), format!(" w/ fan {other}")];
         return Some((words, theme.manual()));
+    }
+    if app.is_the_daemons(fan.index) && shown != Shown::NotBack {
+        return Some(([" · by the daemon", " by the daemon", " daemon"].map(str::to_owned), theme.dim()));
     }
     let failed = matches!(app.fan_control(fan.index), Some(FanControl::Failed(_)));
     let words = [" · at its minimum", " · at minimum", " at minimum"].map(str::to_owned);
