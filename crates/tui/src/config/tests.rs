@@ -1,23 +1,22 @@
 use anemo_core::curve::{Point, Preset};
 
 use super::*;
+use crate::tests::Folder;
 
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("anemo-config-{}-{name}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    dir.join("anemo").join("curves.toml")
+fn scratch() -> Folder {
+    Folder::with("anemo/curves.toml")
 }
 
 #[test]
 fn a_missing_file_is_the_defaults() {
-    let curves = load(&scratch("missing")).unwrap();
+    let curves = load(&scratch()).unwrap();
     assert_eq!(curves, Curves::default());
     assert_eq!(curves.fan(0), FanCurve { curve: Preset::Balanced.curve(), follow: false });
 }
 
 #[test]
 fn curves_survive_a_save_and_a_load() {
-    let path = scratch("round");
+    let path = scratch();
     let mut curves = Curves::default();
     curves.fan_mut(0).curve = Preset::Cool.curve();
     curves.fan_mut(0).follow = true;
@@ -35,7 +34,6 @@ fn curves_survive_a_save_and_a_load() {
     save(&path, &curves).unwrap();
     assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
     assert_eq!(load(&path).unwrap(), curves);
-    let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
 }
 
 #[test]
@@ -64,7 +62,7 @@ fn the_file_is_in_the_home_of_the_user_who_was_asked_for_root() {
 
 #[test]
 fn curves_this_version_does_not_understand_are_not_written() {
-    let path = scratch("other-version");
+    let path = scratch();
     save(&path, &Curves::default()).unwrap();
     let before = fs::read_to_string(&path).unwrap();
     for text in ["fans = 3", "not toml [", "[fans.0]\npoints = []\n"] {
@@ -74,13 +72,12 @@ fn curves_this_version_does_not_understand_are_not_written() {
     let newer = render(&Curves { fans: [(1, FanCurve::default())].into() });
     write_text(&path, &newer).unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), newer);
-    let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
 }
 
 #[test]
 fn a_save_after_an_upgrade_goes_through_the_link_to_the_new_version() {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
-    let path = scratch("upgrade");
+    let path = scratch();
     let dir = path.parent().unwrap();
     fs::create_dir_all(dir).unwrap();
     let meta = fs::metadata(dir).unwrap();

@@ -8,18 +8,17 @@ use anemo_core::smc::KeyInfo;
 use anemo_core::smc::fake::FakeSmc;
 
 use super::*;
+use crate::tests::Folder;
 
 /// A folder of its own to put the lease's in, and the user it belongs to.
 struct Scratch {
-    root: PathBuf,
+    root: Folder,
     owner: u32,
 }
 
 impl Scratch {
-    fn new(name: &str) -> Scratch {
-        let root = std::env::temp_dir().join(format!("anemo-lease-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir(&root).unwrap();
+    fn new() -> Scratch {
+        let root = Folder::new();
         let owner = fs::metadata(&root).unwrap().uid();
         Scratch { root, owner }
     }
@@ -54,12 +53,6 @@ impl Scratch {
     }
 }
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
 /// The fans as a killed anemo leaves them.
 fn held() -> FakeSmc {
     let smc = FakeSmc::m3_pro();
@@ -75,7 +68,7 @@ fn modes(smc: &FakeSmc) -> [Option<u8>; 3] {
 
 #[test]
 fn the_next_anemo_knows_when_an_unlock_was_written_back() {
-    let s = Scratch::new("relocked");
+    let s = Scratch::new();
     let ago = |s: &Scratch| s.acquire("a").unwrap().relocked();
     assert_eq!(ago(&s), None, "a lock file made just now says nothing");
     s.acquire("a").unwrap().note_relocked(Duration::from_secs(100));
@@ -101,7 +94,7 @@ fn the_next_anemo_knows_when_an_unlock_was_written_back() {
 
 #[test]
 fn a_lock_held_a_moment_longer_than_its_anemo_does_not_refuse_the_next() {
-    let s = Scratch::new("lingers");
+    let s = Scratch::new();
     let lease = s.acquire("a").unwrap();
     // As by a process that was being started: it has the file open too, until it runs its program.
     let copy = lease.lock().unwrap();
@@ -120,7 +113,7 @@ fn a_lock_held_a_moment_longer_than_its_anemo_does_not_refuse_the_next() {
 #[test]
 fn a_killed_anemos_unlock_was_written_back_just_now() {
     for (ftst, known) in [(1, true), (0, false)] {
-        let s = Scratch::new(&format!("killed-unlock-{ftst}"));
+        let s = Scratch::new();
         s.killed("a");
         let smc = held();
         smc.set_u8("Ftst", ftst);
@@ -130,7 +123,7 @@ fn a_killed_anemos_unlock_was_written_back_just_now() {
 
 #[test]
 fn a_second_anemo_is_refused_until_the_first_ends_and_touches_nothing() {
-    let s = Scratch::new("second");
+    let s = Scratch::new();
     let smc = held();
     let mut first = s.acquire("a").unwrap();
     first.mark().unwrap();
@@ -144,7 +137,7 @@ fn a_second_anemo_is_refused_until_the_first_ends_and_touches_nothing() {
 
 #[test]
 fn what_a_killed_anemo_held_is_handed_back_and_the_marker_removed() {
-    let s = Scratch::new("killed");
+    let s = Scratch::new();
     s.killed("a");
     let smc = held();
     let _lease = s.take(&smc, "a").unwrap();
@@ -154,7 +147,7 @@ fn what_a_killed_anemo_held_is_handed_back_and_the_marker_removed() {
 
 #[test]
 fn without_a_marker_a_manual_fan_is_another_apps_and_left_alone() {
-    let s = Scratch::new("other-app");
+    let s = Scratch::new();
     let smc = held();
     let _lease = s.take(&smc, "a").unwrap();
     assert!(smc.writes().is_empty());
@@ -163,7 +156,7 @@ fn without_a_marker_a_manual_fan_is_another_apps_and_left_alone() {
 
 #[test]
 fn a_marker_from_an_earlier_boot_is_removed_without_touching_the_fans() {
-    let s = Scratch::new("boot");
+    let s = Scratch::new();
     s.killed("before");
     let smc = held();
     let _lease = s.take(&smc, "now").unwrap();
@@ -173,7 +166,7 @@ fn a_marker_from_an_earlier_boot_is_removed_without_touching_the_fans() {
 
 #[test]
 fn in_doubt_about_the_boot_the_fans_are_handed_back() {
-    let s = Scratch::new("doubt");
+    let s = Scratch::new();
     // Neither this boot nor the marker's is known, then only the marker's.
     for (written, now) in [("", Some("a")), ("a", None)] {
         s.killed(written);
@@ -190,7 +183,7 @@ fn in_doubt_about_the_boot_the_fans_are_handed_back() {
 
 #[test]
 fn the_marker_stays_until_every_fan_is_back() {
-    let s = Scratch::new("stuck");
+    let s = Scratch::new();
     s.killed("a");
     let smc = held();
     smc.refuse("F1Md", 0x86);
@@ -209,7 +202,7 @@ fn the_marker_stays_until_every_fan_is_back() {
 
 #[test]
 fn a_write_of_the_killed_anemo_that_lands_late_is_handed_back_too() {
-    let s = Scratch::new("late");
+    let s = Scratch::new();
     s.killed("a");
     let smc = FakeSmc::m3_pro();
     // The mode write was answered, but the first read still shows automatic.
@@ -223,7 +216,7 @@ fn a_write_of_the_killed_anemo_that_lands_late_is_handed_back_too() {
 
 #[test]
 fn the_folder_and_files_are_the_owners_alone() {
-    let s = Scratch::new("modes");
+    let s = Scratch::new();
     let mut lease = s.acquire("a").unwrap();
     lease.mark().unwrap();
     let mode = |path: PathBuf| fs::symlink_metadata(path).unwrap().mode() & 0o777;
@@ -235,7 +228,7 @@ fn the_folder_and_files_are_the_owners_alone() {
 
 #[test]
 fn a_planted_folder_or_lock_is_refused() {
-    let s = Scratch::new("planted");
+    let s = Scratch::new();
     // A link to a folder that would do.
     let elsewhere = s.root.join("elsewhere");
     fs::create_dir(&elsewhere).unwrap();
@@ -260,7 +253,7 @@ fn a_planted_folder_or_lock_is_refused() {
 
 #[test]
 fn a_leftover_partial_marker_is_replaced_not_written_through() {
-    let s = Scratch::new("partial");
+    let s = Scratch::new();
     let mut lease = s.acquire("a").unwrap();
     let target = s.root.join("target");
     fs::write(&target, "untouched").unwrap();
@@ -272,7 +265,7 @@ fn a_leftover_partial_marker_is_replaced_not_written_through() {
 
 #[test]
 fn a_partial_marker_does_not_count_as_one() {
-    let s = Scratch::new("half");
+    let s = Scratch::new();
     drop(s.acquire("a").unwrap());
     // Killed before the marker was whole: the SMC was not written yet.
     fs::write(s.dir().join("owned.partial"), "a").unwrap();
@@ -324,7 +317,7 @@ impl SmcIo for KilledAt<'_> {
 
 #[test]
 fn a_kill_at_any_write_of_the_recovery_is_recovered_by_the_one_after() {
-    let s = Scratch::new("again");
+    let s = Scratch::new();
     // Recovery writes three keys: both modes and `Ftst`.
     for (writes_left, lands) in (0..3).flat_map(|n| [(n, false), (n, true)]) {
         s.killed("a");
@@ -343,7 +336,7 @@ fn a_kill_at_any_write_of_the_recovery_is_recovered_by_the_one_after() {
 
 #[test]
 fn recovery_is_told_of_before_it_starts_and_only_when_there_is_any() {
-    let s = Scratch::new("told");
+    let s = Scratch::new();
     let smc = held();
     let take = |told: &mut bool| {
         Lease::take(&smc, &s.dir(), s.owner, Some("a".into()), |_| {

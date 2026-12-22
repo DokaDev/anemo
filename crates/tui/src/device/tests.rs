@@ -1,7 +1,6 @@
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -14,18 +13,14 @@ use anemo_core::smc::{Key, KeyInfo, SmcError};
 
 use super::*;
 use crate::lease::Refused;
+use crate::tests::Folder;
 
 /// A lease in a temporary folder of its own, which goes when this is dropped.
-struct Place(PathBuf);
+struct Place(Folder);
 
 impl Place {
     fn new() -> Place {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("anemo-device-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir(&dir).unwrap();
-        Place(dir)
+        Place(Folder::new())
     }
 
     fn take<S: SmcIo>(&self, smc: &S) -> Result<Lease, Refused> {
@@ -44,12 +39,6 @@ impl Place {
 
     fn marker(&self) -> PathBuf {
         self.0.join("anemo").join("owned")
-    }
-}
-
-impl Drop for Place {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 

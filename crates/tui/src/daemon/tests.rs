@@ -10,21 +10,21 @@ use anemo_core::smc::{Key, KeyInfo};
 
 use super::*;
 use crate::config::{Curves, FanCurve};
+use crate::tests::Folder;
 
 /// A folder that stands for the whole Mac, and goes when this is dropped.
-struct Scratch(PathBuf);
+struct Scratch(Folder);
 
 impl Scratch {
-    fn new(name: &str) -> Scratch {
-        let top = std::env::temp_dir().join(format!("anemo-d-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&top);
+    fn new() -> Scratch {
+        let top = Folder::new();
         fs::create_dir_all(top.join("Support")).unwrap();
         Scratch(top)
     }
 
     /// With curves for these fans, all to be followed.
-    fn following(name: &str, fans: &[u8]) -> Scratch {
-        let s = Scratch::new(name);
+    fn following(fans: &[u8]) -> Scratch {
+        let s = Scratch::new();
         s.write(fans, true);
         s
     }
@@ -83,12 +83,6 @@ impl Scratch {
     }
 }
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 fn setup(top: &Path) -> Setup {
     let owner = fs::metadata(top).unwrap().uid();
     Setup {
@@ -123,7 +117,7 @@ fn killed(s: &Scratch) -> Arc<FakeSmc> {
 
 #[test]
 fn it_follows_the_curves_and_hands_the_fans_back_as_it_ends() {
-    let s = Scratch::following("follows", &[0, 1]);
+    let s = Scratch::following(&[0, 1]);
     let smc = Arc::new(FakeSmc::m3_pro());
     let mut status = String::new();
     let (code, log) = s.run(
@@ -144,7 +138,7 @@ fn it_follows_the_curves_and_hands_the_fans_back_as_it_ends() {
 
 #[test]
 fn fans_an_anemo_handed_back_just_now_are_taken_once_the_system_has_them_again() {
-    let s = Scratch::following("just-back", &[0, 1]);
+    let s = Scratch::following(&[0, 1]);
     let smc = Arc::new(FakeSmc::m3_pro());
     smc.lock_manual(0);
     smc.reclaim_late();
@@ -165,8 +159,8 @@ fn fans_an_anemo_handed_back_just_now_are_taken_once_the_system_has_them_again()
 }
 
 /// A Mac whose fans the firmware holds, with only fan 0's curve to be followed: the other's is `other`.
-fn one_followed(name: &str, other: Preset) -> (Scratch, Arc<FakeSmc>) {
-    let s = Scratch::new(name);
+fn one_followed(other: Preset) -> (Scratch, Arc<FakeSmc>) {
+    let s = Scratch::new();
     let mut curves = Curves::default();
     curves.fan_mut(0).follow = true;
     curves.fan_mut(1).curve = other.curve();
@@ -184,7 +178,7 @@ const ALONG: &str = "fan 1: following its curve, along with fan 0";
 fn with_one_curve_to_follow_the_other_fan_goes_along_on_its_own_and_back_with_it() {
     let mut targets = Vec::new();
     for other in [Preset::Quiet, Preset::Cool] {
-        let (s, smc) = one_followed(&format!("along-{other:?}"), other);
+        let (s, smc) = one_followed(other);
         let file = fs::read(setup(&s.0).curves.file()).unwrap();
         let mut status = String::new();
         let (code, log) = s.run(
@@ -209,14 +203,14 @@ fn with_one_curve_to_follow_the_other_fan_goes_along_on_its_own_and_back_with_it
 
 #[test]
 fn it_steps_aside_with_a_fan_that_goes_along_and_a_killed_anemos_is_handed_back() {
-    let (s, smc) = one_followed("along-aside", Preset::Balanced);
+    let (s, smc) = one_followed(Preset::Balanced);
     let mut anemo = None;
     let mut done = false;
     let (code, log) = s.run(
         || Ok(smc.clone()),
         |log| {
             if anemo.is_none() && log.contains(ALONG) {
-                let (smc, top) = (smc.clone(), s.0.clone());
+                let (smc, top) = (smc.clone(), s.0.to_path_buf());
                 anemo = Some(an_anemo(&s, move |held| {
                     assert_eq!(modes(&smc), LOCKED, "handed back by the time it answers");
                     let setup = setup(&top);
@@ -241,7 +235,7 @@ fn it_steps_aside_with_a_fan_that_goes_along_and_a_killed_anemos_is_handed_back(
 
 #[test]
 fn a_fan_nobody_runs_is_not_said_to_be_with_the_mac_nor_the_daemons() {
-    let (s, smc) = one_followed("along-refused", Preset::Balanced);
+    let (s, smc) = one_followed(Preset::Balanced);
     smc.set_u8("F1Md", 0);
     smc.refuse("F1Md", 0x86);
     let mut status = String::new();
@@ -259,7 +253,7 @@ fn a_fan_nobody_runs_is_not_said_to_be_with_the_mac_nor_the_daemons() {
 
 #[test]
 fn only_a_curve_that_is_to_be_followed_is() {
-    let s = Scratch::following("one", &[1]);
+    let s = Scratch::following(&[1]);
     let smc = Arc::new(FakeSmc::m3_pro());
     let (code, _) = s.run(|| Ok(smc.clone()), |log| log.contains("fan 1: following"));
     assert_eq!(code, 0);
@@ -282,8 +276,8 @@ fn with_no_curve_to_follow_no_fan_is_touched_and_the_lease_is_free() {
             fs::set_permissions(setup(&s.0).curves.file(), fs::Permissions::from_mode(0o666)).unwrap();
         }),
     ];
-    for (i, (why, write)) in writers.into_iter().enumerate() {
-        let s = Scratch::new(&format!("idle-{i}"));
+    for (why, write) in writers {
+        let s = Scratch::new();
         write(&s);
         let smc = Arc::new(FakeSmc::m3_pro());
         // The lease is free for an anemo with a screen.
@@ -296,7 +290,7 @@ fn with_no_curve_to_follow_no_fan_is_touched_and_the_lease_is_free() {
 
 #[test]
 fn what_a_killed_anemo_held_is_handed_back_even_with_no_curve_to_follow() {
-    let s = Scratch::new("killed");
+    let s = Scratch::new();
     let smc = killed(&s);
     let (code, log) = s.run(|| Ok(smc.clone()), |log| log.contains("there is no "));
     assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
@@ -306,7 +300,7 @@ fn what_a_killed_anemo_held_is_handed_back_even_with_no_curve_to_follow() {
 
 #[test]
 fn a_stuck_fan_is_tried_on_with_no_curve_to_follow_and_then_it_idles() {
-    let s = Scratch::new("stuck");
+    let s = Scratch::new();
     let smc = killed(&s);
     smc.refuse("F0Md", 0x86);
     let mut allowed = false;
@@ -326,7 +320,7 @@ fn a_stuck_fan_is_tried_on_with_no_curve_to_follow_and_then_it_idles() {
 
 #[test]
 fn while_another_anemo_has_the_lease_it_waits_and_says_so_once() {
-    let s = Scratch::following("waits", &[0, 1]);
+    let s = Scratch::following(&[0, 1]);
     let smc = Arc::new(FakeSmc::m3_pro());
     let mut other = Some(s.acquire().unwrap());
     let began = Instant::now();
@@ -350,7 +344,7 @@ fn while_another_anemo_has_the_lease_it_waits_and_says_so_once() {
 
 #[test]
 fn a_mac_without_fans_ends_it_well_so_it_is_not_started_again() {
-    let s = Scratch::following("fanless", &[0]);
+    let s = Scratch::following(&[0]);
     let smc = FakeSmc::new();
     smc.set_u8("FNum", 0);
     let smc = Arc::new(smc);
@@ -362,7 +356,7 @@ fn a_mac_without_fans_ends_it_well_so_it_is_not_started_again() {
 #[test]
 fn what_cannot_start_is_tried_again_ever_later() {
     // The SMC does not open; then no temperature reads.
-    let s = Scratch::following("retries", &[0]);
+    let s = Scratch::following(&[0]);
     let closed = || -> Result<Arc<FakeSmc>, SmcError> { Err(SmcError::NoService) };
     let (code, log) = s.run(closed, |log| log.matches("trying again").count() == 4);
     assert_eq!(code, 0, "{log}");
@@ -383,7 +377,7 @@ fn what_cannot_start_is_tried_again_ever_later() {
 
 #[test]
 fn when_no_temperature_reads_any_more_the_fans_go_back_to_the_mac() {
-    let s = Scratch::following("blind", &[0, 1]);
+    let s = Scratch::following(&[0, 1]);
     let smc = Arc::new(FakeSmc::m3_pro());
     let mut blind = false;
     let (code, log) = s.run(
@@ -404,7 +398,7 @@ fn when_no_temperature_reads_any_more_the_fans_go_back_to_the_mac() {
 
 #[test]
 fn a_fan_another_app_holds_is_left_alone() {
-    let s = Scratch::following("busy", &[0, 1]);
+    let s = Scratch::following(&[0, 1]);
     let smc = Arc::new(FakeSmc::m3_pro());
     smc.set_u8("F0Md", 1);
     let (code, log) = s.run(|| Ok(smc.clone()), |log| log.contains("fan 1: following"));
@@ -415,7 +409,7 @@ fn a_fan_another_app_holds_is_left_alone() {
 
 #[test]
 fn starts_that_end_badly_too_often_leave_the_fans_to_the_mac() {
-    let s = Scratch::following("crashes", &[0]);
+    let s = Scratch::following(&[0]);
     let smc = killed(&s);
     let recent = format!("{}\n", unix_now() - 5).repeat(MAX_CRASHES);
     fs::write(s.run_dir("starts"), &recent).unwrap();
@@ -430,7 +424,7 @@ fn starts_that_end_badly_too_often_leave_the_fans_to_the_mac() {
 
 #[test]
 fn only_starts_lately_count_and_none_from_a_clock_since_set_back() {
-    let s = Scratch::new("starts");
+    let s = Scratch::new();
     fs::create_dir(s.0.join("run")).unwrap();
     let mut log = Log::new(|line| panic!("{line}"));
     let now = 1_000_000;
@@ -453,7 +447,7 @@ const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[test]
 fn told_to_end_while_every_fan_refuses_it_is_done_long_before_launchd_kills_it() {
-    let s = Scratch::following("refusing", &[0, 1]);
+    let s = Scratch::following(&[0, 1]);
     let smc = Arc::new(FakeSmc::m3_pro());
     let mut told = Instant::now();
     let (code, log) = s.run(
@@ -477,7 +471,7 @@ fn told_to_end_while_every_fan_refuses_it_is_done_long_before_launchd_kills_it()
 
 #[test]
 fn told_to_end_while_it_recovers_and_every_key_refuses_it_is_done_in_time_too() {
-    let s = Scratch::following("recovering", &[0, 1]);
+    let s = Scratch::following(&[0, 1]);
     let smc = killed(&s);
     for key in ["F0Md", "F1Md", "Ftst"] {
         smc.refuse(key, 0x86);
@@ -517,7 +511,7 @@ impl SmcIo for Panicking {
 
 #[test]
 fn a_panic_of_the_device_thread_hands_the_fans_back_and_has_it_started_anew() {
-    let s = Scratch::following("panic", &[0, 1]);
+    let s = Scratch::following(&[0, 1]);
     let (smc, panics) = (Arc::new(FakeSmc::m3_pro()), Arc::new(AtomicBool::new(false)));
     let (code, log) = s.run(
         || Ok(Panicking(smc.clone(), panics.clone())),
@@ -598,7 +592,7 @@ impl Child {
     /// The daemon in `s`, with `what` set for it.
     fn spawn(s: &Scratch, what: Option<&str>) -> Child {
         let mut process = Process::new(std::env::current_exe().unwrap());
-        process.args(["--exact", "daemon::tests::the_daemon_in_a_process", "--nocapture"]).env(CHILD, &s.0);
+        process.args(["--exact", "daemon::tests::the_daemon_in_a_process", "--nocapture"]).env(CHILD, s.0.as_os_str());
         process.envs(what.map(|what| (what, "1")));
         Child(process.stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap())
     }
@@ -637,7 +631,7 @@ impl Child {
 #[test]
 fn every_signal_that_ends_it_hands_the_fans_back() {
     for signal in ["TERM", "INT", "HUP", "QUIT"] {
-        let s = Scratch::following(&format!("signal-{signal}"), &[0, 1]);
+        let s = Scratch::following(&[0, 1]);
         let child = Child::start(&s, false);
         assert!(s.run_dir("owned").exists());
         child.signal(signal);
@@ -650,7 +644,7 @@ fn every_signal_that_ends_it_hands_the_fans_back() {
 
 #[test]
 fn a_signal_that_comes_before_it_took_any_fan_ends_it_well_too() {
-    let s = Scratch::following("early", &[0, 1]);
+    let s = Scratch::following(&[0, 1]);
     let (code, log) = Child::spawn(&s, Some(ENDS)).end();
     assert_eq!(code, Some(40), "{log}");
     assert!(log.contains("SIGTERM: ") && !s.run_dir("owned").exists(), "{log}");
@@ -658,7 +652,7 @@ fn a_signal_that_comes_before_it_took_any_fan_ends_it_well_too() {
 
 #[test]
 fn a_daemon_that_hangs_ends_itself_for_launchd_to_start_anew() {
-    let s = Scratch::following("hangs", &[0, 1]);
+    let s = Scratch::following(&[0, 1]);
     let (code, log) = Child::start(&s, true).end();
     assert_eq!(code, Some(STUCK), "{log}");
     assert!(log.contains("it hung, and every fan was handed back"), "{log}");
@@ -668,7 +662,7 @@ fn a_daemon_that_hangs_ends_itself_for_launchd_to_start_anew() {
 
 #[test]
 fn a_daemon_that_was_stopped_for_long_is_not_taken_for_one_that_hangs() {
-    let s = Scratch::following("stopped", &[0, 1]);
+    let s = Scratch::following(&[0, 1]);
     let child = Child::start(&s, false);
     child.signal("STOP");
     // Longer than the watchdog lets a hang go on: only its own looks may count.
@@ -710,7 +704,7 @@ fn as_shipped(top: &Path) -> Setup {
 
 #[test]
 fn while_a_killed_anemos_fans_may_be_held_it_tries_every_few_seconds() {
-    let s = Scratch::following("soon", &[0, 1]);
+    let s = Scratch::following(&[0, 1]);
     let smc = killed(&s);
     let opens = std::cell::Cell::new(0);
     let began = std::cell::Cell::new(None);
@@ -739,7 +733,7 @@ fn while_a_killed_anemos_fans_may_be_held_it_tries_every_few_seconds() {
 
 #[test]
 fn with_no_fan_held_it_tries_ever_later() {
-    let s = Scratch::following("later", &[0, 1]);
+    let s = Scratch::following(&[0, 1]);
     let times = RefCell::new(Vec::new());
     let open = || -> Result<Arc<FakeSmc>, SmcError> {
         times.borrow_mut().push(tokio::time::Instant::now());
@@ -754,7 +748,7 @@ fn with_no_fan_held_it_tries_ever_later() {
 
 #[test]
 fn a_mark_is_looked_into_even_when_no_fan_is_counted() {
-    let s = Scratch::following("uncounted", &[0]);
+    let s = Scratch::following(&[0]);
     let smc = killed(&s);
     smc.set_u8("FNum", 0);
     let (code, log) = s.run(|| Ok(smc.clone()), |_| false);
@@ -764,8 +758,8 @@ fn a_mark_is_looked_into_even_when_no_fan_is_counted() {
 
 #[test]
 fn a_fan_that_does_not_read_as_it_starts_is_tried_again() {
-    for (name, missing) in [("unread-1", &["F0Ac"][..]), ("unread-2", &["F0Ac", "F1Ac"]), ("unread-3", &["F0Mx"])] {
-        let s = Scratch::following(name, &[0, 1]);
+    for missing in [&["F0Ac"][..], &["F0Ac", "F1Ac"], &["F0Mx"]] {
+        let s = Scratch::following(&[0, 1]);
         let smc = Arc::new(FakeSmc::m3_pro());
         for key in missing {
             smc.remove(key);
@@ -786,7 +780,7 @@ fn a_fan_that_does_not_read_as_it_starts_is_tried_again() {
 
 #[test]
 fn a_fan_that_never_reads_does_not_keep_the_other_waiting_and_alone_is_tried_ever_later() {
-    let s = Scratch::following("never", &[0, 1]);
+    let s = Scratch::following(&[0, 1]);
     let smc = Arc::new(FakeSmc::m3_pro());
     smc.remove("F0Ac");
     let (code, log) = s.run(|| Ok(smc.clone()), |log| log.contains("fan 1: following"));
@@ -801,7 +795,7 @@ fn a_fan_that_never_reads_does_not_keep_the_other_waiting_and_alone_is_tried_eve
 
 #[test]
 fn a_fan_this_mac_does_not_have_is_not_waited_for() {
-    let s = Scratch::following("seventh", &[7]);
+    let s = Scratch::following(&[7]);
     let smc = Arc::new(FakeSmc::m3_pro());
     let (code, log) = s.run(|| Ok(smc.clone()), |log| log.contains("idle") && s.acquire().is_ok());
     assert_eq!(code, 0);
@@ -810,7 +804,7 @@ fn a_fan_this_mac_does_not_have_is_not_waited_for() {
 
 #[test]
 fn while_idle_it_hands_back_what_an_anemo_killed_meanwhile_held_and_idles_on() {
-    let s = Scratch::new("meanwhile");
+    let s = Scratch::new();
     let smc = Arc::new(FakeSmc::m3_pro());
     let mut app = None;
     let mut since = Instant::now();
@@ -842,7 +836,7 @@ fn while_idle_it_hands_back_what_an_anemo_killed_meanwhile_held_and_idles_on() {
 
 #[test]
 fn without_a_mark_the_lock_is_not_even_tried_for() {
-    let s = Scratch::new("no-mark");
+    let s = Scratch::new();
     assert!(!left_behind(&setup(&s.0)));
     assert!(!s.0.join("run").exists());
     let mut app = s.acquire().unwrap();
@@ -855,7 +849,7 @@ fn without_a_mark_the_lock_is_not_even_tried_for() {
 
 #[test]
 fn told_to_end_while_a_mark_is_left_it_does_not_end_well() {
-    let s = Scratch::new("left");
+    let s = Scratch::new();
     let smc = Arc::new(FakeSmc::m3_pro());
     let setup = Setup { soon: Duration::from_secs(60), ..setup(&s.0) };
     let (code, _) = s.run_as(
@@ -875,7 +869,7 @@ fn told_to_end_while_a_mark_is_left_it_does_not_end_well() {
 
 #[test]
 fn an_anemo_killed_during_a_long_wait_is_not_left_until_it_is_over() {
-    let s = Scratch::following("long", &[0, 1]);
+    let s = Scratch::following(&[0, 1]);
     let smc = Arc::new(FakeSmc::m3_pro());
     let opens = std::cell::Cell::new(0);
     let left = std::cell::Cell::new(None);
@@ -901,7 +895,7 @@ fn an_anemo_killed_during_a_long_wait_is_not_left_until_it_is_over() {
 
 #[test]
 fn a_fan_that_did_not_read_while_another_was_stuck_is_not_forgotten() {
-    let s = Scratch::following("both", &[0, 1]);
+    let s = Scratch::following(&[0, 1]);
     let smc = killed(&s);
     smc.refuse("F0Md", 0x86);
     smc.remove("F1Ac");
@@ -991,7 +985,7 @@ const LOOK: Duration = Duration::from_millis(200);
 #[test]
 fn a_hang_while_it_follows_has_the_fans_handed_back_and_the_marker_stay() {
     for hangs_on_write in [false, true] {
-        let s = Scratch::following(&format!("hang-{hangs_on_write}"), &[0, 1]);
+        let s = Scratch::following(&[0, 1]);
         let smc = Arc::new(FakeSmc::m3_pro());
         let (writes, reads) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
         let setup = setup(&s.0);
@@ -1045,7 +1039,7 @@ fn a_hang_while_it_follows_has_the_fans_handed_back_and_the_marker_stay() {
 
 #[test]
 fn fans_that_refuse_for_seconds_are_not_taken_for_a_hang() {
-    let s = Scratch::following("slow", &[0, 1]);
+    let s = Scratch::following(&[0, 1]);
     let smc = Arc::new(FakeSmc::m3_pro());
     let setup = setup(&s.0);
     let pulse = setup.pulse.clone();
@@ -1076,7 +1070,7 @@ fn fans_that_refuse_for_seconds_are_not_taken_for_a_hang() {
 #[test]
 fn the_watchdog_knows_of_a_session_for_as_long_as_it_runs() {
     // What is stuck is handed back in a session, and idle comes after.
-    let s = Scratch::new("session");
+    let s = Scratch::new();
     let smc = killed(&s);
     smc.refuse("F0Md", 0x86);
     let setup = setup(&s.0);
@@ -1102,7 +1096,7 @@ fn the_watchdog_knows_of_a_session_for_as_long_as_it_runs() {
 
 #[test]
 fn after_it_hung_with_no_fan_held_it_waits_ever_longer_and_with_one_not_at_all() {
-    let s = Scratch::following("hung", &[0, 1]);
+    let s = Scratch::following(&[0, 1]);
     fs::create_dir(s.0.join("run")).unwrap();
     let files = Files::new(&s.0.join("run"));
     let smc = Arc::new(FakeSmc::m3_pro());
@@ -1187,7 +1181,7 @@ impl SmcIo for Leased {
 #[test]
 fn whenever_it_writes_the_watchdog_knows_that_the_lease_is_its_own() {
     // As it recovers and as it follows.
-    let s = Scratch::following("own", &[0, 1]);
+    let s = Scratch::following(&[0, 1]);
     let smc = killed(&s);
     let setup = setup(&s.0);
     let pulse = setup.pulse.clone();
@@ -1223,7 +1217,7 @@ fn an_anemo<T: Send + 'static>(s: &Scratch, with: impl FnOnce(aside::Held) -> T 
 
 #[test]
 fn it_steps_aside_for_an_anemo_and_goes_on_with_the_curves_that_one_left() {
-    let s = Scratch::following("aside", &[0, 1]);
+    let s = Scratch::following(&[0, 1]);
     let smc = Arc::new(FakeSmc::m3_pro());
     let mut anemo = None;
     let mut done = false;
@@ -1231,7 +1225,7 @@ fn it_steps_aside_for_an_anemo_and_goes_on_with_the_curves_that_one_left() {
         || Ok(smc.clone()),
         |log| {
             if anemo.is_none() && log.matches("following its curve").count() == 2 {
-                let (smc, top) = (smc.clone(), s.0.clone());
+                let (smc, top) = (smc.clone(), s.0.to_path_buf());
                 anemo = Some(an_anemo(&s, move |held| {
                     let setup = setup(&top);
                     assert_eq!(modes(&smc), BACK, "handed back by the time it answers");
@@ -1264,7 +1258,7 @@ fn it_steps_aside_for_an_anemo_and_goes_on_with_the_curves_that_one_left() {
 fn whatever_it_does_it_steps_aside_and_afterwards_reads_the_curves_anew() {
     // Idle; waiting for another's lease; waiting to try again.
     for state in ["idle", "waits", "retries"] {
-        let s = Scratch::new(&format!("a-{state}"));
+        let s = Scratch::new();
         let smc = Arc::new(FakeSmc::m3_pro());
         let mut lease = None;
         match state {
@@ -1282,7 +1276,7 @@ fn whatever_it_does_it_steps_aside_and_afterwards_reads_the_curves_anew() {
             if anemo.is_none() && there {
                 lease = None;
                 broken.store(false, Ordering::SeqCst);
-                let top = s.0.clone();
+                let top = s.0.to_path_buf();
                 anemo = Some(an_anemo(&s, move |held| {
                     let mut curves = Curves::default();
                     curves.fan_mut(0).follow = true;
@@ -1299,14 +1293,14 @@ fn whatever_it_does_it_steps_aside_and_afterwards_reads_the_curves_anew() {
 
 #[test]
 fn an_anemo_killed_while_it_is_aside_has_its_fans_handed_back() {
-    let s = Scratch::following("a-killed", &[1]);
+    let s = Scratch::following(&[1]);
     let smc = Arc::new(FakeSmc::m3_pro());
     let mut anemo = None;
     let (code, log) = s.run(
         || Ok(smc.clone()),
         |log| {
             if anemo.is_none() && log.contains("fan 1: following") {
-                let (smc, top) = (smc.clone(), s.0.clone());
+                let (smc, top) = (smc.clone(), s.0.to_path_buf());
                 anemo = Some(an_anemo(&s, move |held| {
                     let setup = setup(&top);
                     let mut lease = Lease::acquire(&setup.lease_dir, setup.owner, setup.boot).unwrap();
@@ -1328,7 +1322,7 @@ fn an_anemo_killed_while_it_is_aside_has_its_fans_handed_back() {
 
 #[test]
 fn a_fan_that_refuses_is_left_to_the_anemo_it_steps_aside_for() {
-    let s = Scratch::following("a-stuck", &[0]);
+    let s = Scratch::following(&[0]);
     let smc = Arc::new(FakeSmc::m3_pro());
     let mut anemo = None;
     let (code, log) = s.run(
@@ -1336,7 +1330,7 @@ fn a_fan_that_refuses_is_left_to_the_anemo_it_steps_aside_for() {
         |log| {
             if anemo.is_none() && log.contains("fan 0: following") {
                 smc.refuse("F0Md", 0x86);
-                let (smc, top) = (smc.clone(), s.0.clone());
+                let (smc, top) = (smc.clone(), s.0.to_path_buf());
                 anemo = Some(an_anemo(&s, move |held| {
                     let setup = setup(&top);
                     let taken = Lease::take(&smc, &setup.lease_dir, setup.owner, setup.boot, |_| {}).unwrap();
@@ -1355,14 +1349,14 @@ fn a_fan_that_refuses_is_left_to_the_anemo_it_steps_aside_for() {
 
 #[test]
 fn it_goes_on_only_when_the_last_anemo_is_gone_and_ends_when_told_to_meanwhile() {
-    let s = Scratch::following("a-two", &[0]);
+    let s = Scratch::following(&[0]);
     let smc = Arc::new(FakeSmc::m3_pro());
     let mut anemos: Option<JoinHandle<Instant>> = None;
     let (code, log) = s.run(
         || Ok(smc.clone()),
         |log| {
             if anemos.is_none() && log.contains("fan 0: following") {
-                let top = s.0.clone();
+                let top = s.0.to_path_buf();
                 anemos = Some(an_anemo(&s, move |first| {
                     let setup = setup(&top);
                     let second = aside::ask(&setup.lease_dir, setup.owner, Duration::from_secs(10), || {});
@@ -1397,14 +1391,14 @@ fn it_goes_on_only_when_the_last_anemo_is_gone_and_ends_when_told_to_meanwhile()
 
 #[test]
 fn a_second_daemon_ends_and_leaves_the_first_its_socket() {
-    let s = Scratch::following("a-second", &[0]);
+    let s = Scratch::following(&[0]);
     let smc = Arc::new(FakeSmc::m3_pro());
     let mut second = None;
     let (code, _) = s.run(
         || Ok(smc.clone()),
         |log| {
             if second.is_none() && log.contains("fan 0: following") {
-                let (smc, top) = (smc.clone(), s.0.clone());
+                let (smc, top) = (smc.clone(), s.0.to_path_buf());
                 second = Some(thread::spawn(move || {
                     let mut said = String::new();
                     let mut log = Log::new(|line| said.push_str(line));
@@ -1444,10 +1438,10 @@ fn an_anemo_in_a_process() {
 
 #[test]
 fn killing_the_anemo_has_the_daemon_go_on() {
-    let s = Scratch::following("a-kill9", &[0, 1]);
+    let s = Scratch::following(&[0, 1]);
     let daemon = Child::start(&s, false);
     let mut process = Process::new(std::env::current_exe().unwrap());
-    process.args(["--exact", "daemon::tests::an_anemo_in_a_process"]).env(ANEMO, &s.0).stdout(Stdio::null());
+    process.args(["--exact", "daemon::tests::an_anemo_in_a_process"]).env(ANEMO, s.0.as_os_str()).stdout(Stdio::null());
     let anemo = Child(process.stderr(Stdio::null()).spawn().unwrap());
     let until = Instant::now() + Duration::from_secs(20);
     let wait_for = |what: &dyn Fn() -> bool| {
@@ -1468,7 +1462,7 @@ fn killing_the_anemo_has_the_daemon_go_on() {
 
 #[test]
 fn a_lock_held_a_moment_longer_is_not_that_of_an_anemo_that_lives() {
-    let s = Scratch::new("moment");
+    let s = Scratch::new();
     let setup = setup(&s.0);
     assert!(none_left(&setup), "no mark");
     let mut lease = s.acquire().unwrap();

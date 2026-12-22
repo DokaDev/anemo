@@ -1,19 +1,17 @@
-use std::fs::DirBuilder;
 use std::os::unix::fs::{MetadataExt as _, symlink};
 
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use super::*;
+use crate::tests::Folder;
 
 /// A folder for the socket, which goes when this is dropped. Its name is short: so must the
 /// socket's path be.
-struct Dir(PathBuf, u32);
+struct Dir(Folder, u32);
 
 impl Dir {
-    fn new(name: &str) -> Dir {
-        let dir = std::env::temp_dir().join(format!("anemo-as-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        DirBuilder::new().create(&dir).unwrap();
+    fn new() -> Dir {
+        let dir = Folder::new();
         let owner = fs::metadata(&dir).unwrap().uid();
         Dir(dir, owner)
     }
@@ -47,12 +45,6 @@ impl Dir {
     }
 }
 
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 const LONG: Duration = Duration::from_secs(10);
 const SHORT: Duration = Duration::from_millis(100);
 
@@ -77,7 +69,7 @@ fn why(asked: Asked) -> String {
 
 #[test]
 fn it_is_aside_from_the_answer_until_the_connection_ends() {
-    let d = Dir::new("aside");
+    let d = Dir::new();
     let (_server, mut asks) = d.start();
     let daemon = thread::spawn(move || {
         let Some(Ask::Aside { client, done }) = next(&mut asks, LONG) else { panic!("nothing was asked") };
@@ -96,7 +88,7 @@ fn it_is_aside_from_the_answer_until_the_connection_ends() {
 
 #[test]
 fn without_a_daemon_there_is_nothing_to_ask() {
-    let d = Dir::new("none");
+    let d = Dir::new();
     assert!(matches!(d.ask(LONG), Asked::NoDaemon));
     assert!(matches!(ask(&d.0.join("missing"), d.1, LONG, || panic!("there is nothing to wait for")), Asked::NoDaemon));
     assert!(!d.0.join("missing").exists(), "nor is anything made for it");
@@ -130,7 +122,7 @@ fn without_a_daemon_there_is_nothing_to_ask() {
 
 #[test]
 fn only_its_owner_gets_at_the_socket_and_only_the_owners_is_trusted() {
-    let d = Dir::new("owner");
+    let d = Dir::new();
     let (_server, _asks) = d.start();
     assert_eq!(fs::metadata(d.socket()).unwrap().mode() & 0o777, 0o600);
     assert!(why(ask(&d.0, d.1 + 1, LONG, || {})).contains("belongs to another user"));
@@ -150,7 +142,7 @@ fn only_its_owner_gets_at_the_socket_and_only_the_owners_is_trusted() {
 
 #[test]
 fn another_user_at_the_other_end_is_not_served() {
-    let owner = Dir::new("peer").1;
+    let owner = Dir::new().1;
     for (serves, asked) in [(owner, true), (owner + 1, false)] {
         let (mut ours, theirs) = UnixStream::pair().unwrap();
         let (tell, mut asks) = unbounded_channel();
@@ -166,7 +158,7 @@ fn another_user_at_the_other_end_is_not_served() {
 
 #[test]
 fn what_is_not_the_request_is_refused_and_keeps_nobody_waiting() {
-    let d = Dir::new("bad");
+    let d = Dir::new();
     let (_server, mut asks) = d.start();
     let send = |bytes: &[u8]| {
         let mut stream = UnixStream::connect(d.socket()).unwrap();
@@ -195,7 +187,7 @@ fn what_is_not_the_request_is_refused_and_keeps_nobody_waiting() {
 
 #[test]
 fn a_daemon_that_does_not_answer_is_held_to_it_all_the_same() {
-    let d = Dir::new("silent");
+    let d = Dir::new();
     let (_server, mut asks) = d.start();
     let Asked::Not { why, held: Some(held) } = d.ask(SHORT) else { panic!("nobody answered") };
     assert_eq!(why, "it does not answer");
@@ -209,7 +201,7 @@ fn a_daemon_that_does_not_answer_is_held_to_it_all_the_same() {
 
 #[test]
 fn an_answer_that_is_none_is_put_in_words_without_what_could_harm_a_terminal() {
-    let d = Dir::new("answers");
+    let d = Dir::new();
     assert!(matches!(d.answered(b"aside\n"), Asked::Aside(_)));
     assert_eq!(why(d.answered(b"no: \x1b[31mbusy\x07\n")), "[31mbusy");
     assert_eq!(why(d.answered(b"huh\n")), "its answer is not understood");
@@ -219,7 +211,7 @@ fn an_answer_that_is_none_is_put_in_words_without_what_could_harm_a_terminal() {
 
 #[test]
 fn so_many_at_once_and_no_more() {
-    let d = Dir::new("many");
+    let d = Dir::new();
     let (_server, mut asks) = d.start();
     let mut all: Vec<UnixStream> = (0..=MAX_CLIENTS)
         .map(|_| {
@@ -243,7 +235,7 @@ fn so_many_at_once_and_no_more() {
 
 #[test]
 fn a_daemon_started_anew_is_asked_anew_and_one_that_is_aside_is_not() {
-    let d = Dir::new("anew");
+    let d = Dir::new();
     let link = Link::new(&d.0, d.1);
     assert_eq!(link.ask(LONG, || panic!("there is nothing to wait for")), None, "there is none");
     let (server, mut asks) = d.start();
