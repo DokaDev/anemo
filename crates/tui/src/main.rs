@@ -873,16 +873,10 @@ async fn event_loop(
         tokio::select! {
             message = messages.recv() => match message {
                 Some(message) => {
-                    let waited = app.read_only() == Some(ReadOnly::OtherAnemo);
-                    app.on_message(message);
                     // Take what else has arrived, then draw once.
-                    while let Ok(message) = messages.try_recv() {
-                        app.on_message(message);
-                    }
-                    if waited && app.control().is_some() {
-                        for request in edits.take_over(app, files, began.elapsed()) {
-                            let _ = commands.send(Command::Control(request));
-                        }
+                    let arrived = std::iter::once(message).chain(std::iter::from_fn(|| messages.try_recv().ok()));
+                    for request in edits.take_in(app, files, arrived, began.elapsed()) {
+                        let _ = commands.send(Command::Control(request));
                     }
                 }
                 None => break Err(io::Error::other("the device thread stopped")),
