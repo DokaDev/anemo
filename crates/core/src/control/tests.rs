@@ -740,9 +740,9 @@ fn a_fan_that_will_not_go_back_stays_anemos_and_is_tried_again() {
     assert_eq!(r.fan(0), FanControl::NotBack);
     assert_eq!(r.smc.flt_of("F0Tg"), Some(5349.0), "left fast, not slow, while it stays manual");
     assert!(r.control.owns_any() && r.control.busy());
-    let quick = Instant::now();
+    let tried = r.smc.refused_writes("F0Md");
     r.request(Request::Release { fan: 0 }, 150);
-    assert!(quick.elapsed() < Duration::from_millis(500), "a fan already not back gets one quick try");
+    assert_eq!(r.smc.refused_writes("F0Md"), tried + 1, "a fan already not back gets one quick try");
     assert!(!r.control.release_all(&*r.smc), "release_all says it did not all come back");
     r.request(hold(0, 3000.0), 200);
     assert_eq!(r.fan(0), FanControl::NotBack, "no new target before it comes back");
@@ -1148,9 +1148,9 @@ fn an_unlock_that_will_not_go_back_is_tried_once_a_second_and_said() {
     r.step(100);
     assert_eq!(r.fan(0), held(2000.0));
     r.smc.refuse("Ftst", 0x86);
-    let quick = Instant::now();
+    let tried = r.smc.refused_writes("Ftst");
     r.request(Request::Release { fan: 0 }, 200);
-    assert!(quick.elapsed() < Duration::from_millis(500), "between samples the unlock gets one quick try");
+    assert_eq!(r.smc.refused_writes("Ftst"), tried + 1, "between samples the unlock gets one quick try");
     assert!(r.control.status().unlock_not_back);
     assert!(r.control.busy());
     r.smc.allow("Ftst");
@@ -1842,9 +1842,9 @@ fn a_fan_that_will_not_go_back_when_blind_is_left_fast_and_retried() {
     r.tick(2000);
     assert_eq!(r.fan(0), FanControl::NotBack);
     assert_eq!(r.smc.flt_of("F0Tg"), Some(5349.0));
-    let quick = Instant::now();
+    let tried = r.smc.refused_writes("F0Md");
     r.tick(3000);
-    assert!(quick.elapsed() < Duration::from_millis(500), "one quick try a sample from then on");
+    assert_eq!(r.smc.refused_writes("F0Md"), tried + 1, "one quick try a sample from then on");
     r.smc.allow("F0Md");
     r.tick(4000);
     assert_eq!((r.fan(0), r.smc.u8_of("F0Md")), (FanControl::System, Some(0)));

@@ -33,8 +33,9 @@ pub const LABEL: &str = "io.github.dokadev.anemo";
 /// What anemo says to do about a daemon of another version.
 pub const INSTALL: &str = "anemo daemon install";
 /// How long launchd gives the daemon to end before it kills it: longer than handing back fans that
-/// refuse takes when that hangs in the end, about 39 s.
-const EXIT_TIMEOUT: u32 = 60;
+/// refuse takes when that hangs in the end: about 40 s, and 50 s on a Mac so busy that each wait
+/// between two tries takes nearly twice as long.
+pub const EXIT_TIMEOUT: u32 = 60;
 
 /// Where things go.
 pub struct Places {

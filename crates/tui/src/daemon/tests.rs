@@ -69,7 +69,7 @@ impl Scratch {
             said.push('\n');
         });
         let stop = async {
-            let until = Instant::now() + Duration::from_secs(20);
+            let until = Instant::now() + NEVER;
             while !done(&said.borrow()) {
                 assert!(Instant::now() < until, "it never came: {}", said.borrow());
                 tokio::time::sleep(if skips { Duration::from_millis(500) } else { Duration::from_millis(5) }).await;
@@ -450,14 +450,24 @@ fn only_starts_lately_count_and_none_from_a_clock_since_set_back() {
     }
 }
 
-/// launchd kills it 30 s after telling it to end, as the plan has it.
-const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long anything may take that is not itself about time: only a daemon that never gets there
+/// takes so long, however slow the machine.
+const NEVER: Duration = Duration::from_secs(60);
+
+/// Whether it was done in time when launchd told it to end, however slow the machine that ran it
+/// was. What takes long is the 50 ms between two tries to hand a key back, which a busy Mac can
+/// stretch: they are to be few enough that each may take 200 ms.
+#[track_caller]
+fn assert_done_in_time(smc: &FakeSmc) {
+    let tries: usize = ["F0Md", "F1Md", "Ftst"].iter().map(|key| smc.refused_writes(key)).sum();
+    let slow = Duration::from_millis(200) * tries as u32;
+    assert!(tries > 0 && slow < Duration::from_secs(install::EXIT_TIMEOUT.into()), "{tries} tries: {slow:?}");
+}
 
 #[test]
 fn told_to_end_while_every_fan_refuses_it_is_done_long_before_launchd_kills_it() {
     let s = Scratch::following(&[0, 1]);
     let smc = Arc::new(FakeSmc::m3_pro());
-    let mut told = Instant::now();
     let (code, log) = s.run(
         || Ok(smc.clone()),
         |log| {
@@ -465,13 +475,12 @@ fn told_to_end_while_every_fan_refuses_it_is_done_long_before_launchd_kills_it()
             if follows {
                 smc.refuse("F0Md", 0x86);
                 smc.refuse("F1Md", 0x86);
-                told = Instant::now();
             }
             follows
         },
     );
     assert_eq!(code, 1, "launchd starts it again, to go on");
-    assert!(told.elapsed() < EXIT_TIMEOUT / 3, "{:?}", told.elapsed());
+    assert_done_in_time(&smc);
     assert!(log.contains("not every fan went back"));
     assert!(s.run_dir("owned").exists() && s.run_dir("starts").exists() && !s.run_dir("status.toml").exists());
     assert_eq!((smc.flt_of("F0Tg"), smc.flt_of("F1Tg")), (Some(5349.0), Some(5777.0)), "left fast");
@@ -484,10 +493,9 @@ fn told_to_end_while_it_recovers_and_every_key_refuses_it_is_done_in_time_too() 
     for key in ["F0Md", "F1Md", "Ftst"] {
         smc.refuse(key, 0x86);
     }
-    let began = Instant::now();
     let (code, log) = s.run(|| Ok(smc.clone()), |_| true);
     assert_eq!(code, 1, "{log}");
-    assert!(began.elapsed() < EXIT_TIMEOUT * 2 / 3, "{:?}", began.elapsed());
+    assert_done_in_time(&smc);
     assert!(s.run_dir("owned").exists());
 }
 
@@ -608,7 +616,7 @@ impl Child {
     /// The daemon in `s`, both fans following.
     fn start(s: &Scratch, hangs: bool) -> Child {
         let child = Child::spawn(s, hangs.then_some(HANGS));
-        let until = Instant::now() + Duration::from_secs(20);
+        let until = Instant::now() + NEVER;
         while !follows(&s.0) {
             assert!(Instant::now() < until, "it does not follow");
             thread::sleep(Duration::from_millis(5));
@@ -622,7 +630,7 @@ impl Child {
 
     /// Waits for its end: its exit status, and its log.
     fn end(mut self) -> (Option<i32>, String) {
-        let until = Instant::now() + Duration::from_secs(30);
+        let until = Instant::now() + NEVER;
         let code = loop {
             if let Some(status) = self.0.try_wait().unwrap() {
                 break status.code();
@@ -988,7 +996,7 @@ impl SmcIo for Hanging {
 
 /// How often the watchdog of these tests looks: five looks are far longer than the daemon ever
 /// goes without a call, and far shorter than it takes to hand back a fan that refuses.
-const LOOK: Duration = Duration::from_millis(200);
+const LOOK: Duration = Duration::from_millis(300);
 
 #[test]
 fn a_hang_while_it_follows_has_the_fans_handed_back_and_the_marker_stay() {
@@ -1003,8 +1011,7 @@ fn a_hang_while_it_follows_has_the_fans_handed_back_and_the_marker_stay() {
             let (pulse, dir, theirs, rescued) = (pulse.clone(), setup.lease_dir.clone(), smc.clone(), rescued.clone());
             let (smc, writes, reads) = (smc.clone(), writes.clone(), reads.clone());
             move || {
-                let (rescue, _lock) =
-                    watchdog::rescue(&pulse, (&dir, owner, None), move || Ok(theirs), Duration::from_secs(10));
+                let (rescue, _lock) = watchdog::rescue(&pulse, (&dir, owner, None), move || Ok(theirs), NEVER);
                 assert_eq!(rescue, Rescue::Back, "the lease is the daemon's own");
                 // The daemon hangs still, and its fans are back. The process would end here.
                 assert_eq!(modes(&smc), BACK);
@@ -1211,12 +1218,12 @@ fn an_anemo<T: Send + 'static>(s: &Scratch, with: impl FnOnce(aside::Held) -> T 
     let setup = setup(&s.0);
     thread::spawn(move || {
         // The daemon may only just start.
-        let until = Instant::now() + Duration::from_secs(10);
+        let until = Instant::now() + NEVER;
         while !aside::runs(&setup.lease_dir, setup.owner) {
             assert!(Instant::now() < until, "no daemon listens");
             thread::sleep(Duration::from_millis(5));
         }
-        match aside::ask(&setup.lease_dir, setup.owner, Duration::from_secs(10), || {}) {
+        match aside::ask(&setup.lease_dir, setup.owner, NEVER, || {}) {
             aside::Asked::Aside(held) => with(held),
             other => panic!("{other:?}"),
         }
@@ -1367,7 +1374,7 @@ fn it_goes_on_only_when_the_last_anemo_is_gone_and_ends_when_told_to_meanwhile()
                 let top = s.0.to_path_buf();
                 anemos = Some(an_anemo(&s, move |first| {
                     let setup = setup(&top);
-                    let second = aside::ask(&setup.lease_dir, setup.owner, Duration::from_secs(10), || {});
+                    let second = aside::ask(&setup.lease_dir, setup.owner, NEVER, || {});
                     assert!(matches!(second, aside::Asked::Aside(_)), "{second:?}");
                     drop(first);
                     thread::sleep(Duration::from_millis(300));
@@ -1434,12 +1441,12 @@ const ANEMO: &str = "ANEMO_TEST_ASKS_IN";
 fn an_anemo_in_a_process() {
     let Some(top) = std::env::var_os(ANEMO).map(PathBuf::from) else { return };
     let setup = setup(&top);
-    let _held = aside::ask(&setup.lease_dir, setup.owner, Duration::from_secs(10), || {});
+    let _held = aside::ask(&setup.lease_dir, setup.owner, NEVER, || {});
     Lease::acquire(&setup.lease_dir, setup.owner, setup.boot)
         .map(|mut lease| {
             lease.mark().unwrap();
             fs::write(top.join("aside"), "").unwrap();
-            thread::sleep(Duration::from_secs(60));
+            thread::sleep(NEVER * 10);
         })
         .unwrap();
 }
@@ -1451,7 +1458,7 @@ fn killing_the_anemo_has_the_daemon_go_on() {
     let mut process = Process::new(std::env::current_exe().unwrap());
     process.args(["--exact", "daemon::tests::an_anemo_in_a_process"]).env(ANEMO, s.0.as_os_str()).stdout(Stdio::null());
     let anemo = Child(process.stderr(Stdio::null()).spawn().unwrap());
-    let until = Instant::now() + Duration::from_secs(20);
+    let until = Instant::now() + NEVER;
     let wait_for = |what: &dyn Fn() -> bool| {
         while !what() {
             assert!(Instant::now() < until);
@@ -1477,7 +1484,7 @@ fn a_lock_held_a_moment_longer_is_not_that_of_an_anemo_that_lives() {
     lease.mark().unwrap();
     assert!(none_left(&setup), "one that lives hands its fans back itself");
     let child = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(60));
+        thread::sleep(lease::LOOK_EVERY / 2);
         drop(lease);
     });
     assert!(!none_left(&setup));

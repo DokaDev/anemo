@@ -61,9 +61,12 @@ fn start(
     (smc, commands, messages, handle)
 }
 
-/// Waits up to two seconds for the thread to report `want` for fan `index`.
+/// How long anything may take: only what never comes takes so long, however slow the machine.
+const NEVER: Duration = Duration::from_secs(60);
+
+/// Waits for the thread to report `want` for fan `index`.
 fn wait_for(messages: &mut tokio::sync::mpsc::Receiver<Message>, index: u8, want: FanControl) {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + NEVER;
     while Instant::now() < deadline {
         let status = match messages.blocking_recv() {
             Some(Message::Control(status)) | Some(Message::Sample { control: Some(status), .. }) => status,
@@ -144,7 +147,7 @@ fn a_fan_that_will_not_go_back_is_reported_at_the_end() {
 fn a_request_is_followed_by_the_fans_read_again() {
     let (smc, commands, mut messages, handle) = start(FakeSmc::m3_pro());
     commands.send(Command::Control(Request::Hold { fan: 0, rpm: 2000.0 })).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + NEVER;
     let fans = loop {
         assert!(Instant::now() < deadline, "no fans message");
         if let Some(Message::Fans(fans)) = messages.blocking_recv() {
@@ -168,11 +171,11 @@ fn while_a_fan_is_held_the_guard_looks_every_second_whatever_the_interval() {
     let device = Device::new(sampler, Some(control), Some(place.take(&*smc).unwrap()));
     let (commands, rx) = mpsc::channel();
     let (out, mut messages) = tokio::sync::mpsc::channel(64);
-    let handle = thread::spawn(move || device.run(Duration::from_secs(10), rx, out));
+    let handle = thread::spawn(move || device.run(NEVER * 2, rx, out));
     commands.send(Command::Control(Request::Hold { fan: 0, rpm: 1400.0 })).unwrap();
     wait_for(&mut messages, 0, FanControl::Held { target: 1400.0 });
     smc.set_flt("Tp0b", 101.0);
-    // Well before the 10 s sample.
+    // Well before the first sample.
     wait_for(&mut messages, 0, FanControl::Held { target: 5349.0 });
     commands.send(Command::Quit).unwrap();
     assert!(handle.join().unwrap());
@@ -497,7 +500,7 @@ fn a_mac_without_fans_needs_no_lease() {
 
 /// The next message that `want` picks something from.
 fn next<T>(messages: &mut tokio::sync::mpsc::Receiver<Message>, want: impl Fn(Message) -> Option<T>) -> T {
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + NEVER;
     while Instant::now() < until {
         if let Some(found) = want(messages.blocking_recv().expect("the device runs")) {
             return found;

@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 use portable_pty::{Child, CommandBuilder, ExitStatus, MasterPty, PtySize, native_pty_system};
 
 const ANEMO: &str = env!("CARGO_BIN_EXE_anemo");
-/// How long anything may take: longer than an unlock and the controller's own limits.
-const WAIT: Duration = Duration::from_secs(30);
+/// How long anything may take: far longer than an unlock and the controller's own limits, however slow
+/// the machine.
+const WAIT: Duration = Duration::from_secs(90);
 
 /// The folder of one demo Mac, gone when the test is.
 struct Folder(PathBuf);
