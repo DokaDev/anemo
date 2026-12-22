@@ -1193,18 +1193,36 @@ fn the_guard_leaves_a_fan_that_the_system_or_another_program_runs() {
 }
 
 #[test]
-fn the_guard_covers_the_other_fan_while_one_does_not_go_back_too() {
+fn while_a_fan_does_not_go_back_the_other_stays_on_its_curve() {
     let mut r = one_along();
+    let before = r.smc.writes().len();
     r.smc.refuse("F0Md", 0x86);
     r.request(Request::Release { fan: 0 }, 1000);
-    assert_eq!((r.fan(0), r.fan(1)), (FanControl::NotBack, FanControl::System));
-    r.smc.set_flt("Tp0b", 101.0);
-    r.tick(4000);
-    assert_eq!((r.fan(1), r.smc.u8_of("F1Md")), (following(5777.0), Some(1)));
+    let cooler = balanced_rpm(&r);
+    assert_eq!((r.fan(0), r.fan(1)), (FanControl::NotBack, following(cooler)));
+    assert!(!r.written()[before..].contains(&"F1Md=0".to_string()), "without a stop");
     assert_eq!(r.control.status().along, [(1, 0)]);
+    // It answers to heat below the guard, and to the guard.
+    heat(&mut r, 94.0, 2, 30);
+    assert_eq!(r.control.status().guard, None);
+    assert!(r.fan(1).target().unwrap() > cooler + 500.0, "{:?}", r.fan(1));
+    heat(&mut r, 97.0, 30, 50);
+    assert_eq!(r.fan(1), following(5777.0));
     r.smc.allow("F0Md");
-    r.tick(6000);
-    assert_eq!(modes(&r), BACK, "and goes back once that one has");
+    r.tick(51_000);
+    assert_eq!((modes(&r), r.control.owns_any()), (BACK, false), "and goes back once that one has");
+}
+
+#[test]
+fn every_fan_given_back_while_one_does_not_go_the_other_is_not_left_to_nobody() {
+    let mut r = one_along();
+    r.smc.refuse("F0Md", 0x86);
+    r.request(Request::ReleaseAll, 1000);
+    assert_eq!(r.control.status().along, [(1, 0)]);
+    assert!(matches!(r.fan(1), FanControl::Following { .. }));
+    // Not as anemo ends: nobody would be there to speed it up.
+    assert!(!r.control.release_all(&*r.smc));
+    assert_eq!((r.fan(0), r.fan(1), r.smc.u8_of("F1Md")), (FanControl::NotBack, FanControl::System, Some(0)));
 }
 
 #[test]
@@ -1386,6 +1404,31 @@ fn a_fan_that_cannot_go_along_does_not_cost_the_other_and_is_tried_ever_later() 
     r.smc.allow("F1Md");
     again(&mut r, 170, 183);
     assert!(matches!(r.fan(1), FanControl::Following { .. }), "{:?}", r.fan(1));
+}
+
+#[test]
+fn a_fan_that_went_along_well_for_long_is_tried_again_as_soon_as_at_first() {
+    let mut r = one_along();
+    let mut s = 1;
+    // Four failures, each after an hour of running well.
+    for failure in 1..=4 {
+        for _ in 0..60 {
+            s += 60;
+            r.tick(s * 1000);
+        }
+        assert!(matches!(r.fan(1), FanControl::Following { .. }), "failure {failure}");
+        r.smc.refuse("F1Tg", 0x86);
+        r.request(Request::Curve { fan: 1, curve: crate::curve::Preset::Cool.curve() }, s * 1000 + 100);
+        assert!(matches!(r.fan(1), FanControl::Failed(ControlError::Refused(_))), "failure {failure}: {:?}", r.fan(1));
+        r.smc.allow("F1Tg");
+        s += 59;
+        r.tick(s * 1000);
+        assert!(!r.fan(1).owned(), "failure {failure}: not before ALONG_AGAIN");
+        s += 2;
+        r.tick(s * 1000);
+        assert!(r.fan(1).owned(), "failure {failure}: {:?}", r.fan(1));
+        r.request(Request::Curve { fan: 1, curve: crate::curve::Preset::Balanced.curve() }, s * 1000 + 100);
+    }
 }
 
 #[test]

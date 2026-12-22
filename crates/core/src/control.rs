@@ -75,6 +75,8 @@ pub const RETAKE_WINDOW: Duration = Duration::from_secs(120);
 /// time after, up to [`ALONG_LONGEST`]. When it is hot the guard does not wait for that.
 pub const ALONG_AGAIN: Duration = Duration::from_secs(60);
 pub const ALONG_LONGEST: Duration = Duration::from_secs(30 * 60);
+/// How long a fan must be held before that wait starts from [`ALONG_AGAIN`] again.
+const ALONG_STEADY: Duration = Duration::from_secs(30 * 60);
 /// How often a fan that did not go back is tried again.
 pub const NOT_BACK_RETRY: Duration = Duration::from_secs(1);
 /// After anemo hands a fan (or `Ftst`) back, how long it makes sure it stays back, reading it
@@ -320,9 +322,10 @@ impl Slot {
         self.kept() && !held && self.curve.as_ref() == Some(curve)
     }
 
-    /// It is not anemo's, for this reason.
-    fn fail(&mut self, why: ControlError) {
-        (self.state, self.curve) = (FanControl::Failed(why), None);
+    /// It is not anemo's from now on, for this reason.
+    fn fail(&mut self, why: ControlError, now: Instant) {
+        // What it was held for until now says nothing of when to try again.
+        (self.state, self.curve, self.last_try) = (FanControl::Failed(why), None, now);
         if why != ControlError::Busy {
             self.along_wait = (self.along_wait * 2).clamp(ALONG_AGAIN, ALONG_LONGEST);
         }
@@ -500,9 +503,16 @@ impl Controller {
     /// Each fan that goes along, with the one it does.
     fn along(&self) -> Vec<(u8, u8)> {
         let asked = self.slots.iter().find(|s| s.asked_for());
-        let other = asked.or_else(|| self.slots.iter().find(|s| s.state == FanControl::NotBack));
+        let stuck = || self.slots.iter().find(|s| s.state == FanControl::NotBack);
+        let other = asked.or_else(stuck).map(|s| s.index).or_else(|| self.left.iter().find_map(|key| key.fan_index()));
         let along = self.slots.iter().filter(|s| s.along());
-        other.map(|other| along.map(|s| (s.index, other.index)).collect()).unwrap_or_default()
+        other.map(|other| along.map(|s| (s.index, other)).collect()).unwrap_or_default()
+    }
+
+    /// Whether anemo has a fan, but for the one of index `than`, that does not only go along: one
+    /// that was asked for, or one that did not go back yet. The unlock stays on for as long.
+    fn has_other(&self, than: Option<u8>) -> bool {
+        !self.left.is_empty() || self.slots.iter().any(|s| s.state.owned() && !s.along() && Some(s.index) != than)
     }
 
     /// Whether a fan is being taken or handed back, or the unlock: the caller should
@@ -586,8 +596,7 @@ impl Controller {
             }
             Request::Release { fan } => {
                 if let Some(i) = self.slots.iter().position(|s| s.index == fan) {
-                    let other = self.slots.iter().any(|s| s.asked_for() && s.index != fan);
-                    if other && self.slots[i].kept() && self.unlock_on(smc) {
+                    if self.has_other(Some(fan)) && self.slots[i].kept() && self.unlock_on(smc) {
                         self.go_along(smc, i);
                     } else {
                         self.release(smc, i, false);
@@ -637,7 +646,7 @@ impl Controller {
                     // While the system took it back, another program took it: that is not anemo's
                     // to hand back, so nothing is written.
                     if !slot.unlocking && read_u8(smc, slot.mode) == Ok(1) && !slot.late_write(smc) {
-                        self.slots[i].fail(ControlError::Busy);
+                        self.slots[i].fail(ControlError::Busy, now);
                         continue;
                     }
                     self.slots[i].last_try = now;
@@ -700,17 +709,20 @@ impl Controller {
         self.settle(smc, Some(now));
     }
 
-    /// Every fan or none: while `Ftst` is set and one is held that was asked for, takes the others
-    /// along. Hands those back once none is held any more that was asked for; while the guard acts,
-    /// once none is left that did not go back either.
+    /// Every fan or none: while `Ftst` is set and anemo has one that was asked for, or that did not
+    /// go back yet, takes the others along. Hands those back once it has no such fan any more.
     fn keep_together<S: SmcIo>(&mut self, smc: &S) {
         let unlocked = self.unlock_on(smc);
-        let asked = self.slots.iter().any(Slot::asked_for);
-        let others = !self.left.is_empty() || self.slots.iter().any(|s| s.state.owned() && !s.along());
+        let holds = self.has_other(None);
         for i in 0..self.slots.len() {
             let slot = &mut self.slots[i];
-            if asked {
+            if holds {
                 let since_try = self.now.saturating_duration_since(slot.last_try);
+                if matches!(slot.state, FanControl::Held { .. } | FanControl::Following { .. })
+                    && since_try >= ALONG_STEADY
+                {
+                    slot.along_wait = Duration::ZERO;
+                }
                 let due = match slot.state {
                     FanControl::System => true,
                     FanControl::Failed(_) => since_try >= slot.along_wait,
@@ -722,7 +734,7 @@ impl Controller {
                 }
             } else {
                 slot.along_wait = Duration::ZERO;
-                if slot.along() && !(self.guard.is_some() && others) {
+                if slot.along() {
                     self.release(smc, i, false);
                 }
             }
@@ -730,8 +742,8 @@ impl Controller {
         self.runs_none = unlocked && (!self.unlocked || self.owns_any());
     }
 
-    /// Has fan `i`, which nobody asks for, or not any more, follow its own curve along with one
-    /// that was asked for: at its maximum while the guard acts.
+    /// Has fan `i`, which nobody asks for, or not any more, follow its own curve along with another:
+    /// at its maximum while the guard acts.
     fn go_along<S: SmcIo>(&mut self, smc: &S, i: usize) {
         let slot = &mut self.slots[i];
         slot.chosen = false;
@@ -815,7 +827,7 @@ impl Controller {
             FanControl::Taking { .. } => slot.state = FanControl::Taking { target: rpm },
             FanControl::NotBack => {}
             FanControl::System | FanControl::Failed(_) if self.hottest.is_none() => {
-                slot.fail(ControlError::Blind);
+                slot.fail(ControlError::Blind, now);
             }
             FanControl::System | FanControl::Failed(_) => {
                 slot.retakes.clear();
@@ -832,7 +844,7 @@ impl Controller {
         // another program's.
         let just_back = slot.rechecking(now) && slot.late_write(smc);
         if check_owner && !just_back && read_u8(smc, slot.mode) == Ok(1) {
-            slot.fail(ControlError::Busy);
+            slot.fail(ControlError::Busy, now);
             return;
         }
         // anemo's from here: whatever happens next, it is handed back.
@@ -1003,7 +1015,7 @@ impl Controller {
     /// go back, the fan stays owned as [`FanControl::NotBack`].
     fn give_up<S: SmcIo>(&mut self, smc: &S, i: usize, why: ControlError) {
         let back = release_field(smc, self.slots[i].mode, &[0, 3]).is_ok();
-        self.slots[i].fail(why);
+        self.slots[i].fail(why, self.now);
         if back {
             self.slots[i].handed_back = Some(self.now);
         } else {

@@ -445,6 +445,12 @@ fn a_fan_nobody_runs_says_why_the_mac_does_not() {
     let why = "fan 1 stays at its minimum: the Mac runs no fan while fan 0 is held";
     assert_eq!(a.notice.as_deref(), Some(why));
     assert_eq!(key(&mut a, KeyCode::Char(' ')), Some(Request::Step { fan: 1, by: 0.0 }));
+    // With none held here, all that is known is that it is set.
+    let fans = vec![(0, FanControl::System), (1, FanControl::System)];
+    a.on_message(Message::Control(ControlStatus { fans, unlocked: true, ..ControlStatus::default() }));
+    key(&mut a, KeyCode::Char('a'));
+    let why = "fan 1 stays at its minimum: the Mac runs no fan while Ftst is set";
+    assert_eq!(a.notice.as_deref(), Some(why));
     // The Mac's own needs no word.
     a.on_message(Message::Control(status(vec![(0, FanControl::System), (1, FanControl::System)])));
     key(&mut a, KeyCode::Char('a'));
