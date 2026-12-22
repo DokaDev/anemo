@@ -46,7 +46,7 @@ use serde::{Deserialize, Serialize};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
-use crate::app::control_error;
+use crate::app::{Daemons, control_error};
 use crate::config;
 use crate::device::{Command, Device, Message};
 use crate::lease::{self, Lease, Refused, Taken};
@@ -795,7 +795,7 @@ fn words(state: FanControl, manual: bool, along: Option<u8>, runs_none: bool) ->
         FanControl::System | FanControl::Failed(ControlError::Busy) => nobodys.into(),
         FanControl::Taking { .. } => format!("being taken{along}"),
         FanControl::Held { .. } | FanControl::Following { .. } => format!("following its curve{along}"),
-        FanControl::NotBack => "did not go back: set to its maximum, tried again every second".into(),
+        FanControl::NotBack => format!("{NOT_BACK}: set to its maximum, tried again every second"),
         FanControl::Failed(e) => format!("{nobodys}: {}", control_error(e)),
     }
 }
@@ -823,9 +823,17 @@ impl Status {
     }
 
     /// The fans it has, or is taking or handing back.
-    pub fn has(&self) -> Vec<u8> {
-        let its = |how: &str| how != ELSEWHERE && ![WITH_THE_MAC, AT_ITS_MINIMUM].iter().any(|w| how.starts_with(w));
-        self.fans.iter().filter(|(_, how)| its(how)).filter_map(|(fan, _)| fan.parse().ok()).collect()
+    pub fn has(&self) -> Daemons {
+        let fans = |its: fn(&str) -> bool| {
+            self.fans.iter().filter(|(_, how)| its(how)).filter_map(|(fan, _)| fan.parse().ok()).collect()
+        };
+        Daemons {
+            follows: fans(|how| {
+                ![ELSEWHERE, WITH_THE_MAC, AT_ITS_MINIMUM, NOT_BACK].iter().any(|w| how.starts_with(w))
+            }),
+            stuck: fans(|how| how.starts_with(NOT_BACK)),
+            hot: self.hot,
+        }
     }
 }
 
@@ -833,6 +841,7 @@ const STATUS: &str = "status.toml";
 /// Not with the Mac, which runs no fan while one is held.
 const AT_ITS_MINIMUM: &str = "at its minimum, while another is held";
 const ELSEWHERE: &str = "held elsewhere, left alone";
+const NOT_BACK: &str = "did not go back";
 const WITH_THE_MAC: &str = "with the Mac";
 
 /// The daemon's own files, in the lease's folder, which the lease has checked by then.

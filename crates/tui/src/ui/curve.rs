@@ -116,6 +116,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     }
     let along = app.along_with(index).map(|other| format!(" along with fan {other}"));
     let state = match (app.read_only(), app.fan_control(index)) {
+        (Some(_), _) if app.is_the_daemons(index) => Line::styled(" the anemo daemon has it follow", theme.dim()),
         (Some(_), _) => Line::styled(" read-only: nothing follows it here", theme.dim()),
         (None, Some(FanControl::Following { target })) => Line::from(vec![
             Span::styled(along.unwrap_or_else(|| " following".into()), theme.manual()),

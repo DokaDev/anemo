@@ -286,10 +286,34 @@ impl App {
         })
     }
 
-    /// The first fan held elsewhere (see [`is_held_elsewhere`](Self::is_held_elsewhere)).
+    /// The first fan held elsewhere (see [`is_held_elsewhere`](Self::is_held_elsewhere)), but for
+    /// those the daemon has: that is as it should be.
     pub fn held_elsewhere(&self) -> Option<u8> {
         let snapshot = self.snapshot.as_ref()?;
-        snapshot.fans.iter().map(|f| f.index).find(|i| self.is_held_elsewhere(*i))
+        snapshot.fans.iter().map(|f| f.index).find(|i| self.is_held_elsewhere(*i) && !self.is_the_daemons(*i))
+    }
+
+    /// Whether the daemon has this fan, as far as is known.
+    pub fn is_the_daemons(&self, index: u8) -> bool {
+        self.daemons().is_some_and(|d| d.follows.contains(&index) || d.stuck.contains(&index))
+            && !self.fan_control(index).is_some_and(FanControl::owned)
+    }
+
+    /// What the daemon said last, when it is the one that has the fans.
+    pub fn daemons(&self) -> Option<&Daemons> {
+        match &self.other_anemo {
+            Some(Other::Daemon(daemons)) => Some(daemons),
+            _ => None,
+        }
+    }
+
+    /// What of the fans is not this anemo's doing: the modes of those it does not own, and whether
+    /// they are unlocked. `None` when none is held or unlocked by another.
+    pub fn others_doing(&self) -> Option<(Vec<(u8, bool)>, bool)> {
+        let snapshot = self.snapshot.as_ref()?;
+        let manual: Vec<_> = snapshot.fans.iter().map(|f| (f.index, self.is_held_elsewhere(f.index))).collect();
+        let unlocked = snapshot.unlocked && self.control.is_err();
+        (unlocked || manual.iter().any(|(_, held)| *held)).then_some((manual, unlocked))
     }
 
     pub fn on_message(&mut self, message: Message) {
@@ -466,6 +490,14 @@ impl App {
 
     /// How a fan runs: Mac, Fixed or Curve (or on its way), held elsewhere, not back, or nobody's.
     pub fn shown(&self, fan: &FanReading) -> Shown {
+        if self.is_the_daemons(fan.index) {
+            let stuck = self.daemons().is_some_and(|d| d.stuck.contains(&fan.index));
+            return match fan.mode {
+                _ if stuck => Shown::NotBack,
+                Some(FanMode::Manual) => Shown::In(Mode::Curve, fan.target),
+                _ => Shown::Going(Mode::Curve),
+            };
+        }
         let follows = self.curves.fan(fan.index).follow || self.along_with(fan.index).is_some();
         mode::shown(self.fan_control(fan.index), fan.mode, follows, self.runs_none())
     }
@@ -921,11 +953,29 @@ pub fn control_error(e: ControlError) -> String {
     }
 }
 
+/// What the daemon says of the fans it has.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Daemons {
+    /// Those that follow their curves, or are being taken to.
+    pub follows: Vec<u8>,
+    /// Those that did not go back.
+    pub stuck: Vec<u8>,
+    /// It has them all at their maximum, for the Mac is too hot.
+    pub hot: bool,
+}
+
+impl Daemons {
+    /// It has no fan.
+    pub fn none(&self) -> bool {
+        self.follows.is_empty() && self.stuck.is_empty()
+    }
+}
+
 /// Who else runs that may hold a fan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Other {
-    /// The daemon, which has these fans.
-    Daemon(Vec<u8>),
+    /// The daemon, which has fans, or idles.
+    Daemon(Daemons),
     /// Another anemo with a screen.
     Anemo,
     Nobody,
@@ -937,7 +987,6 @@ pub enum Other {
 /// waits for it, unless it is 0.2.0, which knows no lock.
 pub fn elsewhere_words(fan: u8, other: Option<&Other>, in_control: bool) -> String {
     let who = match other {
-        Some(Other::Daemon(has)) if has.contains(&fan) => " · the anemo daemon has it follow its curve",
         Some(Other::Daemon(_)) => " · by another app: the anemo daemon leaves it",
         Some(Other::Anemo) if in_control => " · by another app, or anemo 0.2.0 if it runs",
         Some(Other::Anemo) => " · another anemo runs and may hold it",

@@ -79,8 +79,11 @@ const OTHER_FAN_APP: &str = "Macs Fan Control";
 /// long between.
 const FIRST_TRIES: u32 = 5;
 const FIRST_AGAIN: Duration = Duration::from_millis(250);
-/// How often anemo looks whether another anemo runs, while a fan is held elsewhere.
-const OTHER_ANEMO_EVERY: Duration = Duration::from_secs(3);
+/// How often anemo looks which other anemo runs, while a fan is held elsewhere. That starts a
+/// process, and a pane may show the daemon's fans all day.
+const OTHER_ANEMO_EVERY: Duration = Duration::from_secs(30);
+/// How often it reads what the daemon says meanwhile, when it is that.
+const DAEMON_EVERY: Duration = Duration::from_secs(3);
 
 fn main() -> ExitCode {
     install_panic_hook();
@@ -600,16 +603,31 @@ fn daemon_status() -> ExitCode {
 fn who_else(told: Option<daemon::Status>, alive: Option<Vec<u32>>) -> Option<Other> {
     let alive = alive?;
     Some(match told {
-        Some(told) if !told.has().is_empty() || alive == [told.pid] => Other::Daemon(told.has()),
+        Some(told) if !told.has().none() || alive == [told.pid] => Other::Daemon(told.has()),
         _ if alive.is_empty() => Other::Nobody,
         _ => Other::Anemo,
     })
 }
 
-fn look_who_else() -> Option<Other> {
+/// What came of looking who else runs.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Found {
+    other: Option<Other>,
+    /// The processes it goes by.
+    alive: Option<Vec<u32>>,
+    /// They were asked for just now.
+    asked: bool,
+}
+
+/// Looks who else runs. While the daemon is among the processes `known`, what it says is enough.
+fn look_who_else(known: Option<Vec<u32>>) -> Found {
+    let told = |alive: &[u32]| daemon::Status::read(Path::new(lease::DIR), lease::OWNER, alive);
+    if let Some(told) = known.as_deref().and_then(told) {
+        return Found { other: who_else(Some(told), known.clone()), alive: known, asked: false };
+    }
     let alive = system::root_others_named("anemo");
-    let told = daemon::Status::read(Path::new(lease::DIR), lease::OWNER, alive.as_deref().unwrap_or_default());
-    who_else(told, alive)
+    let other = who_else(told(alive.as_deref().unwrap_or_default()), alive.clone());
+    Found { other, alive, asked: true }
 }
 
 /// What to say as anemo opens when the daemon is of another version: both go on working together.
@@ -749,37 +767,56 @@ fn open_terminal() -> io::Result<DefaultTerminal> {
 /// Looks whether another anemo runs that may hold a fan. It goes by the processes: the lock says
 /// so only to whoever tries to take it, which a view must not, and an older anemo has none.
 struct Others {
-    answer: mpsc::Sender<Option<Other>>,
-    answers: mpsc::Receiver<Option<Other>>,
+    answer: mpsc::Sender<Found>,
+    answers: mpsc::Receiver<Found>,
     asking: bool,
     asked_at: Option<Instant>,
+    /// What the fans were then, as far as it is not this anemo's doing.
+    fans: Option<(Vec<(u8, bool)>, bool)>,
+    /// The processes found last, and when.
+    alive: Option<(Vec<u32>, Instant)>,
 }
 
 impl Others {
     fn new() -> Others {
         let (answer, answers) = mpsc::channel(1);
-        Others { answer, answers, asking: false, asked_at: None }
+        Others { answer, answers, asking: false, asked_at: None, fans: None, alive: None }
     }
 
-    /// Asks anew every [`OTHER_ANEMO_EVERY`] while a fan is held elsewhere, on a thread of its
-    /// own: neither the screen nor the guard waits for it.
-    fn look(&mut self, app: &mut App, now: Instant, ask: impl FnOnce() -> Option<Other> + Send + 'static) {
-        if app.held_elsewhere().is_none() {
-            app.other_anemo = None;
+    /// Asks who has the fans that are held elsewhere, on a thread of its own: neither the screen nor
+    /// the guard waits for it. It asks as soon as what is held changes, else anew every
+    /// [`OTHER_ANEMO_EVERY`]. While it is the daemon, `ask` is given the processes known already
+    /// every [`DAEMON_EVERY`] in between, and starts none itself.
+    fn look(&mut self, app: &mut App, now: Instant, ask: impl FnOnce(Option<Vec<u32>>) -> Found + Send + 'static) {
+        let Some(fans) = app.others_doing() else {
+            (app.other_anemo, self.fans, self.alive) = (None, None, None);
+            return;
+        };
+        let within = |at: Instant, long: Duration| now.saturating_duration_since(at) < long;
+        let changed = self.fans.as_ref() != Some(&fans);
+        let every = if app.daemons().is_some() { DAEMON_EVERY } else { OTHER_ANEMO_EVERY };
+        if self.asking || !changed && self.asked_at.is_some_and(|at| within(at, every)) {
             return;
         }
-        let recent = self.asked_at.is_some_and(|at| now.saturating_duration_since(at) < OTHER_ANEMO_EVERY);
-        if self.asking || recent {
-            return;
-        }
-        self.asked_at = Some(now);
+        (self.asked_at, self.fans) = (Some(now), Some(fans));
+        self.alive.take_if(|(_, at)| changed || !within(*at, OTHER_ANEMO_EVERY));
+        let known = self.alive.as_ref().map(|(alive, _)| alive.clone());
         let answer = self.answer.clone();
         self.asking = std::thread::Builder::new()
             .name("others".into())
             .spawn(move || {
-                let _ = answer.blocking_send(ask());
+                let _ = answer.blocking_send(ask(known));
             })
             .is_ok();
+    }
+
+    /// Takes in what came of it.
+    fn found(&mut self, app: &mut App, found: Found, now: Instant) {
+        self.asking = false;
+        app.other_anemo = found.other;
+        if found.asked {
+            self.alive = found.alive.map(|alive| (alive, now));
+        }
     }
 }
 
@@ -804,7 +841,7 @@ async fn event_loop(
     let result = loop {
         edits.hand_on(app, files, Instant::now());
         // A simulated Mac runs no other anemo, and the processes of this one say nothing about it.
-        let who_else: fn() -> Option<Other> = if cfg!(feature = "demo") { || None } else { look_who_else };
+        let who_else = if cfg!(feature = "demo") { |_| Found::default() } else { look_who_else };
         others.look(app, Instant::now(), who_else);
         app.advance_spin(Instant::now());
         app.watch_unlock(Instant::now());
@@ -858,10 +895,7 @@ async fn event_loop(
                 Some(Err(e)) => break Err(e),
                 None => break Ok(()),
             },
-            Some(other) = others.answers.recv() => {
-                others.asking = false;
-                app.other_anemo = other;
-            }
+            Some(found) = others.answers.recv() => others.found(app, found, Instant::now()),
             _ = frames.tick(), if app.spin_drawn() => {}
             told = signals.next() => match told {
                 Told::End => break Ok(()),

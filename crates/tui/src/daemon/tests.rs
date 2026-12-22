@@ -196,7 +196,7 @@ fn with_one_curve_to_follow_the_other_fan_goes_along_on_its_own_and_back_with_it
         assert!(!log.contains("fan 1: at its minimum\n") && !s.run_dir("owned").exists(), "{log}");
         assert_eq!(fs::read(setup(&s.0).curves.file()).unwrap(), file, "nothing of it is saved");
         let status: Status = toml::from_str(&status).unwrap();
-        assert_eq!(status.has(), [0, 1]);
+        assert_eq!(status.has(), Daemons { follows: vec![0, 1], ..Daemons::default() });
     }
     assert!(targets[0] < *targets.last().unwrap(), "each on the curve in the file: {targets:?}");
 }
@@ -248,7 +248,7 @@ fn a_fan_nobody_runs_is_not_said_to_be_with_the_mac_nor_the_daemons() {
     );
     assert_eq!(code, 0, "{log}");
     assert!(log.contains("fan 1: at its minimum, while another is held: the SMC refused (SMC result 0x86)"), "{log}");
-    assert_eq!(toml::from_str::<Status>(&status).unwrap().has(), [0]);
+    assert_eq!(toml::from_str::<Status>(&status).unwrap().has().follows, [0]);
 }
 
 #[test]

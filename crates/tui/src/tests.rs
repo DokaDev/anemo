@@ -14,12 +14,13 @@ use anemo_core::smc::fake::FakeSmc;
 use anemo_core::smc::{Key, KeyInfo, SmcError, SmcIo};
 use crossterm::Command;
 
+use super::app::Daemons;
 use super::device::{self, Device, Message};
 use super::elevate::{Screen, Step, step};
 use super::signals::Told;
 use super::{
-    App, Lease, MouseOff, MouseOn, OTHER_ANEMO_EVERY, Other, Others, Parsed, ReadOnly, Refused, allowed, config,
-    give_back_mouse, in_the_way, lease, restore_whole, restore_with, signals, start, started,
+    App, DAEMON_EVERY, Found, Lease, MouseOff, MouseOn, OTHER_ANEMO_EVERY, Other, Others, Parsed, ReadOnly, Refused,
+    allowed, config, give_back_mouse, in_the_way, lease, restore_whole, restore_with, signals, start, started,
 };
 use super::{daemon, fans_for_a_daemon, other_version, who_else};
 pub(crate) use folder::Folder;
@@ -193,29 +194,79 @@ fn what_the_user_had_is_used_once_sudo_ran_anemo() {
     assert_eq!((by_hand.curves, by_hand.screen), (config::path(None), Screen::detect()));
 }
 
+/// The daemon, which has these fans follow.
+fn daemon_has(follows: &[u8]) -> Option<Other> {
+    Some(Other::Daemon(Daemons { follows: follows.into(), ..Daemons::default() }))
+}
+
+fn found(other: Option<Other>, alive: &[u32], asked: bool) -> Found {
+    Found { other, alive: Some(alive.into()), asked }
+}
+
+/// Has `others` look at `now`. What it was given of the processes known, when it asks at all.
+fn looks(others: &mut Others, app: &mut App, now: Instant, answer: &Found) -> Option<Option<Vec<u32>>> {
+    let (tell, told) = std::sync::mpsc::channel();
+    let answered = answer.clone();
+    others.look(app, now, move |known| {
+        tell.send(known).unwrap();
+        answered
+    });
+    if !others.asking {
+        return None;
+    }
+    let came = others.answers.blocking_recv().unwrap();
+    assert_eq!(&came, answer);
+    others.found(app, came, now);
+    Some(told.recv().unwrap())
+}
+
 #[test]
-fn another_anemo_is_looked_for_only_while_a_fan_is_held_elsewhere() {
+fn another_anemo_is_looked_for_only_while_a_fan_is_held_elsewhere_and_not_often() {
     let now = Instant::now();
-    let mut app = App::new(Default::default(), OTHER_ANEMO_EVERY, super::Theme::new(Screen::default().depth()));
+    let mut app = App::new(Default::default(), DAEMON_EVERY, super::Theme::new(Screen::default().depth()));
     let mut others = Others::new();
-    let never = || -> Option<Other> { panic!("it was asked") };
+    let nobody = found(Some(Other::Nobody), &[], true);
     app.other_anemo = Some(Other::Anemo);
     app.on_snapshot(Sampler::discover(FakeSmc::m3_pro()).unwrap().sample(now), 0);
-    others.look(&mut app, now, never);
-    assert!(!others.asking);
+    assert_eq!(looks(&mut others, &mut app, now, &nobody), None);
     assert_eq!(app.other_anemo, None, "what was known of the last one is forgotten");
-    // Held elsewhere: asked once, and anew after a while.
+    // Held elsewhere: asked at once, and anew after a while.
     app.on_snapshot(one_manual().sample(now), 0);
-    others.look(&mut app, now, || Some(Other::Anemo));
-    assert!(others.asking);
-    assert_eq!(others.answers.blocking_recv(), Some(Some(Other::Anemo)));
-    others.look(&mut app, now + OTHER_ANEMO_EVERY, never);
-    assert_eq!(others.asked_at, Some(now), "one at a time");
-    others.asking = false;
-    others.look(&mut app, now + OTHER_ANEMO_EVERY / 2, never);
-    assert!(!others.asking, "too soon");
-    others.look(&mut app, now + OTHER_ANEMO_EVERY, || Some(Other::Nobody));
-    assert_eq!(others.answers.blocking_recv(), Some(Some(Other::Nobody)));
+    assert_eq!(looks(&mut others, &mut app, now, &nobody), Some(None));
+    assert_eq!(app.other_anemo, Some(Other::Nobody));
+    for (after, asks) in [(DAEMON_EVERY * 2, false), (OTHER_ANEMO_EVERY / 2, false), (OTHER_ANEMO_EVERY, true)] {
+        assert_eq!(looks(&mut others, &mut app, now + after, &nobody).is_some(), asks, "{after:?}");
+    }
+    // Another fan is held too: at once.
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("F0Md", 1);
+    smc.set_u8("F1Md", 1);
+    app.on_snapshot(Sampler::discover(smc).unwrap().sample(now), 0);
+    assert!(looks(&mut others, &mut app, now + OTHER_ANEMO_EVERY, &nobody).is_some());
+}
+
+#[test]
+fn the_daemons_word_is_read_often_and_the_processes_only_now_and_then() {
+    let now = Instant::now();
+    let mut app = App::new(Default::default(), DAEMON_EVERY, super::Theme::new(Screen::default().depth()));
+    let mut others = Others::new();
+    app.on_snapshot(one_manual().sample(now), 0);
+    assert_eq!(looks(&mut others, &mut app, now, &found(daemon_has(&[0]), &[7], true)), Some(None));
+    let mut processes = 0;
+    for s in 1..=90 {
+        let at = now + Duration::from_secs(s);
+        let known = looks(&mut others, &mut app, at, &found(daemon_has(&[0]), &[7], false));
+        assert_eq!(known.is_some(), s % 3 == 0, "at {s} s");
+        processes += u32::from(known == Some(None));
+        if known == Some(None) {
+            others.alive = Some((vec![7], at));
+        }
+    }
+    assert_eq!(processes, 3, "in 90 s, not 30");
+    // It is not among them any more: whoever looked asked for them anew.
+    let gone = found(Some(Other::Nobody), &[], true);
+    looks(&mut others, &mut app, now + Duration::from_secs(93), &gone);
+    assert_eq!((app.other_anemo.clone(), others.alive.clone().unwrap().0), (Some(Other::Nobody), vec![]));
 }
 
 #[test]
@@ -262,9 +313,9 @@ fn who_else_runs_goes_by_the_processes_and_by_what_the_daemon_says() {
     };
     let follows =
         told("running", &["following its curve", "with the Mac: it needs root", "held elsewhere, left alone"]);
-    assert_eq!(who_else(Some(follows.clone()), Some(vec![7])), Some(Other::Daemon(vec![0])));
-    assert_eq!(who_else(Some(follows), Some(vec![7, 9])), Some(Other::Daemon(vec![0])), "another waits for it");
-    assert_eq!(who_else(Some(told("idle", &[])), Some(vec![7])), Some(Other::Daemon(vec![])));
+    assert_eq!(who_else(Some(follows.clone()), Some(vec![7])), daemon_has(&[0]));
+    assert_eq!(who_else(Some(follows), Some(vec![7, 9])), daemon_has(&[0]), "another waits for it");
+    assert_eq!(who_else(Some(told("idle", &[])), Some(vec![7])), daemon_has(&[]));
     assert_eq!(who_else(Some(told("aside", &[])), Some(vec![7, 9])), Some(Other::Anemo), "it is aside for that one");
     assert_eq!(who_else(None, Some(vec![9])), Some(Other::Anemo));
     assert_eq!(who_else(None, Some(vec![])), Some(Other::Nobody));
