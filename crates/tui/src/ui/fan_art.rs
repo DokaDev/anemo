@@ -24,7 +24,7 @@ use std::f64::consts::TAU;
 
 use anemo_core::fan::FanReading;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
@@ -162,8 +162,8 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, app: &App, fans: &[FanReadin
     let mut turning: Option<Rect> = None;
     for (i, (fan, slot)) in fans.iter().zip(slots.iter()).enumerate() {
         let drawing = Rect::new(slot.x + (slot.width - cols) / 2, top, cols, rows);
-        if one(frame, drawing, app, fan, app.spin.turn(fan.index)) {
-            turning = Some(turning.map_or(drawing, |t| t.union(drawing)));
+        if let Some(blades) = one(frame, drawing, app, fan) {
+            turning = Some(turning.map_or(blades, |t| t.union(blades)));
         }
         let name = if app.together || i == app.selected {
             Line::from(vec![
@@ -179,16 +179,20 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, app: &App, fans: &[FanReadin
     turning
 }
 
-/// Where the blades begin on the left of a drawing that fills `drawing`: what lies before is the ring,
-/// which stays still.
-pub(super) fn first_blade(drawing: Rect) -> Position {
-    // Two dots to a column, as `art` places them.
-    let dots = (f64::from(drawing.width) - 0.5) * (1.0 - TIP);
-    Position::new(drawing.x + dots.ceil() as u16 / 2, drawing.y)
+/// What the blades of a drawing that fills `drawing` sweep: around it is only the ring, which stays
+/// still.
+fn swept(drawing: Rect) -> Rect {
+    // As `art` places them: two dots to a column, four to a row.
+    let (width, height) = (f64::from(drawing.width) * 2.0, f64::from(drawing.height) * 4.0);
+    let reach = (width.min(height) / 2.0 - 0.5) * TIP;
+    let before = |dots: f64, each: f64| (((dots - 1.0) / 2.0 - reach).ceil() / each) as u16;
+    let (x, y) = (before(width, 2.0), before(height, 4.0));
+    Rect::new(drawing.x + x, drawing.y + y, drawing.width - 2 * x, drawing.height - 2 * y)
 }
 
-/// Draws one fan in the whole of `drawing`, turned `turn` of a turn. Whether it turns.
-pub(super) fn one(frame: &mut Frame, drawing: Rect, app: &App, fan: &FanReading, turn: f64) -> bool {
+/// Draws one fan in the whole of `drawing`, turned as far as it is now. Where its blades are, if they
+/// turn.
+pub(super) fn one(frame: &mut Frame, drawing: Rect, app: &App, fan: &FanReading) -> Option<Rect> {
     let theme = &app.theme;
     let spins = app.spin.turning(fan.index);
     let (blade, hub) = if spins {
@@ -205,8 +209,8 @@ pub(super) fn one(frame: &mut Frame, drawing: Rect, app: &App, fan: &FanReading,
         };
         Span::styled(dots.symbol().to_string(), style)
     };
-    let rows = art(usize::from(drawing.width), usize::from(drawing.height), turn);
+    let rows = art(usize::from(drawing.width), usize::from(drawing.height), app.spin.turn(fan.index));
     let lines: Vec<Line> = rows.into_iter().map(|row| row.into_iter().map(dots).collect()).collect();
     frame.render_widget(Paragraph::new(lines), drawing);
-    spins
+    spins.then(|| swept(drawing))
 }

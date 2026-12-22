@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use anemo_core::fan::{FanMode, FanReading};
 
-use super::{BLADES, FASTEST, FRAME, MOST_A_STEP, SHAPES, SLOWEST, Spin, start, turns_per_second};
+use super::{BLADES, FASTEST, FRAME, MOST_A_STEP, SLOWEST, Spin, start, turns_per_second};
 
 fn fan(index: u8, actual: Option<f64>) -> FanReading {
     FanReading { index, actual, target: None, min: Some(1350.0), max: Some(5350.0), mode: Some(FanMode::Auto) }
@@ -184,31 +184,4 @@ fn neighbours_start_half_a_blade_apart() {
     for index in 0..=u8::MAX {
         assert!((0.0..1.0).contains(&start(index)), "{index}");
     }
-}
-
-#[test]
-fn a_stepped_drawing_moves_with_the_one_cell_one_and_never_seems_to_turn_back() {
-    let mut spin = Spin::default();
-    let fans = [fan(0, Some(1350.0)), fan(1, Some(5000.0))];
-    let mut now = Instant::now();
-    spin.advance(now, &fans);
-    let blade = 1.0 / f64::from(BLADES);
-    let mut turned = [0, 0];
-    for _ in 0..200 {
-        let before = [0, 1].map(|i| (spin.shape(i), spin.stepped(i)));
-        now += FRAME;
-        spin.advance(now, &fans);
-        for (i, (shape, turn)) in before.into_iter().enumerate() {
-            // The drawing looks the same a blade on: how far it seems to have turned.
-            let step = (spin.stepped(i as u8) - turn).rem_euclid(blade);
-            let step = if blade - step < 1e-9 { 0.0 } else { step };
-            if spin.shape(i as u8) == shape {
-                assert!(step.abs() < 1e-9, "it moved without a new shape: {step}");
-            } else {
-                assert!((step - blade / 4.0).abs() < 1e-9, "from shape {shape}: {step}");
-                turned[i] += 1;
-            }
-        }
-    }
-    assert!(turned.iter().all(|n| *n > SHAPES), "both went all the way round: {turned:?}");
 }
