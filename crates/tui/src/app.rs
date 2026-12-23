@@ -962,16 +962,14 @@ impl App {
         if !edited || self.curves.fan(fan).curve == before {
             return None;
         }
-        let own = !self.daemons_curves();
-        if let Some(remote) = self.remote.as_mut().filter(|_| own) {
-            remote.drew = true;
-        }
+        self.drawn(false);
         // A fan that follows this curve, or is being taken to, follows the edit. For another it is
         // what it goes by once it goes along.
         let following = matches!(self.fan_control(fan), Some(FanControl::Following { .. }))
             || (self.curves.fan(fan).follow && matches!(self.fan_control(fan), Some(FanControl::Taking { .. })));
         let curve = self.curves.fan(fan).curve;
-        if following && self.along_with(fan).is_none() {
+        // The daemon is not asked for a mode with it: another window may just have changed that.
+        if following && self.along_with(fan).is_none() && self.remote.is_none() {
             Some(Request::Follow { fan, curve })
         } else {
             self.fan_control(fan).map(|_| Request::Curve { fan, curve })
