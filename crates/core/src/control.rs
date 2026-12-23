@@ -629,6 +629,8 @@ impl Controller {
     pub fn request<S: SmcIo>(&mut self, smc: &S, request: Request, now: Instant) {
         self.now = now;
         match request {
+            // Not a number: nothing changes, and a fan on a curve stays on it.
+            Request::Hold { rpm: by, .. } | Request::Step { by, .. } if !by.is_finite() => {}
             Request::Hold { fan, rpm } => {
                 self.stop_following(fan);
                 self.hold(smc, fan, rpm, now);

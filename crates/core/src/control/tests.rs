@@ -2258,6 +2258,27 @@ fn at_a_short_interval_a_blink_of_the_sensors_is_let_pass() {
     }
 }
 
+#[test]
+fn a_speed_that_is_no_number_leaves_a_fan_on_its_curve() {
+    for there in [true, false] {
+        for no_number in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for request in [hold(0, no_number), Request::Step { fan: 0, by: no_number }] {
+                let mut r = rig_at(60.0);
+                if !there {
+                    r.control = r.control.unattended();
+                }
+                r.request(on_ramp(0), 0);
+                let on_its_curve = r.fan(0);
+                r.request(request, 100);
+                heat(&mut r, 101.0, 1, 2);
+                assert_eq!(r.fan(0), following(5349.0));
+                heat(&mut r, 60.0, 2, 120);
+                assert_eq!(r.fan(0), on_its_curve);
+            }
+        }
+    }
+}
+
 /// A rig with no one there to lower a fan, every CPU and GPU sensor at 60 °C.
 fn rig_unattended() -> Rig {
     unattended(smc_at(60.0))
