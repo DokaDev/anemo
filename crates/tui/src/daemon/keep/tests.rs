@@ -125,11 +125,14 @@ async fn what_is_asked_while_the_mac_has_the_fans_does_not_make_that_longer() {
     let (_top, _, mut keep) = kept();
     let mut log = Log::new(|_| {});
     for _ in 0..3 * MAX_TAKES {
+        tokio::time::advance(Duration::from_secs(1)).await;
         keep.change(&fixed(0, 1400.0), &mut log).unwrap();
         keep.change(&Request::AllMac, &mut log).unwrap();
         keep.handed_back(&mut log);
     }
-    assert_eq!(keep.left_to_mac(), Some(TAKES_WITHIN));
+    // From the one too many on.
+    let since = Duration::from_secs(2 * MAX_TAKES as u64 - 1);
+    assert_eq!(keep.left_to_mac(), Some(TAKES_WITHIN - since));
     tokio::time::advance(TAKES_WITHIN).await;
     assert_eq!(keep.left_to_mac(), None);
 }

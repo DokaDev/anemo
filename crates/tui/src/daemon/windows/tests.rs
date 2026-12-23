@@ -47,3 +47,28 @@ fn what_becomes_of_a_fan_is_said_as_it_is() {
         assert_eq!(now(state, manual, runs_none), says, "{state:?}");
     }
 }
+
+#[test]
+fn a_user_is_believed_at_once_and_doubted_for_a_moment_only() {
+    let mut known = Known::default();
+    let mut found = |user| {
+        let said = known.found(user);
+        (known.user, said)
+    };
+    // The first answer always counts, one that is none too.
+    assert_eq!(found(None), (None, (true, false)));
+    assert_eq!(found(None), (None, (false, false)));
+    assert_eq!(found(Some(501)), (Some(501), (true, true)));
+    assert_eq!(found(Some(501)), (Some(501), (false, true)));
+    for _ in 0..2 {
+        // Two doubts, and it is confirmed again: they are forgotten.
+        assert_eq!(found(None), (Some(501), (false, false)));
+        assert_eq!(found(None), (Some(501), (false, false)));
+        assert_eq!(found(Some(501)), (Some(501), (false, true)));
+    }
+    assert_eq!(found(Some(502)), (Some(502), (true, true)), "another one at once");
+    found(None);
+    found(None);
+    assert_eq!(found(None), (None, (true, false)), "root only");
+    assert_eq!(found(Some(502)), (Some(502), (true, true)));
+}

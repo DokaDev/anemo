@@ -6,6 +6,9 @@
 //! lock of its own, `daemon.lock`, which it has until its process is gone. That file is never removed:
 //! whoever opens it must lock the same one. Who does not get it is a second daemon, and ends.
 //!
+//! Who may control the fans is looked at again and again: an account can be deleted, and its number
+//! given to another person. The windows of a user who no longer may are closed.
+//!
 //! No fan depends on any of this. What cannot be opened is tried again later.
 
 #[cfg(test)]
@@ -36,10 +39,16 @@ const O_NOFOLLOW: i32 = 0x100;
 /// How many times the lock is looked at before it is taken for a living daemon's: a process that is
 /// being started can have it a moment longer.
 const LOOKS: u32 = 4;
-/// How long before what could not be opened is tried again, and the user asked for again: at first,
-/// and at most.
+/// How long before what could not be opened is tried again: at first, and at most.
 const AGAIN_FIRST: Duration = Duration::from_secs(5);
 const AGAIN_LONGEST: Duration = Duration::from_secs(5 * 60);
+
+/// How often who may control the fans is looked at.
+pub const USER_EVERY: Duration = Duration::from_secs(60);
+/// When a user who might is not confirmed, it is looked at again this soon, and so many times in a row
+/// until that user no longer may: macOS can fail to say for a moment.
+const USER_AGAIN: Duration = Duration::from_secs(5);
+const USER_DOUBTS: u32 = 3;
 
 /// Says which user may control the fans besides root. It can take seconds.
 pub type User = Arc<dyn Fn() -> Option<u32> + Send + Sync>;
@@ -64,12 +73,33 @@ pub fn lock(dir: &Path, owner: u32) -> io::Result<Option<File>> {
     Ok(None)
 }
 
+/// The user who may control the fans, going by what was found again and again.
+#[derive(Default)]
+struct Known {
+    user: Option<u32>,
+    asked: bool,
+    doubts: u32,
+}
+
+impl Known {
+    /// Whether that changes who may, or is the first answer; and whether there is no reason to look
+    /// again soon.
+    fn found(&mut self, found: Option<u32>) -> (bool, bool) {
+        self.doubts = if found.is_none() && self.user.is_some() { self.doubts + 1 } else { 0 };
+        let user = if (1..USER_DOUBTS).contains(&self.doubts) { self.user } else { found };
+        let news = !self.asked || user != self.user;
+        (self.user, self.asked) = (user, true);
+        // Early after a start of the Mac accounts may not be known yet.
+        (news, found.is_some())
+    }
+}
+
 pub struct Windows {
     dir: PathBuf,
     owner: u32,
     lock: Option<File>,
     open: Option<(Server, Asks)>,
-    /// Who may, each time that is found out: `None` first when it is not known at once.
+    /// Who may, at first and whenever that changes.
     users: mpsc::Receiver<Option<u32>>,
     user: Option<u32>,
     /// When to try to open it (again).
@@ -91,18 +121,19 @@ struct Seen {
 impl Windows {
     /// With the daemon's lock, when it could be taken. The socket opens once it is known who may
     /// control the fans, or that this is not known yet.
-    pub fn new(dir: &Path, owner: u32, lock: Option<File>, user: User) -> Windows {
+    pub fn new(dir: &Path, owner: u32, lock: Option<File>, user: User, every: Duration) -> Windows {
         let (tell, users) = mpsc::channel(1);
         let asking = move || {
-            let mut pause = AGAIN_FIRST;
+            let mut who = Known::default();
             loop {
-                let found = user();
-                if tell.blocking_send(found).is_err() || found.is_some() {
+                let (news, sure) = who.found(user());
+                if news && tell.blocking_send(who.user).is_err() {
                     return;
                 }
-                // Early after a start of the Mac accounts may not be known yet.
-                thread::sleep(pause);
-                pause = (pause * 2).min(AGAIN_LONGEST);
+                thread::sleep(if sure { every } else { every.min(USER_AGAIN) });
+                if tell.is_closed() {
+                    return;
+                }
             }
         };
         let asked = thread::Builder::new().name("user".into()).spawn(asking).is_ok();
@@ -136,7 +167,7 @@ impl Windows {
                 Some(user) = self.users.recv() => {
                     if user != self.user || self.open.is_none() {
                         self.user = user;
-                        // Those that are connected, root's, connect again.
+                        // Every window is cut off. Those that may connect again.
                         self.open = None;
                         self.open(keep, log);
                     }

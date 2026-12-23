@@ -105,6 +105,8 @@ pub struct Setup {
     pub interval: Duration,
     /// Who may control the fans besides root.
     pub user: windows::User,
+    /// How often that is looked at.
+    pub user_every: Duration,
     /// What the watchdog goes by.
     pulse: Arc<Pulse>,
 }
@@ -122,6 +124,7 @@ impl Setup {
             soon: SOON,
             interval: GUARD_EVERY,
             user: Arc::new(|| install::Places::system().user(&install::Launchctl)),
+            user_every: windows::USER_EVERY,
             pulse: Arc::default(),
         }
     }
@@ -484,7 +487,7 @@ async fn run<S: SmcIo + Send + 'static>(
     log.say(format!("{} started, pid {}", env!("CARGO_PKG_VERSION"), std::process::id()));
     let mut wake = Wake {
         signal: pin!(stop),
-        windows: Windows::new(&setup.lease_dir, setup.owner, lock, setup.user.clone()),
+        windows: Windows::new(&setup.lease_dir, setup.owner, lock, setup.user.clone(), setup.user_every),
         keep: Keep::load(&setup.settings, &setup.curves, setup.owner, log),
         asks,
         clients: BTreeSet::new(),

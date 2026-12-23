@@ -198,6 +198,7 @@ fn setup(top: &Path) -> Setup {
         soon: Duration::from_millis(20),
         interval: Duration::from_millis(20),
         user: Arc::new(|| None),
+        user_every: windows::USER_EVERY,
         pulse: Arc::default(),
     }
 }
@@ -2032,15 +2033,18 @@ fn a_request_while_it_waits_to_try_again_has_it_try_once_at_once_but_only_so_oft
 /// An answer, and the revision of the state that was seen by then.
 type Answered = (wire::Answer, Option<u64>);
 
+/// The state, the answers, and how many times it was cut off.
+type Heard = (Option<wire::State>, Vec<Answered>, u32);
+
 /// A window, connected for as long as this lives, and what it was told last.
 struct Window {
     client: client::Client,
-    told: Arc<Mutex<(Option<wire::State>, Vec<Answered>)>>,
+    told: Arc<Mutex<Heard>>,
 }
 
 impl Window {
     fn open(s: &Scratch) -> Window {
-        let told: Arc<Mutex<(Option<wire::State>, Vec<Answered>)>> = Arc::default();
+        let told: Arc<Mutex<Heard>> = Arc::default();
         let (theirs, setup) = (told.clone(), setup(&s.0));
         let tell = move |news| {
             let mut told = theirs.lock().unwrap();
@@ -2051,7 +2055,10 @@ impl Window {
                     told.1.push((answer, seen));
                 }
                 client::News::Connected(_) => {}
-                client::News::Apart(_) => told.0 = None,
+                client::News::Apart(why) => {
+                    told.0 = None;
+                    told.2 += u32::from(why == client::Apart::Lost);
+                }
             }
         };
         Window { client: client::Client::start(&setup.lease_dir, setup.owner, tell).unwrap(), told }
@@ -2469,6 +2476,48 @@ fn a_fan_that_failed_while_another_is_held_is_tried_once_when_its_mode_is_set() 
             assert_eq!(modes(&smc), [Some(1), Some(0), Some(0)]);
             remote.asks(set(1, fixed(2600.0))).await.unwrap();
             remote.until("held", || smc.flt_of("F1Tg") == Some(2600.0) && smc.u8_of("F1Md") == Some(1)).await;
+        },
+    );
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+}
+
+#[test]
+fn a_user_who_no_longer_may_has_the_windows_closed_but_not_for_a_moment_of_doubt() {
+    let s = Scratch::following(&[0]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let owner = setup(&s.0).owner;
+    let answers = Arc::new(Mutex::new((Some(owner), 0)));
+    let theirs = answers.clone();
+    let user = move || {
+        let mut answers = theirs.lock().unwrap();
+        answers.1 += 1;
+        answers.0
+    };
+    let setup = Setup { user: Arc::new(user), user_every: Duration::from_millis(100), ..setup(&s.0) };
+    let (code, log) = s.scripted(
+        setup,
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            let window = Window::open(&s);
+            remote.until("connected", || window.state().is_some()).await;
+            let cut = || window.told.lock().unwrap().2;
+            let looks = async |more: i32| {
+                let from = answers.lock().unwrap().1;
+                remote.until("looked at", || answers.lock().unwrap().1 >= from + more).await;
+            };
+            looks(5).await;
+            assert_eq!(cut(), 0, "nothing changes while it is the same");
+            answers.lock().unwrap().0 = None;
+            looks(1).await;
+            answers.lock().unwrap().0 = Some(owner);
+            looks(5).await;
+            assert_eq!(cut(), 0, "one doubt");
+            answers.lock().unwrap().0 = None;
+            remote.until("closed", || cut() == 1).await;
+            // Here root is the same user, and connects again.
+            remote.until("root still may", || window.state().is_some()).await;
+            assert_eq!(smc.u8_of("F0Md"), Some(1), "no fan depends on it");
         },
     );
     assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
