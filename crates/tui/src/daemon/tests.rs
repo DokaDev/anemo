@@ -1924,7 +1924,7 @@ fn settings_that_cannot_be_read_leave_every_fan_to_the_mac_and_are_kept_aside() 
             remote.says("\nidle\n", 1).await;
             assert!(smc.writes().is_empty());
             assert_eq!(fs::read_to_string(&path).unwrap(), "broken [");
-            remote.asks(set(1, fixed(2000.0))).await.unwrap();
+            assert_eq!(remote.asks(set(1, fixed(2000.0))).await, Err(wire::Refusal::OthersUnread));
             remote.says("fan 1: held", 1).await;
         },
     );
@@ -2225,7 +2225,7 @@ fn windows_see_it_from_its_start_and_why_no_fan_is_held() {
         async |remote| {
             let window = Window::open(&s);
             remote.until("bad settings", || window.sees(overruled(Overruled::BadSettings))).await;
-            remote.asks(set(0, Setting::Custom)).await.unwrap();
+            assert_eq!(remote.asks(set(0, Setting::Custom)).await, Err(wire::Refusal::OthersUnread));
             remote.until("set anew", || window.sees(|state| state.overruled != Some(Overruled::BadSettings))).await;
         },
     );
@@ -2546,4 +2546,47 @@ fn windows_see_what_becomes_of_a_request_before_the_next_reading() {
         },
     );
     assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+}
+
+#[test]
+fn settings_that_read_only_later_are_followed_then_by_themselves_or_with_a_request() {
+    use std::os::unix::fs::PermissionsExt as _;
+    for asked in [false, true] {
+        let s = Scratch::new();
+        let smc = Arc::new(FakeSmc::m3_pro());
+        s.scripted(
+            setup(&s.0),
+            false,
+            || Ok(smc.clone()),
+            async |remote| {
+                remote.asks(set(0, fixed(2500.0))).await.unwrap();
+            },
+        );
+        let path = setup(&s.0).settings.path();
+        let allow = |mode| fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o666);
+        let before = smc.writes().len();
+        let (code, log) = s.scripted(
+            setup(&s.0),
+            false,
+            || Ok(smc.clone()),
+            async |remote| {
+                let window = Window::open(&s);
+                remote.until("not known", || window.sees(overruled(Overruled::BadSettings))).await;
+                remote.says("\nidle\n", 1).await;
+                assert_eq!(smc.writes().len(), before);
+                allow(0o644);
+                if asked {
+                    // What is asked for changes nothing, and has them read all the same.
+                    remote.asks(set(1, Setting::Mac)).await.unwrap();
+                } else {
+                    tokio::time::pause();
+                }
+                remote.until("held", || held_at(&smc, 2500.0)).await;
+                remote.until("known", || window.sees(|state| state.overruled.is_none())).await;
+            },
+        );
+        assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+        assert!(!path.with_extension("toml.unreadable").exists());
+    }
 }

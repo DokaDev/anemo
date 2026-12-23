@@ -109,6 +109,9 @@ pub enum Refusal {
     /// The fans are handed back as asked, but that could not be written yet: a daemon that starts
     /// anew before it is would run them as they were set before.
     HandedBackNotSaved,
+    /// It is done, but how the other fans were set before could not be read: they are the Mac's, and
+    /// the old settings are put aside.
+    OthersUnread,
     /// The daemon could not take the request in time.
     Busy,
     /// One that this version does not know. Only received.

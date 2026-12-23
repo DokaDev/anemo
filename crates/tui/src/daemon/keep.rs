@@ -6,6 +6,9 @@
 //! after, and again later when it fails. A speed that is dragged is followed at once, and written
 //! once it rests, or now and then while it does not.
 //!
+//! What was set before is not lost when it does not read once: until it does it is tried again, every
+//! minute and before each request, and followed from then on. What reads and is no settings stays so.
+//!
 //! Requests come from a user's process, so what they can cause is bounded: so many writes to the disk
 //! a second, and so many fans taken in ten minutes, after which the Mac has them for a while.
 
@@ -29,6 +32,8 @@ const REST: Duration = Duration::from_secs(1);
 const AT_MOST: Duration = Duration::from_secs(5);
 /// How long before that is tried again when it failed.
 const REWRITE: Duration = Duration::from_secs(60);
+/// How long before settings that do not read are tried again.
+const REREAD: Duration = Duration::from_secs(60);
 /// How far apart what is written at once is.
 const APART: Duration = Duration::from_millis(200);
 /// More fans taken anew than this, within [`TAKES_WITHIN`], and the Mac has them all for as long.
@@ -40,9 +45,15 @@ pub struct Keep {
     /// Who must own its folder.
     owner: u32,
     settings: Settings,
-    /// The file could not be read: every fan is the Mac's, and it is put aside before another is
-    /// written.
-    broken: bool,
+    /// The settings in the file are not known: every fan is the Mac's, and they are put aside before
+    /// others are written.
+    unknown: Option<Unknown>,
+    /// The fans that were set to the Mac since, whatever the file says once it reads.
+    to_mac: BTreeSet<u8>,
+    /// They read since, which nobody has looked at yet.
+    news: bool,
+    /// Others were written in place of those that did not read, which nobody was told yet.
+    replaced: bool,
     /// How many fans the Mac has, once that is known.
     pub count: Option<u8>,
     /// When to write what changed since it was written.
@@ -77,7 +88,10 @@ impl Keep {
             file: file.clone(),
             owner,
             settings: Settings::default(),
-            broken: false,
+            unknown: None,
+            to_mac: BTreeSet::new(),
+            news: false,
+            replaced: false,
             count: None,
             unsaved: None,
             changing: None,
@@ -85,11 +99,11 @@ impl Keep {
             next: Instant::now(),
             takes: Takes::default(),
         };
-        match file.read() {
+        match read(file, owner) {
             Ok(Some(settings)) => keep.settings = settings,
             Ok(None) => keep.move_over(curves, log),
-            Err(why) => {
-                keep.broken = true;
+            Err((why, unknown)) => {
+                keep.unknown = Some(unknown);
                 log.say(format!("the settings are not used, and the fans stay with the Mac: {why}"));
             }
         }
@@ -118,8 +132,53 @@ impl Keep {
     }
 
     /// Whether the settings could not be read, and none were set since.
-    pub fn broken(&self) -> bool {
-        self.broken
+    pub fn unknown(&self) -> bool {
+        self.unknown.is_some()
+    }
+
+    /// When settings that did not read are to be tried again.
+    pub fn reread_at(&self) -> Option<Instant> {
+        self.unknown.and_then(|unknown| match unknown {
+            Unknown::Unread { again } => Some(again),
+            Unknown::Broken => None,
+        })
+    }
+
+    /// Tries settings that did not read again. They are followed from then on as from a start, but
+    /// for the fans set to the Mac since. As that takes fans unasked, it counts as a take.
+    pub fn reread(&mut self, log: &mut Log<'_>) {
+        let now = Instant::now();
+        match read(&self.file, self.owner) {
+            Ok(Some(settings)) => {
+                let time = unix_now();
+                let to_mac = std::mem::take(&mut self.to_mac);
+                let merged = to_mac.iter().fold(settings.clone(), |settings, fan| {
+                    settings.with_fan(*fan, Setting::Mac, None, time).unwrap_or(settings)
+                });
+                self.unsaved = (merged != settings).then_some(now);
+                if merged == settings {
+                    self.owed.clear();
+                }
+                (self.settings, self.unknown, self.news) = (merged, None, true);
+                log.say("the settings read again, and are used");
+                if self.wants_any() {
+                    self.count_take(now);
+                }
+            }
+            // It is gone. Whoever took it away starts the daemon anew, if it is to be so.
+            Ok(None) => self.unknown = Some(Unknown::Unread { again: now + REREAD }),
+            Err((_, unknown)) => self.unknown = Some(unknown),
+        }
+    }
+
+    /// Whether settings that did not read have done so since this was last asked.
+    pub fn read_since(&mut self) -> bool {
+        std::mem::take(&mut self.news)
+    }
+
+    /// Whether settings that did not read were replaced since this was last asked.
+    pub fn replaced(&mut self) -> bool {
+        std::mem::take(&mut self.replaced)
     }
 
     /// Whether a fan is to be held.
@@ -134,8 +193,25 @@ impl Keep {
     /// Each time a fan is no more to be the Mac's counts as a take, whatever the daemon is at: it is
     /// taken now or soon. Not while the Mac has them because of too many.
     pub fn change(&mut self, request: &Request, log: &mut Log<'_>) -> Result<Change, Refusal> {
+        if self.reread_at().is_some() {
+            self.reread(log);
+        }
         let new = remote::apply(&self.settings, request, self.count.unwrap_or(MAX_FANS), unix_now())?;
         let now = Instant::now();
+        if self.reread_at().is_some() {
+            // Not a reason to give up what the file says of the others: it is put in once it reads.
+            let to_mac: BTreeSet<u8> = match request {
+                Request::AllMac => (0..MAX_FANS).collect(),
+                Request::Set { fan, setting: Setting::Mac, edit: None } => [*fan].into(),
+                _ => BTreeSet::new(),
+            };
+            if !to_mac.is_empty() {
+                self.owed.extend(&to_mac);
+                self.to_mac.extend(to_mac);
+                self.next = now + APART;
+                return Ok(Change::HandedBack);
+            }
+        }
         if new.revision() == self.settings.revision() {
             // Asked for again, it is tried to be written again.
             let owed = match request {
@@ -197,6 +273,7 @@ impl Keep {
     fn saved(&mut self) {
         (self.unsaved, self.changing) = (None, None);
         self.owed.clear();
+        self.to_mac.clear();
     }
 
     fn count_take(&mut self, now: Instant) {
@@ -223,7 +300,7 @@ impl Keep {
     }
 
     fn write(&mut self, settings: &Settings, log: &mut Log<'_>) -> Result<(), String> {
-        if !self.broken {
+        if self.unknown.is_none() {
             return self.file.write(settings).map_err(|e| e.to_string());
         }
         let path = self.file.path();
@@ -239,7 +316,7 @@ impl Keep {
             }
         }
         self.file.write(settings).map_err(|e| e.to_string())?;
-        self.broken = false;
+        (self.unknown, self.replaced) = (None, true);
         log.say(format!("what could not be read is now {}", aside.display()));
         Ok(())
     }
@@ -271,6 +348,36 @@ impl Keep {
     pub fn left_to_mac(&mut self) -> Option<Duration> {
         self.takes.left(Instant::now())
     }
+}
+
+/// Why the settings in the file are not known.
+#[derive(Clone, Copy)]
+enum Unknown {
+    /// They did not read, or are not root's alone at the moment, which may pass.
+    Unread { again: Instant },
+    /// They read, and are no settings.
+    Broken,
+}
+
+/// The settings in the file, `None` when there is none, or why they are not known.
+fn read(file: &SettingsFile, owner: u32) -> Result<Option<Settings>, (String, Unknown)> {
+    let why = match file.read() {
+        Ok(settings) => return Ok(settings),
+        Err(why) => why,
+    };
+    let path = file.path();
+    let dir = path.parent().unwrap_or(&path);
+    let reads = system_curves::check_folders(dir, dir, owner).is_ok()
+        && system_curves::read_trusted(&path, owner).is_ok_and(|text| text.is_some());
+    if !reads {
+        return Err((why, unread()));
+    }
+    // It may read only since.
+    file.read().map_err(|why| (why, Unknown::Broken))
+}
+
+fn unread() -> Unknown {
+    Unknown::Unread { again: Instant::now() + REREAD }
 }
 
 /// How often fans were taken anew.
