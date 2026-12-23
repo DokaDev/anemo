@@ -19,6 +19,7 @@ mod curve;
 mod fan_art;
 mod fans;
 pub(crate) mod help;
+mod says;
 mod sensors;
 mod strip;
 mod temps;
@@ -35,7 +36,8 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
 use anemo_core::control::{FanControl, GUARD_CELSIUS, GUARD_HYSTERESIS, Guard};
 
-use crate::app::{App, Page, ReadOnly, control_error, elsewhere_words};
+use self::says::{kept_at_max, low_and_hot, offered, read_only, refused, waits};
+use crate::app::{App, Page, ReadOnly, elsewhere_words};
 use crate::format;
 use crate::mode::Shown;
 use crate::theme::Theme;
@@ -79,6 +81,7 @@ pub fn render(frame: &mut Frame, app: &App) {
             render_status(frame, status, app, page == body);
         }
     }
+    offer(frame, area, app);
     if app.help {
         app.cover(help::render(frame, area, app));
         // Not even the help hides what is wrong.
@@ -92,6 +95,22 @@ pub fn render(frame: &mut Frame, app: &App) {
                 frame.render_widget(Span::styled("!", said.style), Rect { x: area.right() - 1, width: 1, ..last });
             }
         }
+    }
+}
+
+/// The offer to install the daemon, in the last row whatever the page and its size: a key is waited for.
+/// What did not go back, or does not read, keeps that row, and the offer has the one above.
+fn offer(frame: &mut Frame, area: Rect, app: &App) {
+    let Some(said) = offered(app) else { return };
+    let lost = app.snapshot().is_some_and(|s| s.cpu_lost) && !compact::is_full(area);
+    // Above it only where the fans keep their rows.
+    let (up, least) = if pressing(app).is_some() || lost { (2, 4) } else { (1, 1) };
+    let left = u16::from(compact::is_full(area));
+    let Some(words) = said.words(usize::from(area.width - left.min(area.width))) else { return };
+    if area.height >= least {
+        let row = Rect { y: area.bottom() - up, height: 1, ..area };
+        frame.render_widget(Clear, row);
+        frame.render_widget(Line::styled(format!("{}{words}", " ".repeat(usize::from(left))), said.style), row);
     }
 }
 
@@ -147,6 +166,8 @@ fn render_overview(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot
 struct Said {
     /// In full.
     long: String,
+    /// In fewer and fewer words, each a whole sentence.
+    short: Vec<String>,
     /// When it is something wrong: with which fans, if with any, and what, in a few words.
     wrong: Option<(Vec<u8>, &'static str)>,
     style: Style,
@@ -155,17 +176,18 @@ struct Said {
 /// The most pressing there is to say below the fans: what did not go back, the guard, the last notice,
 /// a fan another program holds.
 fn said(app: &App) -> Option<Said> {
-    pressing(app).or_else(|| noticed(app)).or_else(|| elsewhere(app))
+    let standing = || refused(app).filter(|_| app.remote.is_some()).or_else(|| waits(app));
+    pressing(app).or_else(|| low_and_hot(app)).or_else(|| noticed(app)).or_else(|| elsewhere(app)).or_else(standing)
 }
 
 /// The same where no fan is to be seen: what its own line would say of it comes before a notice.
 fn said_alone(app: &App) -> Option<Said> {
     let of_a_fan = || elsewhere(app).or_else(|| of_fans(app)).map(|s| Said { style: app.theme.error(), ..s });
-    pressing(app).or_else(of_a_fan).or_else(|| noticed(app))
+    pressing(app).or_else(of_a_fan).or_else(|| low_and_hot(app)).or_else(|| noticed(app)).or_else(|| waits(app))
 }
 
 fn wrong(app: &App, long: String, fan: Option<u8>, what: &'static str) -> Said {
-    Said { long, wrong: Some((Vec::from_iter(fan), what)), style: app.theme.error() }
+    Said { long, short: Vec::new(), wrong: Some((Vec::from_iter(fan), what)), style: app.theme.error() }
 }
 
 /// A fan or the unlock that did not go back, and the guard. The action comes early, so it shows on
@@ -186,6 +208,9 @@ fn pressing(app: &App) -> Option<Said> {
         let long = format!("{}Ftst did not go back · {} if it stays", icons.alert(), if_it_stays(app));
         return Some(wrong(long, None, "Ftst NOT BACK"));
     }
+    if let Some(said) = kept_at_max(app) {
+        return Some(said);
+    }
     if let Some(guard) = control.and_then(|c| c.guard) {
         let (why, short) = match guard {
             Guard::Hot(c) => (format!("{} reached", format::celsius(c)), "too hot"),
@@ -202,31 +227,32 @@ fn pressing(app: &App) -> Option<Said> {
 }
 
 fn noticed(app: &App) -> Option<Said> {
-    Some(Said { long: app.notice.clone()?, wrong: None, style: app.theme.manual() })
+    if let Some(offer) = offered(app) {
+        return Some(offer);
+    }
+    // What stands there anyway, and says more, takes its place.
+    let long = app.notice.clone().filter(|notice| !says::stands(app, notice))?;
+    let short = if app.remote.is_some() { says::shortened(&long) } else { Vec::new() };
+    Some(Said { long, short, wrong: None, style: app.theme.manual() })
 }
 
 /// A fan another program holds.
 fn elsewhere(app: &App) -> Option<Said> {
     let fan = app.held_elsewhere()?;
+    if let Some(why) = app.read_only().filter(|_| says::whose_is_unknown(app)) {
+        return Some(Said { wrong: Some((vec![fan], "no daemon")), style: app.theme.manual(), ..read_only(app, why) });
+    }
     let long = match app.read_only().filter(|why| *why == ReadOnly::OtherAnemo) {
         Some(why) => format!("{}{}", app.icons.read_only(), why.words()),
         None => elsewhere_words(fan, app.other_anemo.as_ref(), app.read_only().is_none()),
     };
-    Some(Said { long, wrong: Some((vec![fan], "elsewhere")), style: app.theme.manual() })
+    Some(Said { long, short: Vec::new(), wrong: Some((vec![fan], "elsewhere")), style: app.theme.manual() })
 }
 
 /// What else a fan's own line says is wrong with it: it is not held, or stays at its minimum.
 fn of_fans(app: &App) -> Option<Said> {
-    let failed = app.control().map_or(&[][..], |c| &c.fans).iter().filter_map(|(fan, state)| match state {
-        FanControl::Failed(e) => Some((*fan, *e)),
-        _ => None,
-    });
-    let (fans, errors): (Vec<u8>, Vec<_>) = failed.unzip();
-    if let Some(e) = errors.first() {
-        let why =
-            if errors.iter().all(|other| other == e) { format!(": {}", control_error(*e)) } else { String::new() };
-        let long = format!("{} not held{why}", fans_named(&fans));
-        return Some(Said { long, wrong: Some((fans, "not held")), style: app.theme.error() });
+    if let Some(said) = refused(app) {
+        return Some(said);
     }
     let parked = app.snapshot()?.fans.iter().filter(|f| app.shown(f) == Shown::Parked);
     let fans: Vec<u8> = parked.map(|f| f.index).collect();
@@ -235,7 +261,7 @@ fn of_fans(app: &App) -> Option<Said> {
         [fan] => app.stays(fan)?,
         _ => format!("{} stay at their minimum: the Mac runs no fan now", fans_named(&fans)),
     };
-    Some(Said { long, wrong: Some((fans, "at minimum")), style: app.theme.error() })
+    Some(Said { long, short: Vec::new(), wrong: Some((fans, "at minimum")), style: app.theme.error() })
 }
 
 /// `fan 1`, or `fans 0, 1`.
@@ -251,11 +277,13 @@ fn numbers(fans: &[u8]) -> String {
 /// What a small pane says when nothing else is to be: another fan app, and why anemo only reads,
 /// but for a view, which is meant to.
 fn aside(app: &App) -> Option<Said> {
-    let long = match app.read_only() {
-        Some(ReadOnly::View | ReadOnly::NoFans) | None => app.other_app.then(|| OTHER_APP.to_owned())?,
-        Some(why) => format!("{}{}", app.icons.read_only(), why.words()),
-    };
-    Some(Said { long, wrong: None, style: app.theme.manual() })
+    match app.read_only() {
+        Some(ReadOnly::View | ReadOnly::NoFans) | None => {
+            let long = app.other_app.then(|| OTHER_APP.to_owned())?;
+            Some(Said { long, short: Vec::new(), wrong: None, style: app.theme.manual() })
+        }
+        Some(why) => Some(read_only(app, why)),
+    }
 }
 
 /// What a full page says of another fan app.
@@ -265,8 +293,9 @@ const OTHER_APP: &str = "Macs Fan Control runs and may fight anemo";
 /// line is on the page.
 fn render_status(frame: &mut Frame, area: Rect, app: &App, alone: bool) {
     let theme = &app.theme;
+    let cols = usize::from(area.width).saturating_sub(1);
     let line = if let Some(said) = if alone { said_alone(app) } else { said(app) } {
-        Line::styled(format!(" {}", said.long), said.style)
+        Line::styled(format!(" {}", said.on_a_page(cols)), said.style)
     } else if let (Page::Curve, Some(problem)) = (app.page, &app.curves_problem) {
         Line::styled(format!(" {problem}"), theme.manual())
     } else if app.page == Page::Curve {
@@ -274,7 +303,7 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App, alone: bool) {
     } else if app.page == Page::Sensors {
         Line::styled(" j/k scroll · ^d/^u ten lines · g/G ends · m mouse", theme.dim())
     } else if let Some(why) = app.read_only() {
-        Line::styled(format!(" {}{}", app.icons.read_only(), why.words()), theme.dim())
+        Line::styled(format!(" {}", read_only(app, why).on_a_page(cols)), theme.dim())
     } else {
         let mut spans = Vec::new();
         if app.other_app {
@@ -319,7 +348,7 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         };
         left.push(Span::styled(format!(" {} {icon}{} ", n + 1, page_label(*page)), style));
     }
-    let right = Line::from(vec![
+    let mut right = Line::from(vec![
         Span::styled(
             format!("every {} · last {} · ", format::interval(app.interval), format::span(app.window())),
             theme.dim(),
@@ -329,6 +358,13 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
     ]);
     // Whole, or not at all.
     let left_w: usize = left.iter().map(Span::width).sum();
+    // Before it, when it is so, that the daemon is of another version.
+    if let Some(version) = app.remote.as_ref().and_then(|remote| remote.other_version()) {
+        let other = Span::styled(format!("daemon {version} · "), theme.manual());
+        if left_w + other.width() + right.width() <= usize::from(area.width) {
+            right.spans.insert(0, other);
+        }
+    }
     let right = if left_w + right.width() <= usize::from(area.width) { right } else { Line::default() };
     let right_w = right.width() as u16;
     let [left_area, right_area] = Layout::horizontal([Constraint::Min(0), Constraint::Length(right_w)]).areas(area);

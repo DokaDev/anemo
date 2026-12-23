@@ -5,10 +5,12 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
 
+use anemo_core::control::GUARD_CELSIUS;
 use anemo_core::sample::STALE_AFTER;
 
-use super::panel;
+use super::{panel, says};
 use crate::app::{App, WINDOWS};
+use crate::daemon::install::INSTALL;
 use crate::format;
 
 /// Draws the help over `area`, and says where it lies.
@@ -42,7 +44,21 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) -> Rect {
         .collect();
     lines.push(Line::raw(""));
     lines.push(Line::styled(stale_note(), theme.dim()));
-    lines.push(Line::styled(if app.daemon { DAEMON_NOTE } else { RESTORE_NOTE }, theme.dim()));
+    let state = app.remote.as_ref().and_then(|remote| remote.state());
+    if state.is_some() {
+        lines.push(Line::styled(STAYS_NOTE, theme.dim()));
+        lines.push(Line::styled(fixed_note(), theme.dim()));
+    } else {
+        lines.push(Line::styled(if app.daemon { DAEMON_NOTE } else { RESTORE_NOTE }, theme.dim()));
+    }
+    if state.is_none() && app.remote.is_some() && app.can_install && app.read_only().is_some_and(says::installs) {
+        lines.push(Line::styled(INSTALL_NOTE, theme.dim()));
+    }
+    if let Some(version) = app.remote.as_ref().and_then(|remote| remote.other_version()) {
+        let differ = format!(" the daemon is anemo {version}, this is {}", env!("CARGO_PKG_VERSION"));
+        lines.push(Line::styled(differ, theme.manual()));
+        lines.push(Line::styled(format!(" to have it run this one: {INSTALL}"), theme.manual()));
+    }
     let (width, all) = (60, lines.len() as u16 + 2);
     let height = all.min(area.height);
     app.set_help_scroll_max(all - height);
@@ -71,6 +87,16 @@ const BRIEF: &str = "? back · q quit · 1 2 3 pages · j k fan · space Mac Fix
 pub(crate) const RESTORE_NOTE: &str = " killed while holding a fan? anemo --restore";
 /// The same, where the daemon does it.
 pub(crate) const DAEMON_NOTE: &str = " a killed anemo's fan? the anemo daemon hands it back";
+
+/// What is set by hand stays, where the daemon has the fans.
+const STAYS_NOTE: &str = " what is set stays with no window open and after a restart";
+/// How to come by control where no daemon answers.
+const INSTALL_NOTE: &str = " a key for a fan offers to install the daemon";
+
+/// What Fixed means where nobody may look, and its sign in a small pane.
+fn fixed_note() -> String {
+    format!(" Fixed (F in a small pane): no faster with heat until {GUARD_CELSIUS:.0}°")
+}
 
 /// What a `~` after a value means.
 pub(crate) fn stale_note() -> String {
