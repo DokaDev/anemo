@@ -2,7 +2,7 @@
 # Renders the README's recordings with VHS: every docs/demo/tapes/*.tape into <out-dir>, as
 # <name>.gif and the stills the tape takes.
 #   docs/demo/render.sh <out-dir>
-# Needs vhs, ttyd, ffmpeg and JetBrainsMono Nerd Font. It records the demo build of anemo (a
+# Needs vhs, ttyd, ffmpeg, tmux and JetBrainsMono Nerd Font. It records the demo build of anemo (a
 # simulated Mac, never shipped), which it builds itself; ANEMO_DEMO_BIN names one built already.
 # Each tape has a simulated Mac of its own, in a scratch folder, with its daemon. A tape whose Wait
 # does not match the screen fails the run: the recordings never show a screen anemo no longer has.
@@ -15,7 +15,7 @@ fi
 demo=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$1"
 out=$(cd "$1" && pwd)
-for tool in vhs ttyd ffmpeg; do
+for tool in vhs ttyd ffmpeg tmux; do
   command -v "$tool" >/dev/null || { echo "$tool is not on the PATH" >&2; exit 1; }
 done
 
@@ -36,7 +36,9 @@ echo "$version"
 
 scratch=$(mktemp -d)
 daemon=
+# Ends what a tape leaves behind: its tmux and its daemon.
 end_mac() {
+  tmux -L anemo-demo kill-server 2>/dev/null || true
   if [ -n "$daemon" ]; then
     kill "$daemon" 2>/dev/null || true
     wait "$daemon" 2>/dev/null || true
