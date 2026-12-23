@@ -25,6 +25,9 @@ pub mod aside;
 pub mod install;
 mod logfile;
 mod refollow;
+// Until the daemon opens the socket.
+#[allow(dead_code)]
+pub mod remote;
 mod watchdog;
 
 use std::collections::{BTreeMap, BTreeSet};
