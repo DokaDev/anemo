@@ -525,13 +525,11 @@ fn status_says_what_there_is_and_what_to_run() {
     };
     let (words, runs) = status("1.0.0", Some(told("running")));
     assert!(runs && !words.contains("install\n") && !words.contains("this anemo is"), "{words}");
-    for part in
-        ["installed: anemo 1.0.0", "runs, pid 42: following curves", "fan 1: following its curve", "followed by fan 1"]
-    {
+    for part in ["installed: anemo 1.0.0", "runs, pid 42\n", "fan 1: set to its own curve; now following its curve"] {
         assert!(words.contains(part), "{part}: {words}");
     }
     assert!(status("1.0.0", Some(told("aside"))).0.contains("standing aside"));
-    assert!(status("1.0.0", Some(told("idle"))).0.contains("no curve to follow"));
+    assert!(status("1.0.0", Some(told("idle"))).0.contains("it holds no fan"));
     let (words, _) = status("1.0.0", Some(told(CRASHED)));
     for part in ["ended badly too often lately", "to start it anew: anemo daemon install", "anemo.log"] {
         assert!(words.contains(part), "{part}: {words}");
@@ -549,9 +547,12 @@ fn status_says_what_there_is_and_what_to_run() {
     let (words, runs) = status("1.0.0", None);
     assert!(!runs && words.contains("does not run: anemo daemon install starts it"), "{words}");
     fs::remove_file(&mac.places.plist).unwrap();
-    fs::write(mac.places.curves.file(), "broken [").unwrap();
+    fs::write(mac.places.settings.path(), "broken [").unwrap();
     let (words, _) = status("1.0.0", None);
-    assert!(words.contains("not finished") && words.contains("its curves are not used"), "{words}");
+    assert!(
+        words.contains("not finished") && words.contains("its settings are not used, and every fan is left to the Mac"),
+        "{words}"
+    );
 }
 
 #[test]
@@ -1104,4 +1105,69 @@ fn everybody_can_read_what_it_writes_whatever_the_umask_is() {
     fs::set_permissions(mac.places.settings.path(), Permissions::from_mode(0o600)).unwrap();
     mac.install("0.5.0").unwrap();
     assert_eq!(modes(), (0o755, [0o644; 4]));
+}
+
+#[test]
+fn status_says_how_each_fan_is_set_and_what_became_of_it_and_who_may_control() {
+    let mac = Mac::new();
+    mac.user.set(Some(501));
+    mac.install("0.5.0").unwrap();
+    let rpm = crate::settings::Rpm::new(1350.0).unwrap();
+    let set = |settings: &Settings| mac.places.settings.write(settings).unwrap();
+    let settings = mac.places.settings.read().unwrap().unwrap().with_fan(0, Setting::Fixed(rpm), None, 86_400).unwrap();
+    set(&settings);
+    let status = |state: &str, fans: &[(&str, &str)]| {
+        let fans = fans.iter().map(|(fan, how)| (fan.to_string(), how.to_string())).collect();
+        let told = Status { version: "0.5.0".into(), pid: 42, state: state.into(), hot: false, fans };
+        status(&mac.places, &mac, "0.5.0", Some(told)).0
+    };
+    let has = |words: &[String], line: &str| assert!(words.iter().any(|w| w == line), "{line}: {words:?}");
+    let fixed = "fan 0: set to Fixed at 1,350 rpm, since 1970-01-02T00:00:00Z";
+    let words = status(
+        "running",
+        &[("0", "held at its speed: 1350 rpm, set 1970-01-02T00:00:00Z"), ("1", "with the Mac: it needs root")],
+    );
+    has(&words, &format!("{fixed}; held at its speed"));
+    has(&words, "fan 1: set to its own curve; now with the Mac: it needs root");
+    has(&words, "user 501 may control the fans without a password, and root");
+    assert!(!words.iter().any(|w| w.contains("curves")), "nothing of 0.4's file: {words:?}");
+    // It holds none, though it is to.
+    let words = status("idle", &[]);
+    has(&words, &format!("{fixed}; now with the Mac"));
+    has(&words, &format!("why a fan is with the Mac now is in {}", mac.places.log.display()));
+    // With none to hold there is nothing to explain.
+    set(&settings.with_all_mac(7));
+    let words = status("idle", &[]);
+    has(&words, "fan 0: set to Mac");
+    assert!(!words.iter().any(|w| w.starts_with("why")), "{words:?}");
+    set(&Settings::default());
+    has(&status("idle", &[]), "every fan is set to Mac");
+    // An account that is gone.
+    mac.accounts.borrow_mut().clear();
+    has(&status("idle", &[]), "only root may control the fans");
+}
+
+#[test]
+fn status_goes_by_the_curves_while_the_daemon_is_one_of_0_4() {
+    let mac = with_0_4(&[0]);
+    mac.places.settings.write(&held_low()).unwrap();
+    let words = status(&mac.places, &mac, "0.5.0", None).0;
+    assert!(words.contains(&"its curves: followed by fan 0".into()), "{words:?}");
+    assert!(!words.iter().any(|w| w.contains("Fixed") || w.contains("may control")), "{words:?}");
+    fs::write(mac.places.curves.file(), "broken [").unwrap();
+    assert!(status(&mac.places, &mac, "0.5.0", None).0.iter().any(|w| w.starts_with("its curves are not used")));
+}
+
+#[test]
+fn install_ends_with_how_anemo_is_used_from_then_on() {
+    let mac = Mac::new();
+    let said = mac.install("0.5.0").unwrap();
+    assert!(said.contains("changes the fans through the daemon, with sudo only. They go on"), "{said}");
+    mac.user.set(Some(501));
+    let said = mac.install("0.5.0").unwrap();
+    assert!(
+        said.contains("changes the fans through the daemon, for user 501 without a password. They go on"),
+        "{said}"
+    );
+    assert!(said.contains("with no window open, a Fixed speed too") && !said.contains("step aside"), "{said}");
 }
