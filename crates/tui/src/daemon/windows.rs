@@ -167,7 +167,12 @@ impl Windows {
             tokio::select! {
                 Some(ask) = request => return ask,
                 Some(user) = self.users.recv() => {
-                    if user != self.user || self.open.is_none() {
+                    let added = user.filter(|_| self.user.is_none());
+                    if let (Some(user), Some((server, _))) = (added, &self.open)
+                        && server.allow(user).is_ok()
+                    {
+                        self.user = Some(user);
+                    } else if user != self.user || self.open.is_none() {
                         self.user = user;
                         // Every window is cut off. Those that may connect again.
                         self.open = None;

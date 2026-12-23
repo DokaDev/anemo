@@ -2403,7 +2403,7 @@ fn who_may_control_the_fans_is_asked_for_again_and_holds_up_no_fan() {
             assert_eq!(asked.load(Ordering::SeqCst), 1);
             remote.until("asked again", || asked.load(Ordering::SeqCst) == 2).await;
             remote.asks(set(0, fixed(2500.0))).await.unwrap();
-            remote.until("connected again", || window.sees(|state| state.fans[0].setting == Some(fixed(2500.0)))).await;
+            remote.until("seen", || window.sees(|state| state.fans[0].setting == Some(fixed(2500.0)))).await;
         },
     );
     assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
@@ -2663,4 +2663,36 @@ fn settings_that_read_only_later_are_followed_then_by_themselves_or_with_a_reque
         assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
         assert!(!path.with_extension("toml.unreadable").exists());
     }
+}
+
+#[test]
+fn as_the_user_becomes_known_no_window_is_cut_off_and_no_request_is_lost() {
+    let s = Scratch::new();
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let owner = setup(&s.0).owner;
+    let known = Arc::new(AtomicBool::new(false));
+    let looks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (theirs, looked) = (known.clone(), looks.clone());
+    let user = move || {
+        let found = theirs.load(Ordering::SeqCst).then_some(owner);
+        looked.fetch_add(usize::from(found.is_some()), Ordering::SeqCst);
+        found
+    };
+    let setup = Setup { user: Arc::new(user), user_every: Duration::from_millis(100), ..setup(&s.0) };
+    let (code, log) = s.scripted(
+        setup,
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            let window = Window::open(&s);
+            remote.until("connected", || window.state().is_some()).await;
+            known.store(true, Ordering::SeqCst);
+            // One after another across that moment, and well after it.
+            while looks.load(Ordering::SeqCst) < 4 {
+                assert!(remote.asks(set(0, Setting::Mac)).await.is_ok());
+            }
+            assert_eq!(window.told.lock().unwrap().2, 0, "cut off");
+        },
+    );
+    assert_eq!(code, 0, "{log}");
 }
