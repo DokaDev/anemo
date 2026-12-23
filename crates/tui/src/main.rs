@@ -27,6 +27,9 @@ mod format;
 mod icons;
 mod lease;
 mod mode;
+// Until the daemon follows it.
+#[allow(dead_code)]
+mod settings;
 mod signals;
 mod slider;
 mod spin;
