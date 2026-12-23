@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::os::unix::fs::{MetadataExt as _, symlink};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,6 +27,12 @@ struct Mac {
     does_not_answer: Cell<bool>,
     /// It does not say whether it has the daemon.
     does_not_say: Cell<bool>,
+    /// Who runs the install through sudo.
+    user: Cell<Option<u32>>,
+    /// The id of the account each number has.
+    accounts: RefCell<BTreeMap<u32, String>>,
+    /// The settings its daemon writes as it ends.
+    last: RefCell<Option<Settings>>,
     /// The fans, as the daemon left them.
     smc: RefCell<Arc<FakeSmc>>,
     /// What was asked of it, and what was in place then.
@@ -78,12 +85,27 @@ impl Launchd for Mac {
             return Err("launchctl bootout: busy".into());
         }
         self.runs.take();
+        if let Some(settings) = self.last.take() {
+            self.places.settings.write(&settings).unwrap();
+        }
         if self.has.replace(false) { Ok(()) } else { Err("launchctl bootout: no such process".into()) }
     }
 
     fn version(&self, anemo: &Path) -> Option<String> {
         fs::read_to_string(anemo).ok()?.trim().strip_prefix("anemo ").map(String::from)
     }
+
+    fn user(&self) -> Option<u32> {
+        self.user.get()
+    }
+
+    fn account(&self, user: u32) -> Option<String> {
+        self.accounts.borrow().get(&user).cloned()
+    }
+}
+
+fn id(account: u32) -> String {
+    format!("12345678-1234-1234-1234-{account:012}")
 }
 
 fn curves(follow: &[u8]) -> Curves {
@@ -106,6 +128,7 @@ impl Mac {
             log: root.join("log/anemo.log"),
             lease_dir: root.join("run"),
             curves: Place::below(&root, owner),
+            settings: SettingsFile::below(&root, owner),
             ends_within: Duration::from_millis(200),
             starts_within: Duration::from_millis(500),
         };
@@ -118,6 +141,9 @@ impl Mac {
             does_not_start: Cell::default(),
             does_not_answer: Cell::default(),
             does_not_say: Cell::default(),
+            user: Cell::default(),
+            accounts: RefCell::new([(501, id(1)), (502, id(2))].into()),
+            last: RefCell::default(),
             smc: RefCell::new(smc()),
             asked: RefCell::default(),
             asides: Arc::default(),
@@ -660,4 +686,296 @@ fn the_fans_of_an_anemo_that_dies_just_then_are_handed_back() {
     child.join().unwrap();
     assert!(wrong.is_empty() && said.contains("handed back, and read so"), "{wrong:?} {said}");
     assert_eq!(smc.u8_of("F0Md"), Some(0));
+}
+
+/// A Mac on which 0.4 was installed: its files, and its daemon running.
+fn with_0_4(follow: &[u8]) -> Mac {
+    let mac = Mac::new();
+    mac.install_with("0.4.1", &curves(follow)).unwrap();
+    fs::remove_file(mac.places.settings.path()).unwrap();
+    mac.asked();
+    mac
+}
+
+fn modes(mac: &Mac) -> Vec<Setting> {
+    let settings = mac.places.settings.read().unwrap().unwrap();
+    [0, 1].map(|fan| settings.fan(fan).setting).to_vec()
+}
+
+#[test]
+fn a_first_install_makes_the_settings_from_the_users_curves() {
+    let mac = Mac::new();
+    let before = crate::daemon::unix_now();
+    mac.install("0.5.0").unwrap();
+    assert_eq!(modes(&mac), [Setting::Mac, Setting::Custom]);
+    let settings = mac.places.settings.read().unwrap().unwrap();
+    let since = settings.fan(1).since.unwrap();
+    assert!((before..=crate::daemon::unix_now()).contains(&since), "{since}");
+    assert_eq!(settings, Settings::default().with_curves(&curves(&[1]), since));
+    // With no curve to follow there is a file as well.
+    let mac = Mac::new();
+    assert!(mac.install_with("0.5.0", &Curves::default()).unwrap().contains("follows no curve yet"));
+    assert_eq!(mac.places.settings.read(), Ok(Some(Settings::default())));
+}
+
+#[test]
+fn installed_over_0_4_it_goes_on_with_the_daemons_curves_and_leaves_their_file_for_a_way_back() {
+    let mac = with_0_4(&[0]);
+    let file = mac.places.curves.file();
+    // Its very bytes, a word of the user's among them.
+    let text = format!("# mine\n{}", fs::read_to_string(&file).unwrap());
+    fs::write(&file, &text).unwrap();
+    let inode = fs::metadata(&file).unwrap().ino();
+    let said = mac.install("0.5.0").unwrap();
+    assert!(said.contains("goes on with the curves it had: fan 0"), "{said}");
+    assert_eq!(modes(&mac), [Setting::Custom, Setting::Mac], "not the user's, which follow fan 1");
+    assert_eq!(fs::read_to_string(&file).unwrap(), text);
+    assert_eq!(fs::metadata(&file).unwrap().ino(), inode, "nor written anew");
+}
+
+#[test]
+fn installed_again_the_settings_stay_as_they_are() {
+    let mac = Mac::new();
+    mac.install("0.5.0").unwrap();
+    let rpm = crate::settings::Rpm::new(1350.0).unwrap();
+    let set = mac.places.settings.read().unwrap().unwrap().with_fan(0, Setting::Fixed(rpm), None, 7).unwrap();
+    mac.places.settings.write(&set).unwrap();
+    let path = mac.places.settings.path();
+    let (text, inode) = (fs::read_to_string(&path).unwrap(), fs::metadata(&path).unwrap().ino());
+    for version in ["0.5.0", "0.6.0"] {
+        let said = mac.install_with(version, &curves(&[0])).unwrap();
+        assert!(said.contains("goes on with the curves it had: fan 1"), "{said}");
+        assert!(said.contains("goes on holding fan 0 at 1350 rpm"), "{said}");
+        assert_eq!((fs::read_to_string(&path).unwrap(), fs::metadata(&path).unwrap().ino()), (text.clone(), inode));
+    }
+    // What the daemon writes as it ends counts too, were it the first it ever wrote.
+    fs::remove_file(&path).unwrap();
+    *mac.last.borrow_mut() = Some(set.clone());
+    mac.install("0.6.0").unwrap();
+    assert_eq!(mac.places.settings.read(), Ok(Some(set)));
+    // With a fan held it is not said to do nothing.
+    let held = Settings::default().with_fan(0, Setting::Fixed(rpm), None, 7).unwrap();
+    mac.places.settings.write(&held).unwrap();
+    let said = mac.install("0.6.0").unwrap();
+    assert!(said.contains("holding fan 0") && !said.contains("follows no curve"), "{said}");
+}
+
+#[test]
+fn settings_that_do_not_read_are_not_written_over_and_nothing_is_stopped() {
+    let mac = Mac::new();
+    mac.install("0.5.0").unwrap();
+    mac.asked();
+    let path = mac.places.settings.path();
+    for text in ["broken [", "revision = 1\n[fans.0]\nmode = \"auto\"\npoints = [[45.0, 0.0], [90.0, 1.0]]\n"] {
+        fs::write(&path, text).unwrap();
+        let why = mac.install("0.6.0").unwrap_err();
+        assert!(why.contains("settings.toml") && why.contains("remove it, and install again"), "{why}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        assert_eq!((mac.asked(), mac.there(), mac.has.get()), (vec![], "0.5.0".into(), true));
+    }
+}
+
+#[test]
+fn whoever_installs_it_may_control_the_fans_and_the_one_before_no_longer() {
+    let mac = Mac::new();
+    let steps = [
+        (None, "only root may control", None),
+        (Some(501), "you, user 501, may control", None),
+        (Some(501), "you, user 501, may control", None),
+        (Some(502), "you, user 502, may control", Some("user 501 no longer may")),
+        (None, "only root may control", Some("user 502 no longer may")),
+        (None, "only root may control", None),
+    ];
+    for (user, may, no_longer) in steps {
+        mac.user.set(user);
+        let said = mac.install("0.5.0").unwrap();
+        assert!(said.contains(may), "{user:?}: {said}");
+        match no_longer {
+            Some(words) => assert!(said.contains(words), "{user:?}: {said}"),
+            None => assert!(!said.contains("no longer"), "{user:?}: {said}"),
+        }
+        assert_eq!(mac.places.user(&mac), user);
+        assert_eq!(mac.places.user_file().exists(), user.is_some());
+    }
+}
+
+#[test]
+fn a_user_that_is_not_certain_is_root_alone() {
+    let mut mac = Mac::new();
+    assert_eq!(mac.places.user(&mac), None, "nothing is installed");
+    mac.user.set(Some(501));
+    mac.install("0.5.0").unwrap();
+    let file = mac.places.user_file();
+    let chmod = |path: &Path, mode| fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+    for path in [mac.root.join("Support"), mac.places.folder().to_owned(), file.clone()] {
+        let mode = path.metadata().unwrap().mode() & 0o777;
+        chmod(&path, mode | 0o022);
+        assert_eq!(mac.places.user(&mac), None, "others can write {path:?}");
+        chmod(&path, mode);
+        assert_eq!(mac.places.user(&mac), Some(501));
+    }
+    // Somebody else's file, by itself: with the top below them the folders are not looked at.
+    let real = (mac.places.top.clone(), mac.places.owner);
+    (mac.places.top, mac.places.owner) = (file.clone(), real.1 + 1);
+    assert_eq!(mac.places.user(&mac), None, "not root's");
+    mac.places.owner = real.1;
+    assert_eq!(mac.places.user(&mac), Some(501));
+    mac.places.top = real.0;
+    for odd in
+        ["", "0", "-1", "+501", "0501", "501 502", "501x", "4294967294", "4294967295", "4294967296", "0x1f5", "root"]
+    {
+        // Were there such an account, it would not count either.
+        mac.accounts.borrow_mut().extend(odd.parse::<u32>().map(|uid| (uid, id(1))));
+        for text in [odd.to_owned(), format!("{odd} {}", id(1))] {
+            fs::write(&file, &text).unwrap();
+            assert_eq!(mac.places.user(&mac), None, "{text:?}");
+        }
+    }
+    for odd in ["501".into(), "501 ".into(), format!("501 {} ", id(1)), format!("501 {}", id(2))] {
+        fs::write(&file, &odd).unwrap();
+        assert_eq!(mac.places.user(&mac), None, "{odd:?}");
+    }
+    fs::write(&file, [0xff, 0xfe]).unwrap();
+    assert_eq!(mac.places.user(&mac), None);
+    let other = mac.root.join("other");
+    let text = format!("501 {}", id(1));
+    fs::write(&other, &text).unwrap();
+    fs::remove_file(&file).unwrap();
+    symlink(&other, &file).unwrap();
+    assert_eq!(mac.places.user(&mac), None, "a link");
+    // The next install puts a file in place of it, and leaves what it led to.
+    mac.user.set(Some(502));
+    mac.install("0.5.0").unwrap();
+    assert_eq!((mac.places.user(&mac), fs::read_to_string(&other).unwrap()), (Some(502), text));
+}
+
+#[test]
+fn an_install_that_fails_before_the_new_one_is_in_place_leaves_nobody_from_before() {
+    let mac = Mac::new();
+    mac.user.set(Some(501));
+    mac.install("0.5.0").unwrap();
+    // The new one cannot take the place of the old one.
+    fs::remove_file(&mac.places.anemo).unwrap();
+    fs::create_dir_all(mac.places.anemo.join("in the way")).unwrap();
+    mac.user.set(None);
+    mac.install("0.6.0").unwrap_err();
+    assert_eq!(mac.places.user(&mac), None);
+}
+
+#[test]
+fn an_install_over_0_4_cut_short_anywhere_can_be_done_again_or_undone() {
+    // What is new, in the order it is done, on top of the step before.
+    let steps = ["", "user.partial", "user", "anemo", "settings.partial", "settings"];
+    for cut in 0..steps.len() {
+        for uninstalls in [false, true] {
+            let mac = with_0_4(&[0]);
+            mac.stop().unwrap();
+            let folder = mac.places.folder().to_owned();
+            for step in &steps[1..=cut] {
+                match *step {
+                    "user.partial" => fs::write(folder.join("user.toml.4242.partial"), "50").unwrap(),
+                    "user" => fs::write(mac.places.user_file(), format!("501 {}", id(1))).unwrap(),
+                    "anemo" => fs::write(&mac.places.anemo, anemo("0.5.0")).unwrap(),
+                    "settings.partial" => fs::write(folder.join("settings.toml.4242.partial"), "revi").unwrap(),
+                    _ => {
+                        let settings = Settings::default().with_curves(&curves(&[0]), 7);
+                        mac.places.settings.write(&settings).unwrap();
+                    }
+                }
+            }
+            if uninstalls {
+                assert_eq!(mac.uninstall(&smc()).0, Vec::<String>::new(), "after {:?}", steps[cut]);
+                assert!(!folder.exists(), "after {:?}: {:?}", steps[cut], mac.all());
+            } else {
+                mac.user.set(Some(502));
+                mac.install("0.5.0").unwrap();
+                assert_eq!((mac.there(), mac.has.get()), ("0.5.0".into(), true));
+                assert_eq!(modes(&mac), [Setting::Custom, Setting::Mac], "after {:?}", steps[cut]);
+                assert_eq!(mac.places.user(&mac), Some(502));
+            }
+        }
+    }
+}
+
+#[test]
+fn uninstall_takes_the_settings_the_user_and_the_socket_and_leaves_what_only_looks_like_them() {
+    let mac = Mac::new();
+    mac.user.set(Some(501));
+    mac.install("0.5.0").unwrap();
+    let socket = mac.places.lease_dir.join(remote::SOCKET);
+    let _socket = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    // As its user can: the immutable flag, with which nobody removes it.
+    anemo_core::system::set_flags(&socket, 2).unwrap();
+    assert!(fs::remove_file(&socket).is_err());
+    let folder = mac.places.folder().to_owned();
+    for ours in ["settings.toml.77.partial", "settings.toml.unreadable"] {
+        fs::write(folder.join(ours), "").unwrap();
+    }
+    // A lock stays: another daemon would lock a new one while the first still runs.
+    for file in ["at-max", "daemon.lock"] {
+        fs::write(mac.places.lease_dir.join(file), "").unwrap();
+    }
+    fs::write(folder.join("settings.toml.mine.partial"), "").unwrap();
+    let (wrong, _) = mac.uninstall(&smc());
+    // Else a failure here would leave a folder that no later run can clear away.
+    let _ = anemo_core::system::set_flags(&socket, 0);
+    assert_eq!(wrong, Vec::<String>::new());
+    let left = [
+        "LaunchDaemons",
+        "Support",
+        "Support/anemo",
+        "Support/anemo/settings.toml.mine.partial",
+        "log",
+        "run",
+        "run/daemon.lock",
+    ];
+    assert_eq!(mac.all(), left);
+    // While the fans are not back, all of it is kept for another try.
+    let mac = Mac::new();
+    mac.user.set(Some(501));
+    mac.install("0.5.0").unwrap();
+    let smc = smc();
+    mac.killed(&smc);
+    smc.refuse("F0Md", 0x86);
+    assert!(!mac.uninstall(&smc).0.is_empty());
+    assert!(mac.places.settings.path().exists() && mac.places.user(&mac) == Some(501));
+}
+
+#[test]
+fn a_number_that_another_account_has_now_is_nobody() {
+    let mac = Mac::new();
+    mac.user.set(Some(501));
+    mac.install("0.5.0").unwrap();
+    assert_eq!(mac.places.user(&mac), Some(501));
+    // The account is deleted, and then its number is given to another.
+    mac.accounts.borrow_mut().remove(&501);
+    assert_eq!(mac.places.user(&mac), None);
+    mac.accounts.borrow_mut().insert(501, id(3));
+    assert_eq!(mac.places.user(&mac), None);
+    // Unless that one installs it.
+    assert!(mac.install("0.5.0").unwrap().contains("you, user 501, may control"));
+    assert_eq!(mac.places.user(&mac), Some(501));
+    // An account that is not known when it installs gets nothing, and is told.
+    mac.accounts.borrow_mut().remove(&502);
+    mac.user.set(Some(502));
+    let said = mac.install("0.5.0").unwrap();
+    assert!(
+        said.contains("does not say which account user 502 is") && said.contains("user 501 no longer may"),
+        "{said}"
+    );
+    assert_eq!((mac.places.user(&mac), mac.places.user_file().exists()), (None, false));
+}
+
+#[test]
+fn an_account_has_an_id_of_its_own_and_a_number_without_one_has_none() {
+    assert_eq!(account_id(&format!("{}\n", id(1))), Some(id(1)));
+    for odd in ["", "no such user", "FFFFEEEE-DDDD-CCCC-BBBB-AAAA0000C34F", "12345678 1234 1234 1234 123456789012"] {
+        assert_eq!(account_id(odd), None, "{odd:?}");
+    }
+    // What macOS itself says: root has none of its own, nor has a number that nobody has.
+    for user in [0, 3_999_999_999] {
+        assert_eq!(Launchctl.account(user), None, "{user}");
+    }
+    let me = Mac::new().places.owner;
+    assert!(me == 0 || Launchctl.account(me).is_some(), "whoever runs the tests has one");
 }

@@ -5,6 +5,11 @@
 //! `/Library/Application Support/anemo`; launchd's description of it, in `/Library/LaunchDaemons`.
 //! The copy is called `anemo` like any other, so whoever looks for one by its name finds it.
 //!
+//! Beside them is who installed it: the one user who may control the fans besides root. It has a file
+//! of its own, which only an install writes, so nothing that is asked of the daemon can change it.
+//! macOS gives the number of an account that was deleted to a later one, so the account's own id is
+//! in there too, and has to be that of the account with the number now.
+//!
 //! Each file is put in place whole, and each step is right to do again: an install that was cut
 //! short is finished by another, or taken away by `uninstall`. The daemon hands the fans back
 //! before it is replaced or taken away, and `uninstall` makes sure of it afterwards, under the lease.
@@ -16,16 +21,17 @@ use std::fs::{self, OpenOptions, Permissions};
 use std::io::{self, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anemo_core::smc::{SmcError, SmcIo};
 
 use super::aside::{self, Asked};
-use super::{CRASHED, Status, logfile};
-use crate::config::Curves;
+use super::{CRASHED, Status, logfile, remote};
+use crate::config::{self, Curves};
 use crate::lease::{self, Lease, Refused};
+use crate::settings::{Setting, Settings, SettingsFile};
 use crate::system_curves::{self, Place};
 
 /// launchd's name for the daemon.
@@ -36,6 +42,8 @@ pub const INSTALL: &str = "anemo daemon install";
 /// refuse takes when that hangs in the end: about 40 s, and 50 s on a Mac so busy that each wait
 /// between two tries takes nearly twice as long.
 pub const EXIT_TIMEOUT: u32 = 60;
+/// How long macOS may take to say which account has a number.
+const ACCOUNT_WITHIN: Duration = Duration::from_secs(5);
 
 /// Where things go.
 pub struct Places {
@@ -48,6 +56,7 @@ pub struct Places {
     log: PathBuf,
     pub lease_dir: PathBuf,
     pub curves: Place,
+    settings: SettingsFile,
     /// How long the daemon may take to end, and to start.
     ends_within: Duration,
     starts_within: Duration,
@@ -63,6 +72,7 @@ impl Places {
             log: logfile::LOG.into(),
             lease_dir: lease::DIR.into(),
             curves: Place::system(),
+            settings: SettingsFile::system(),
             ends_within: Duration::from_secs(u64::from(EXIT_TIMEOUT) + 10),
             starts_within: Duration::from_secs(15),
         }
@@ -75,6 +85,33 @@ impl Places {
     /// Where the version of the copy is written down.
     fn version(&self) -> PathBuf {
         self.folder().join("version")
+    }
+
+    /// Where the user who installed it is written down.
+    fn user_file(&self) -> PathBuf {
+        self.folder().join("user")
+    }
+
+    /// The user who may control the fans besides root: who installed the daemon. `None` is root
+    /// alone, also when the file is not root's alone, holds anything else, or when the number is
+    /// not that same account's now, or macOS does not say.
+    pub fn user(&self, launchd: &impl Launchd) -> Option<u32> {
+        system_curves::check_folders(&self.top, self.folder(), self.owner).ok()?;
+        let text = system_curves::read_trusted(&self.user_file(), self.owner).ok()??;
+        let (number, account) = text.split_once(' ')?;
+        let user = uid(number)?;
+        (launchd.account(user)? == account).then_some(user)
+    }
+
+    /// What writing the settings and the user leaves when it is cut short (`config::partial_path`).
+    fn partials(&self) -> Vec<PathBuf> {
+        let ours = |name: &str| {
+            let rest = name.strip_prefix("settings.toml.").or_else(|| name.strip_prefix("user.toml."));
+            let pid = rest.and_then(|rest| rest.strip_suffix(".partial"));
+            pid.is_some_and(|pid| pid.parse::<u32>().is_ok())
+        };
+        let entries = fs::read_dir(self.folder()).into_iter().flatten().flatten();
+        entries.filter(|entry| entry.file_name().to_str().is_some_and(ours)).map(|entry| entry.path()).collect()
     }
 
     /// The version of the daemon's copy: `None` when there is none, `Some(None)` when it is not
@@ -98,6 +135,10 @@ pub trait Launchd {
     fn stop(&self) -> Result<(), String>;
     /// The version an anemo says it is.
     fn version(&self, anemo: &Path) -> Option<String>;
+    /// The user who runs this through sudo, when one does.
+    fn user(&self) -> Option<u32>;
+    /// The id of the account that has this number now, which no other ever has.
+    fn account(&self, user: u32) -> Option<String>;
 }
 
 /// The real one.
@@ -135,6 +176,23 @@ impl Launchd for Launchctl {
         let out = Command::new(anemo).arg("--version").env_clear().output().ok().filter(|o| o.status.success())?;
         plain(std::str::from_utf8(&out.stdout).ok()?.trim().strip_prefix("anemo ")?)
     }
+
+    fn user(&self) -> Option<u32> {
+        // sudo sets it itself, whatever the user's environment has.
+        uid(&std::env::var("SUDO_UID").ok()?)
+    }
+
+    fn account(&self, user: u32) -> Option<String> {
+        let mut command = Command::new("/usr/bin/dsmemberutil");
+        command.args(["getuuid", "-u", &user.to_string()]).env_clear().stdin(Stdio::null()).stderr(Stdio::null());
+        let mut child = command.stdout(Stdio::piped()).spawn().ok()?;
+        // A directory on the network may not answer.
+        if wait(ACCOUNT_WITHIN, || !matches!(child.try_wait(), Ok(None))).is_none() {
+            let _ = child.kill();
+        }
+        let out = child.wait_with_output().ok().filter(|out| out.status.success())?;
+        account_id(std::str::from_utf8(&out.stdout).ok()?)
+    }
 }
 
 /// What `launchctl print` says of a service: that it has it, that it does not, or, for any other
@@ -148,6 +206,19 @@ fn plain(version: &str) -> Option<String> {
     let version = version.trim();
     let fits = |c: char| c.is_ascii_alphanumeric() || ".-+".contains(c);
     (!version.is_empty() && version.len() < 40 && version.chars().all(fits)).then(|| version.to_owned())
+}
+
+/// A user's number, when it is a plain one. Not root's, nor `nobody`'s, nor -1, with which `chown`
+/// leaves the owner as it is.
+fn uid(text: &str) -> Option<u32> {
+    text.parse().ok().filter(|uid: &u32| uid.to_string() == text && ![0, u32::MAX - 1, u32::MAX].contains(uid))
+}
+
+/// An account's id, when it is one. For a number without an account macOS makes one up from it.
+fn account_id(text: &str) -> Option<String> {
+    let id = text.trim();
+    let fits = id.len() == 36 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
+    (fits && !id.starts_with("FFFFEEEE-DDDD-CCCC-BBBB-AAAA")).then(|| id.to_owned())
 }
 
 /// launchd's description of the daemon: started with the Mac, and again when it ends badly.
@@ -223,8 +294,9 @@ fn remove(path: &Path) -> Result<(), String> {
 
 /// Installs the daemon, or puts this anemo in place of the one it runs. `source` is this anemo, of
 /// `version`; `own` the curves of the user who asks for it, which the daemon gets when it has none
-/// yet. When it goes wrong after the old daemon ended, `back` makes sure that that one left no fan
-/// held: nobody else would.
+/// yet. Settings that are there stay as they are; without any they are made from the curves it has.
+/// Whoever installs it is the one who may control the fans from then on. When it goes wrong after the
+/// old daemon ended, `back` makes sure that that one left no fan held: nobody else would.
 pub fn install(
     places: &Places,
     launchd: &impl Launchd,
@@ -245,8 +317,11 @@ pub fn install(
     }
     system_curves::check_folders(&places.top, places.folder(), places.owner).map_err(text)?;
     let theirs = places.curves.read().map_err(|why| format!("{why}: remove it, and install again"))?;
+    places.settings.read().map_err(|why| format!("{why}: remove it, and install again"))?;
     let anemo = fs::read(source).map_err(|e| format!("{}: {e}", source.display()))?;
     let before = places.installed();
+    let (user, user_before) = (launchd.user(), places.user(launchd));
+    let account = user.and_then(|user| Some((user, launchd.account(user)?)));
 
     // The new one is there, and runs, before the old one is stopped.
     let copy = places.anemo.with_extension("copy");
@@ -261,7 +336,13 @@ pub fn install(
     if aside::runs(&places.lease_dir, places.owner) {
         return Err("another anemo daemon runs, which launchd did not start: end it first".into());
     }
-    let replace = || -> Result<(), String> {
+    let replace = || -> Result<(Settings, bool), String> {
+        // Before the new one can run: it must not go by who installed the old one.
+        match &account {
+            Some((user, id)) => config::write_file(&places.user_file(), &format!("{user} {id}"))
+                .map_err(|e| format!("{}: {e}", places.user_file().display()))?,
+            None => remove(&places.user_file())?,
+        }
         // For as long as the two may not fit, the version is not known.
         remove(&places.version())?;
         fs::rename(&copy, &places.anemo).map_err(|e| format!("{}: {e}", places.anemo.display()))?;
@@ -269,30 +350,68 @@ pub fn install(
         if theirs.is_none() {
             places.curves.write(own).map_err(text)?;
         }
+        // Read only now: the daemon that ran may have written them until it ended.
+        let (settings, had) = match places.settings.read()? {
+            Some(settings) => (settings, true),
+            None => {
+                let new = Settings::default().with_curves(theirs.as_ref().unwrap_or(own), super::unix_now());
+                places.settings.write(&new).map_err(text)?;
+                (new, theirs.is_some())
+            }
+        };
         put(&places.plist, plist(&places.anemo).as_bytes(), 0o644, |_| Ok(()))?;
         launchd.start(&places.plist)?;
-        wait(places.starts_within, || aside::runs(&places.lease_dir, places.owner))
-            .ok_or_else(|| format!("launchd started the daemon, but it does not answer: see {}", places.log.display()))
+        wait(places.starts_within, || aside::runs(&places.lease_dir, places.owner)).ok_or_else(|| {
+            format!("launchd started the daemon, but it does not answer: see {}", places.log.display())
+        })?;
+        Ok((settings, had))
     };
-    if let Err(why) = replace() {
-        return Err(match back() {
-            Ok(back) => format!("{why} · {}", back.words()),
-            Err(held) => format!("{why} · {held}"),
-        });
-    }
+    let (settings, had) = replace().map_err(|why| match back() {
+        Ok(back) => format!("{why} · {}", back.words()),
+        Err(held) => format!("{why} · {held}"),
+    })?;
 
     say(match before.flatten() {
         Some(old) if old != version => format!("installed: anemo {version}, in place of {old}"),
         _ => format!("installed: anemo {version}"),
     });
-    let follows = follows(theirs.as_ref().unwrap_or(own));
-    say(match (follows.is_empty(), theirs.is_some()) {
-        (true, _) => "it follows no curve yet: have a fan follow one in anemo, and it goes on with it".into(),
-        (false, true) => format!("it goes on with the curves it had: fan {follows}"),
-        (false, false) => format!("it follows your curves: fan {follows}"),
-    });
+    let mut custom = Vec::new();
+    let mut fixed = Vec::new();
+    for (fan, state) in settings.fans() {
+        match state.setting {
+            Setting::Mac => {}
+            Setting::Fixed(rpm) => fixed.push(format!("fan {fan} at {} rpm", rpm.get())),
+            Setting::Custom => custom.push(fan.to_string()),
+        }
+    }
+    if custom.is_empty() && fixed.is_empty() {
+        say("it follows no curve yet: have a fan follow one in anemo, and it goes on with it".into());
+    }
+    if !custom.is_empty() {
+        let whose = if had { "goes on with the curves it had" } else { "follows your curves" };
+        say(format!("it {whose}: fan {}", custom.join(", ")));
+    }
+    if !fixed.is_empty() {
+        say(format!("it goes on holding {}", fixed.join(", ")));
+    }
+    say(who_may(user, account.is_some(), user_before));
     say("anemo opens as before, and has the daemon step aside for as long; one of 0.3 only reads then. Quit any older than 0.3: it can take a fan the daemon does not hold".into());
     Ok(())
+}
+
+/// Who may control the fans now, and who may no longer, in words. `user` installed it, and is `known`
+/// when macOS said which account that is.
+fn who_may(user: Option<u32>, known: bool, before: Option<u32>) -> String {
+    let now = user.filter(|_| known);
+    let no_longer = before.filter(|_| now != before).map(|old| format!("; user {old} no longer may"));
+    let who = match (now, user) {
+        (Some(user), _) => format!("you, user {user}, may control the fans through it without a password"),
+        (None, Some(user)) => format!(
+            "only root may control the fans through it: macOS does not say which account user {user} is; install again to try anew"
+        ),
+        (None, None) => "only root may control the fans through it: no user installed it with sudo".into(),
+    };
+    who + &no_longer.unwrap_or_default()
 }
 
 /// The fans that are to be followed, in words.
@@ -362,10 +481,17 @@ pub fn uninstall(
             places.log.starts_with(folder) || system_curves::check_folders(&places.top, folder, places.owner).is_ok()
         }
     };
+    let socket = places.lease_dir.join(remote::SOCKET);
     let take_away = |paths: &[PathBuf], wrong: &mut Vec<String>| {
         for path in paths {
             if safe(path) {
-                wrong.extend(remove(path).err());
+                let removed = if *path == socket {
+                    // Its user may have set a flag on it that keeps it there.
+                    remote::server::remove(path, places.owner).map_err(|e| format!("{}: {e}", path.display()))
+                } else {
+                    remove(path)
+                };
+                wrong.extend(removed.err());
             } else {
                 wrong.push(format!("{} is left: its folder is not root's alone", path.display()));
             }
@@ -391,9 +517,16 @@ pub fn uninstall(
     let copy = places.anemo.with_extension("copy");
     let mut rest = vec![places.anemo.clone(), new_name(&copy), copy, places.curves.file()];
     rest.extend([new_name(&places.version()), places.version()]);
+    let settings = places.settings.path();
+    // The daemon puts settings it cannot read aside.
+    rest.extend([settings.with_extension("toml.unreadable"), settings, places.user_file()]);
+    rest.extend(places.partials());
     rest.extend([places.log.clone(), logfile::before(&places.log)]);
     // Not the lock, which every anemo must find, nor the marker, which says that a fan may be held.
-    rest.extend(["status.toml", "starts", "hangs", aside::SOCKET].map(|name| places.lease_dir.join(name)));
+    rest.extend(
+        ["status.toml", "starts", "hangs", "at-max", aside::SOCKET, remote::SOCKET]
+            .map(|name| places.lease_dir.join(name)),
+    );
     take_away(&rest, &mut wrong);
     match fs::remove_dir(places.folder()) {
         Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => {
