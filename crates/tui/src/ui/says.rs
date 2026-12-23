@@ -153,7 +153,7 @@ pub(super) fn waits(app: &App) -> Option<Said> {
         Some(at) => {
             let again = until(at, "");
             let tried = format!("{plain} · tried again {}", until(at, "about "));
-            (tried, vec![format!("{short} · again {again}"), format!("again {again}")])
+            (tried, vec![format!("{short} · again {again}")])
         }
         None => (plain, vec![format!("{short} · Mac runs the fans"), format!("{short} · Mac")]),
     };
@@ -211,6 +211,22 @@ pub(super) fn whose_is_unknown(app: &App) -> bool {
         && !matches!(app.other_anemo, Some(Other::Anemo))
 }
 
+/// Whether the notice says why a key does nothing in this window, which only looks.
+pub(super) fn is_why(app: &App, why: ReadOnly) -> bool {
+    app.remote.is_some() && why != ReadOnly::View && app.notice.as_deref() == Some(&read_only(app, why).long)
+}
+
+/// Whether this notice is the daemon's answer to what was asked for here: a no, or that it is not all
+/// done.
+pub(super) fn is_answer(notice: &str) -> bool {
+    use Refusal::*;
+    let refusals = [NotAllowed, OtherProtocol, TooMany, NotUnderstood, UnknownMode, NoSuchFan, Changed, NotSaved];
+    let more = [HandedBackNotSaved, OthersUnread, NotYet, Busy, Unknown];
+    refusals.iter().chain(&more).any(|why| refused_words(*why) == notice)
+        || notice.ends_with("not done")
+        || notice.contains("yours is not taken")
+}
+
 /// Whether this notice only tells of something that is said for as long as it lasts, with more to it.
 pub(super) fn stands(app: &App, notice: &str) -> bool {
     let Some(remote) = app.remote.as_ref().filter(|_| !is_looking(app)) else { return false };
@@ -221,10 +237,7 @@ pub(super) fn stands(app: &App, notice: &str) -> bool {
         return true;
     }
     let overruled = remote.state().and_then(|state| overruled_words(state.overruled?));
-    let why = app.read_only().filter(|why| *why != ReadOnly::View).map(|why| read_only(app, why).long);
-    overruled == Some(notice)
-        || why.as_deref() == Some(notice)
-        || refused(app).is_some_and(|said| said.long.starts_with(notice))
+    overruled == Some(notice) || refused(app).is_some_and(|said| said.long.starts_with(notice))
 }
 
 /// A notice in fewer words.
@@ -234,6 +247,9 @@ pub(super) fn shorter(notice: &str) -> Vec<String> {
         return ["set · the other fans are the Mac's now", "set · others are the Mac's", "others: Mac"]
             .map(String::from)
             .into();
+    }
+    if notice == refused_words(Refusal::NotSaved) {
+        return ["the daemon could not save that", "could not save that", "not saved"].map(String::from).into();
     }
     shortened(notice)
 }

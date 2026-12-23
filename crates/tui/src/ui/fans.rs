@@ -28,6 +28,7 @@ use ratatui::widgets::Paragraph;
 
 use super::{fan_art, panel, says};
 use crate::app::{App, TOO_OFTEN, remote};
+use crate::daemon::remote::wire::Overruled;
 use crate::format;
 use crate::icons::Icons;
 use crate::mode::{Choice, Mode, Shown};
@@ -200,9 +201,11 @@ pub(super) fn kept_fixed(fan: &FanReading, app: &App) -> bool {
     app.shown(fan).mode() == Some(Mode::Fixed) && (daemons || app.is_the_daemons(fan.index))
 }
 
-/// Since when it does, when that is known.
-fn since(fan: &FanReading, app: &App) -> Option<u64> {
-    app.remote.as_ref()?.fan(fan.index)?.since.filter(|_| kept_fixed(fan, app))
+/// Since when it does, when that is known. Not while heat has the fan at its maximum: it was not set so.
+pub(super) fn since(fan: &FanReading, app: &App) -> Option<u64> {
+    let remote = app.remote.as_ref()?;
+    let hot = matches!(remote.state()?.overruled, Some(Overruled::Hot | Overruled::HotAgain));
+    remote.fan(fan.index)?.since.filter(|_| !hot && kept_fixed(fan, app))
 }
 
 /// Whether it keeps it slow while the Mac is hot.

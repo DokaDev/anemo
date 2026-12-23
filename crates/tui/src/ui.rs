@@ -177,13 +177,23 @@ struct Said {
 /// a fan another program holds.
 fn said(app: &App) -> Option<Said> {
     let standing = || refused(app).filter(|_| app.remote.is_some()).or_else(|| waits(app));
-    pressing(app).or_else(|| low_and_hot(app)).or_else(|| noticed(app)).or_else(|| elsewhere(app)).or_else(standing)
+    pressing(app)
+        .or_else(|| answered(app))
+        .or_else(|| low_and_hot(app))
+        .or_else(|| noticed(app))
+        .or_else(|| elsewhere(app))
+        .or_else(standing)
 }
 
 /// The same where no fan is to be seen: what its own line would say of it comes before a notice.
 fn said_alone(app: &App) -> Option<Said> {
     let of_a_fan = || elsewhere(app).or_else(|| of_fans(app)).map(|s| Said { style: app.theme.error(), ..s });
-    pressing(app).or_else(of_a_fan).or_else(|| low_and_hot(app)).or_else(|| noticed(app)).or_else(|| waits(app))
+    pressing(app)
+        .or_else(of_a_fan)
+        .or_else(|| answered(app))
+        .or_else(|| low_and_hot(app))
+        .or_else(|| noticed(app))
+        .or_else(|| waits(app))
 }
 
 fn wrong(app: &App, long: String, fan: Option<u8>, what: &'static str) -> Said {
@@ -230,10 +240,20 @@ fn noticed(app: &App) -> Option<Said> {
     if let Some(offer) = offered(app) {
         return Some(offer);
     }
+    // Why a key does nothing here, as it is said where that stands, too.
+    if let Some(why) = app.read_only().filter(|why| says::is_why(app, *why)) {
+        return Some(read_only(app, why));
+    }
     // What stands there anyway, and says more, takes its place.
     let long = app.notice.clone().filter(|notice| !says::stands(app, notice))?;
     let short = if app.remote.is_some() { says::shorter(&long) } else { Vec::new() };
     Some(Said { long, short, wrong: None, style: app.theme.manual() })
+}
+
+/// The daemon did not do what the last key asked for, or not all of it: said before a warning that asks
+/// for that key.
+fn answered(app: &App) -> Option<Said> {
+    noticed(app).filter(|_| app.notice.as_deref().is_some_and(says::is_answer))
 }
 
 /// A fan another program holds.

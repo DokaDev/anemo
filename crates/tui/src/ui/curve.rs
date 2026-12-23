@@ -188,7 +188,6 @@ fn kept_line(fan: &FanReading, app: &App) -> Line<'static> {
         Shown::In(Mode::Fixed, Some(rpm)) => format!(" at {} rpm", format::rpm(rpm)),
         _ => String::new(),
     };
-    let since = app.remote.as_ref().and_then(|remote| remote.fan(fan.index)?.since);
-    let since = since.map(|since| format!(" · {}", fans::ago_long(since))).unwrap_or_default();
+    let since = fans::since(fan, app).map(|since| format!(" · {}", fans::ago_long(since))).unwrap_or_default();
     Line::styled(format!(" Fixed{at}{since}"), fans::fixed_style(fan, app).unwrap_or_default())
 }
