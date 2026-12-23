@@ -2,7 +2,9 @@
 //! written to root's file (`settings`).
 //!
 //! A change of how a fan is run is written before the fans move, so that a daemon that is killed goes
-//! on as it was told. A speed that is dragged is followed at once, and written once it rests.
+//! on as it was told. But handing fans back to the Mac never waits for the disk: that is written
+//! after, and again later when it fails. A speed that is dragged is followed at once, and written
+//! once it rests.
 //!
 //! Requests come from a user's process, so what they can cause is bounded: so many writes to the disk
 //! a second, and so many fans taken in ten minutes, after which the Mac has them for a while.
@@ -42,6 +44,8 @@ pub struct Keep {
     pub count: u8,
     /// When to write what changed since it was written.
     unsaved: Option<Instant>,
+    /// That a fan is the Mac's again is part of it.
+    owed: bool,
     /// When the next request may be taken.
     next: Instant,
     takes: Takes,
@@ -53,6 +57,10 @@ pub enum Change {
     Nothing,
     /// Only speeds of fans that are held at one.
     Speeds,
+    /// Fans were set to the Mac, and none otherwise. It is still to be written, once they are told.
+    HandedBack,
+    /// A fan is no more the Mac's, which counts as a take.
+    Taken,
     More,
 }
 
@@ -67,6 +75,7 @@ impl Keep {
             broken: false,
             count: MAX_FANS,
             unsaved: None,
+            owed: false,
             next: Instant::now(),
             takes: Takes::default(),
         };
@@ -108,16 +117,25 @@ impl Keep {
     }
 
     /// Does what is asked for, but for the fans: those are to follow the settings after this. An
-    /// error, and nothing changed, when it is refused or could not be written.
+    /// error, and nothing changed, when it is refused or could not be written. What only hands fans
+    /// back is not written here, but by [`handed_back`](Self::handed_back) after.
     ///
     /// Each time a fan is no more to be the Mac's counts as a take, whatever the daemon is at: it is
     /// taken now or soon. Not while the Mac has them because of too many.
     pub fn change(&mut self, request: &Request, log: &mut Log<'_>) -> Result<Change, Refusal> {
         let new = remote::apply(&self.settings, request, self.count, unix_now())?;
-        if new.revision() == self.settings.revision() {
-            return Ok(Change::Nothing);
-        }
         let now = Instant::now();
+        if new.revision() == self.settings.revision() {
+            // Asked for again, it is tried to be written again.
+            return Ok(if self.owed { self.hand_back(new, now) } else { Change::Nothing });
+        }
+        let to_mac = |(index, fan): (u8, &FanState)| {
+            fan.setting == Setting::Mac && self.settings.fan(index).setting != Setting::Mac
+        };
+        let only_mac = |(index, fan): (u8, &FanState)| fan.setting == Setting::Mac || self.settings.fan(index) == *fan;
+        if new.fans().any(to_mac) && new.fans().all(only_mac) {
+            return Ok(self.hand_back(new, now));
+        }
         let speeds = new.fans().all(|(index, fan)| {
             let old = self.settings.fan(index);
             let both_fixed = matches!((old.setting, fan.setting), (Setting::Fixed(_), Setting::Fixed(_)));
@@ -136,12 +154,48 @@ impl Keep {
         let taken = |(index, fan): (u8, &FanState)| {
             fan.setting != Setting::Mac && self.settings.fan(index).setting == Setting::Mac
         };
-        if self.takes.left(now).is_none() && new.fans().any(taken) {
-            self.takes.count(now);
+        let taken = new.fans().any(taken);
+        if taken {
+            self.count_take(now);
         }
         self.settings = new;
-        self.unsaved = None;
-        Ok(Change::More)
+        (self.unsaved, self.owed) = (None, false);
+        Ok(if taken { Change::Taken } else { Change::More })
+    }
+
+    fn hand_back(&mut self, new: Settings, now: Instant) -> Change {
+        self.settings = new;
+        (self.unsaved, self.owed, self.next) = (Some(now), true, now + APART);
+        Change::HandedBack
+    }
+
+    /// Writes that fans were handed back, once they were told. Whether it is written.
+    pub fn handed_back(&mut self, log: &mut Log<'_>) -> bool {
+        self.save(log);
+        !self.owed
+    }
+
+    fn count_take(&mut self, now: Instant) {
+        if self.takes.left(now).is_none() {
+            self.takes.count(now);
+        }
+    }
+
+    /// Whether a request that did this is to have the fans tried for now, rather than after the wait
+    /// for the next try. That counts as a take. Each step of a drag would, so those do not.
+    pub fn try_now(&mut self, request: &Request, change: Change) -> bool {
+        let to_hold = match request {
+            Request::Set { setting, .. } => *setting != Setting::Mac,
+            Request::Import(_) => self.wants_any(),
+            Request::AllMac => false,
+        };
+        if !to_hold || change == Change::Speeds || self.left_to_mac().is_some() {
+            return false;
+        }
+        if change != Change::Taken {
+            self.count_take(Instant::now());
+        }
+        self.left_to_mac().is_none()
     }
 
     fn write(&mut self, settings: &Settings, log: &mut Log<'_>) -> Result<(), String> {
@@ -173,9 +227,11 @@ impl Keep {
             return;
         }
         if let Err(why) = self.write(&self.settings.clone(), log) {
-            log.say(format!("a speed is held but could not be written, and is tried again: {why}"));
+            log.say(format!("the fans run as they are set, but that could not be written, and is tried again: {why}"));
             self.unsaved = Some(Instant::now() + REWRITE);
+            return;
         }
+        self.owed = false;
     }
 
     /// When [`save`](Self::save) is due, when it is.

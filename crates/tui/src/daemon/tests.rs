@@ -1688,7 +1688,7 @@ fn what_cannot_be_written_leaves_the_fans_as_they_are_and_says_so() {
             let revision = remote.asks(set(0, fixed(2500.0))).await;
             remote.until("held", || held_at(&smc, 2500.0)).await;
             may_write(false).unwrap();
-            for request in [set(0, Setting::Custom), set(1, Setting::Custom), wire::Request::AllMac] {
+            for request in [set(0, Setting::Custom), set(1, Setting::Custom)] {
                 assert_eq!(remote.asks(request).await, Err(wire::Refusal::NotSaved));
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1954,4 +1954,66 @@ fn when_one_fan_takes_anothers_place_the_fans_stay_unlocked() {
         },
     );
     assert_eq!((code, modes(&smc)), (0, LOCKED), "{log}");
+}
+
+#[test]
+fn fans_go_back_to_the_mac_though_that_cannot_be_written_and_it_is_later() {
+    use std::os::unix::fs::PermissionsExt as _;
+    for request in [wire::Request::AllMac, set(0, Setting::Mac)] {
+        let s = Scratch::new();
+        let smc = Arc::new(FakeSmc::m3_pro());
+        let dir = setup(&s.0).settings.path().parent().unwrap().to_path_buf();
+        let mode = |mode| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+        let (code, log) = s.scripted(
+            setup(&s.0),
+            false,
+            || Ok(smc.clone()),
+            async |remote| {
+                remote.asks(set(0, fixed(2500.0))).await.unwrap();
+                remote.until("held", || held_at(&smc, 2500.0)).await;
+                mode(0o555);
+                for _ in 0..2 {
+                    assert_eq!(remote.asks(request.clone()).await, Err(wire::Refusal::HandedBackNotSaved), "each time");
+                    remote.until("back", || modes(&smc) == BACK).await;
+                }
+                remote.says("\nidle\n", 1).await;
+                assert!(s.acquire().is_ok());
+                assert_eq!(s.written().fan(0).setting, fixed(2500.0));
+                mode(0o755);
+                // It is written by itself. From here on the clock skips.
+                tokio::time::pause();
+                remote.until("written", || s.written().fan(0).setting == Setting::Mac).await;
+                assert_eq!(remote.asks(request.clone()).await, Ok(2));
+            },
+        );
+        assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+    }
+}
+
+#[test]
+fn a_request_while_it_waits_to_try_again_has_it_try_once_at_once_but_only_so_often() {
+    let s = Scratch::new();
+    let opens = std::cell::Cell::new(0);
+    let open = || -> Result<Arc<FakeSmc>, SmcError> {
+        opens.set(opens.get() + 1);
+        Err(SmcError::NoService)
+    };
+    let setup = Setup { retry_first: Duration::from_secs(600), ..setup(&s.0) };
+    let (_, log) = s.scripted(setup, false, open, async |remote| {
+        remote.says("trying again", 1).await;
+        let settle = async || tokio::time::sleep(Duration::from_millis(100)).await;
+        // Changed, and the same again: each one try.
+        for tries in 1..=keep::MAX_TAKES {
+            remote.asks(set(0, fixed(2500.0))).await.unwrap();
+            settle().await;
+            assert_eq!(opens.get(), 1 + tries);
+        }
+        // Neither a drag nor what holds no fan is a reason to; nor anything, after too many.
+        for request in [set(0, fixed(2600.0)), set(1, Setting::Mac), set(0, fixed(2600.0)), set(1, Setting::Custom)] {
+            remote.asks(request).await.unwrap();
+            settle().await;
+        }
+        assert_eq!(opens.get(), 1 + keep::MAX_TAKES);
+    });
+    assert!(log.contains("trying again in 1200 s"), "the waits go on getting longer: {log}");
 }
