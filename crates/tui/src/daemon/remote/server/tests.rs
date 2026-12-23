@@ -1,6 +1,6 @@
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
+use std::os::fd::AsFd as _;
 use std::os::unix::fs::MetadataExt as _;
-use std::time::Instant;
 
 use super::super::tests::{LONG, fixed, me, state};
 use super::super::wire::MAX_FROM_DAEMON;
@@ -133,8 +133,7 @@ fn only_root_and_the_user_who_installed_it_are_served() {
         let (tell, mut asks) = mpsc::channel(1);
         let board = Arc::new(Board::default());
         let who = Who { owner: other, user };
-        let windows =
-            Arc::new(Windows { who, board: board.clone(), tell, answer_within: SHORT, connected: AtomicUsize::new(0) });
+        let windows = Arc::new(Windows::new(who, board.clone(), tell, SHORT));
         let listening = {
             let windows = windows.clone();
             thread::spawn(move || accept(&listener, &windows))
@@ -233,7 +232,7 @@ fn a_daemon_that_is_stuck_leaves_the_others_served_and_does_nothing_late() {
     let (server, mut asks) = start_with(&dir, SHORT);
     let mut raw = Raw::open(&dir);
     // More than there is room for, one after another: nothing piles up.
-    for _ in 0..MAX_WINDOWS + 3 {
+    for _ in 0..MAX_WINDOWS + ROOT_MORE + 3 {
         raw.ask(fixed(0, 1350.0));
         assert_eq!(raw.next(), Some(FromDaemon::Answer(Err(Refusal::Busy))));
     }
@@ -295,7 +294,9 @@ fn a_window_that_does_not_read_holds_up_nobody_and_gets_the_newest_only() {
 fn so_many_at_once_and_no_more() {
     let dir = Folder::new();
     let (_server, mut asks) = start(&dir);
-    let mut all: Vec<Raw> = (0..MAX_WINDOWS).map(|_| Raw::open(&dir)).collect();
+    // Who runs the test owns the folder, and is root to it.
+    const PLACES: usize = MAX_WINDOWS + ROOT_MORE;
+    let mut all: Vec<Raw> = (0..PLACES).map(|_| Raw::open(&dir)).collect();
     assert_eq!(Raw::connect(&dir).refused(), Some(Refusal::TooMany));
     // The others are served still.
     all[0].ask(Request::AllMac);
@@ -309,7 +310,7 @@ fn so_many_at_once_and_no_more() {
     let _ = ask.answer.send(Ok(1));
     let until = Instant::now() + LONG;
     let mut again: Vec<Raw> = Vec::new();
-    while again.len() < MAX_WINDOWS {
+    while again.len() < PLACES {
         assert!(Instant::now() < until, "there is no room again");
         let mut raw = Raw::connect(&dir);
         raw.write(own_hello().as_bytes());
@@ -373,4 +374,93 @@ fn ends_with_the_server(asking: bool) {
         assert!(Instant::now() < until, "a thread goes on");
         thread::sleep(PACE);
     }
+}
+
+#[test]
+fn files_sent_along_are_closed_and_so_is_the_connection() {
+    let dir = Folder::new();
+    let (_server, mut asks) = start(&dir);
+    // With its hello, with a request, and with nothing else to read: one, and the most there can be.
+    for (hello, words) in [(false, &b"{\"hello\""[..]), (true, b"\"all_mac\"\n"), (true, b"x")] {
+        for count in [1, 2, 254] {
+            let mut raw = if hello { Raw::open(&dir) } else { Raw::connect(&dir) };
+            let (mut ours, theirs) = UnixStream::pair().unwrap();
+            assert_eq!(system::send_along(&raw.0.stream, words, &vec![theirs.as_fd(); count]).unwrap(), words.len());
+            drop(theirs);
+            while let Some(told) = raw.next() {
+                assert!(matches!(told, FromDaemon::Hello(_) | FromDaemon::Answer(Err(Refusal::NotUnderstood))));
+            }
+            // The other end only reads as closed once every copy of it is. On macOS the limit cannot
+            // be set any more then.
+            let _ = ours.set_read_timeout(Some(LONG));
+            assert_eq!(ours.read(&mut [0]).unwrap(), 0, "{count}");
+        }
+    }
+    assert!(next(&mut asks, SHORT).is_none(), "none of it was asked");
+}
+
+#[test]
+fn many_messages_with_files_leave_none_open_whatever_is_read_at_once() {
+    let (sends, reads) = UnixStream::pair().unwrap();
+    let (mut ours, theirs) = UnixStream::pair().unwrap();
+    for words in [&b"a"[..], b"", b"b", b"", b""] {
+        // One without a byte may be refused: then nothing was sent.
+        let _ = system::send_along(&sends, words, &[theirs.as_fd(); 100]);
+    }
+    drop((sends, theirs));
+    let mut some = [0; 1024];
+    while system::receive(&reads, &mut some).unwrap() != (0, false) {}
+    let _ = ours.set_read_timeout(Some(LONG));
+    assert_eq!(ours.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn a_user_cannot_keep_the_socket_from_being_replaced() {
+    /// `UF_IMMUTABLE`: `chflags uchg`.
+    const IMMUTABLE: u32 = 2;
+    let dir = Folder::new();
+    let path = dir.join(SOCKET);
+    let lock = || {
+        system::set_flags(&path, IMMUTABLE).unwrap();
+        assert_eq!(fs::remove_file(&path).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    };
+    // Unlocked in any case, or it would stay behind when this fails.
+    let gone = || system::set_flags(&path, 0).is_err() && !path.exists();
+    let (server, asks) = start(&dir);
+    lock();
+    drop((server, asks));
+    assert!(gone(), "it goes with the server");
+    // One that a killed daemon left.
+    drop(UnixListener::bind(&path).unwrap());
+    lock();
+    let removed = remove(&path, me(&dir));
+    assert!(gone(), "{removed:?}");
+    remove(&path, me(&dir)).unwrap();
+}
+
+#[test]
+fn root_gets_in_when_the_user_has_every_place() {
+    let (tell, _asks) = mpsc::channel(1);
+    let windows = Arc::new(Windows::new(Who { owner: 0, user: Some(501) }, Arc::default(), tell, SHORT));
+    let users: Vec<Seat> = (0..MAX_WINDOWS).map(|_| Seat::take(&windows, false).unwrap()).collect();
+    assert!(Seat::take(&windows, false).is_none());
+    let roots: Vec<Seat> = (0..ROOT_MORE).map(|_| Seat::take(&windows, true).unwrap()).collect();
+    assert!(Seat::take(&windows, true).is_none(), "that has an end too");
+    drop(users);
+    assert!(Seat::take(&windows, false).is_some());
+    drop(roots);
+    assert_eq!(windows.connected.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn the_requests_of_all_the_users_windows_are_paced_together() {
+    let (tell, _asks) = mpsc::channel(1);
+    let windows = Windows::new(Who { owner: 0, user: Some(501) }, Arc::default(), tell, SHORT);
+    let began = Instant::now();
+    thread::scope(|scope| {
+        for _ in 0..MAX_WINDOWS {
+            scope.spawn(|| (0..2).for_each(|_| windows.wait_its_turn()));
+        }
+    });
+    assert!(began.elapsed() >= APART * (MAX_WINDOWS as u32 * 2 - 1));
 }

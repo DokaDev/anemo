@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::sync::mpsc as std_mpsc;
@@ -118,6 +119,10 @@ fn a_request_is_put_into_the_settings_or_refused() {
     let followed = FanCurve { curve: Preset::Cool.curve(), follow: true };
     let import = Request::Import(Curves { fans: [(0, followed)].into() });
     assert_eq!(apply(&old, &import, 2, 7).unwrap().fan(0).setting, Setting::Custom);
+    let followed = FanCurve { follow: true, ..FanCurve::default() };
+    let all = Curves { fans: (0..10).map(|fan| (fan, followed.clone())).collect() };
+    let new = apply(&Settings::default(), &Request::Import(all), 2, 7).unwrap();
+    assert_eq!(new.fans().map(|(index, _)| index).collect::<Vec<_>>(), [0, 1], "a Mac with two");
 }
 
 #[test]
