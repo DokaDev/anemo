@@ -179,7 +179,7 @@ fn the_small_signs_are_where_the_word_has_no_room() {
         (6, 2, "1,349F"),
         (5, 2, "1.3kF"),
         (4, 2, "1.3k"),
-        (3, 2, "⣷ F"),
+        (3, 2, "F"),
         (11, 1, "1.3kF 1.5kF"),
         (9, 1, "1.3k 1.5k"),
     ] {
@@ -526,4 +526,108 @@ fn the_help_names_the_key_for_the_install_only_where_that_is_offered() {
         press(&mut app, KeyCode::Char('x'));
         assert_eq!(app.offer, offers);
     }
+}
+
+#[test]
+fn a_key_that_does_nothing_says_why_on_every_page_that_takes_it() {
+    let newer = Hello { protocol: 99, version: "9.0.0".into() };
+    for why in [Apart::Lost, Apart::NotAllowed, Apart::OtherProtocol(newer), Apart::TooMany] {
+        let mut app = window(mac(60.0), both_fixed());
+        app.on_news(News::Apart(why), Instant::now());
+        for (page, keys) in [(Page::Overview, "x+aA"), (Page::Curve, "kfp")] {
+            app.page = page;
+            for (cols, rows) in sizes().filter(|(cols, rows)| *cols >= 12 && *rows >= 3) {
+                for key in keys.chars() {
+                    app.notice = None;
+                    draw(&app, cols, rows);
+                    press(&mut app, KeyCode::Char(key));
+                    let said = app.notice.clone().unwrap();
+                    if said == crate::app::TOO_SMALL {
+                        continue;
+                    }
+                    let screen = draw(&app, cols, rows);
+                    let words = read_only(&app, app.read_only().unwrap());
+                    let forms = [vec![words.long], words.short].concat();
+                    assert!(forms.iter().any(|w| last(&screen).trim() == w), "{key} {cols}x{rows}\n{screen}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_answer_to_the_key_a_warning_asks_for_comes_before_it() {
+    let warned = || window(mac(88.0), state([fan(0, fixed(1500.0)), fan(1, Setting::Mac)]));
+    let mut unasked = warned();
+    unasked.notice = Some("fan 0 is set to 1,500 rpm for 3 days, with or without a window".into());
+    assert!(last(&draw(&unasked, 40, 7)).contains("Fixed low"), "what nobody asked for does not hide it");
+    for (answer, small) in [
+        (Refusal::NotSaved, "the daemon could not save that"),
+        (Refusal::HandedBackNotSaved, "handed back, not saved"),
+        (Refusal::Busy, "the daemon is busy: nothing was changed"),
+        (Refusal::Changed, "another window changed it meanwhile"),
+    ] {
+        let mut app = warned();
+        draw(&app, 40, 7);
+        app.on_key(crossterm::event::KeyEvent::new(KeyCode::Char('+'), crossterm::event::KeyModifiers::NONE))
+            .into_iter()
+            .for_each(|asked| app.ask(asked));
+        assert!(app.next_request().is_some());
+        app.on_news(News::Answer(Err(answer)), Instant::now());
+        assert_eq!(last(&draw(&app, 40, 7)), small);
+        for page in [Page::Overview, Page::Curve] {
+            app.page = page;
+            assert_shows(&draw(&app, 100, 24), &[refused_words(answer)]);
+        }
+        app.page = Page::Overview;
+        // Until the next key.
+        press(&mut app, KeyCode::Char('w'));
+        assert!(last(&draw(&app, 40, 7)).contains("Fixed low"));
+    }
+    let mut unsent = warned();
+    unsent.not_sent(crate::daemon::remote::client::NotSent::Waiting);
+    assert_eq!(last(&draw(&unsent, 40, 7)), "the daemon did not take that");
+}
+
+#[test]
+fn a_moments_heat_is_no_warning() {
+    let mut app = window(mac(60.0), state([fan(0, fixed(1500.0)), fan(1, Setting::Mac)]));
+    let hot = || anemo_core::sample::Sampler::discover(mac(94.0)).unwrap().sample(Instant::now());
+    app.on_snapshot(hot(), 0);
+    assert_hides(&draw(&app, 40, 7), &["low"]);
+    (0..30).for_each(|_| app.on_snapshot(hot(), 0));
+    assert_shows(&draw(&app, 40, 7), &["fan 0 Fixed low"]);
+}
+
+#[test]
+fn the_offer_leaves_what_did_not_go_back_in_view() {
+    let mut app = unserved(Apart::NoDaemon);
+    app.other_anemo = Some(Other::Daemon(crate::app::Daemons { stuck: vec![0], ..Default::default() }));
+    draw(&app, 40, 7);
+    press(&mut app, KeyCode::Char('x'));
+    assert!(app.offer);
+    for (cols, rows) in sizes().filter(|(cols, rows)| *cols >= 12 && *rows >= 3) {
+        let screen = draw(&app, cols, rows);
+        assert!(last(&screen).contains("go back") || last(&screen).contains("NOT BACK"), "{cols}x{rows}\n{screen}");
+        assert!(rows < 4 || screen.contains("y/n") || screen.contains("y yes"), "{cols}x{rows}\n{screen}");
+    }
+}
+
+#[test]
+fn a_fan_that_heat_has_at_its_maximum_was_not_set_so_days_ago() {
+    let app = window(mac(88.0), overruled(Overruled::HotAgain, None));
+    for (cols, rows) in [(120, 40), (100, 6), (80, 24)] {
+        assert_hides(&draw(&app, cols, rows), &["3 days", "3d"]);
+    }
+    let cause = window(mac(60.0), overruled(Overruled::NoTemperature, Some(now() + 400)));
+    assert_eq!(last(&draw(&cause, 24, 7)), "no CPU °C");
+}
+
+#[test]
+fn the_sign_alone_has_nothing_that_turns_beside_it() {
+    let app = window(mac(60.0), both_fixed());
+    draw(&app, 3, 2);
+    assert!(!app.spin_drawn());
+    draw(&app, 12, 2);
+    assert!(app.spin_drawn());
 }

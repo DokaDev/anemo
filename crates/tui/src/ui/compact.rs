@@ -27,8 +27,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::{
-    Said, aside, chart, elsewhere, fan_art, fans, fans_named, group_short, low_and_hot, noticed, numbers, of_fans,
-    offered, pressing, said_alone, says, strip, temps, waits, wrong,
+    Said, answered, aside, chart, elsewhere, fan_art, fans, fans_named, group_short, low_and_hot, noticed, numbers,
+    of_fans, offered, pressing, said_alone, says, strip, temps, waits, wrong,
 };
 use crate::app::{App, ReadOnly, charted};
 use crate::format;
@@ -70,6 +70,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapsh
     }
     let said = pressing(app)
         .or_else(|| no_cpu(app, snapshot))
+        .or_else(|| answered(app))
         .or_else(|| low_and_hot(app))
         .or_else(|| noticed(app))
         .or_else(|| elsewhere(app))
@@ -295,7 +296,7 @@ fn card_lines(position: usize, fan: &FanReading, app: &App) -> Vec<Line<'static>
 
 /// `→ 2,000 · 3d` beside the drawing of a fan that the daemon keeps at a speed.
 fn kept_card(fan: &FanReading, app: &App) -> Option<String> {
-    let since = app.remote.as_ref().and_then(|remote| remote.fan(fan.index)?.since);
+    let since = fans::since(fan, app);
     let target = match app.shown(fan) {
         Shown::In(_, target) => target.map(|rpm| format!("→ {}", format::rpm(rpm))),
         _ => None,
@@ -736,12 +737,15 @@ fn speeds(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot, said: O
         if wrong && room == 0 {
             speed = speed.style(app.theme.error());
         }
+        // Beside the sign alone nothing turns.
+        let alone = speed.content == "F" && !wrong;
         let before = match room {
+            _ if alone => Vec::new(),
             0 => Vec::new(),
             1 => vec![if wrong { mark(app) } else { small }],
             _ => vec![if wrong { mark(app) } else { small }, Span::raw(" ")],
         };
-        if room > 0 && !wrong {
+        if room > 0 && !wrong && !alone {
             app.set_spinner(fan.index, Position::new(area.x, y));
         }
         frame.render_widget(Line::from([before, vec![speed], after].concat()), row);
