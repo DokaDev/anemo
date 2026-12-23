@@ -11,7 +11,7 @@ Enter
 Wait+Screen /Fan 1/
 # The graph over the last minute, and more than a minute to fill it.
 Type "ww"
-Sleep 85s
+Sleep 80s
 Show
 
 Wait+Screen /DEMO/
