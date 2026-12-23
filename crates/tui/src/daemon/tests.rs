@@ -10,6 +10,7 @@ use anemo_core::smc::{Key, KeyInfo};
 
 use super::*;
 use crate::config::{Curves, FanCurve};
+use crate::settings::Rpm;
 use crate::tests::Folder;
 
 /// A folder that stands for the whole Mac, and goes when this is dropped.
@@ -29,10 +30,17 @@ impl Scratch {
         s
     }
 
+    /// As a Mac on which only 0.4 ran: there are no settings yet, and they are made from these curves.
     fn write(&self, fans: &[u8], follow: bool) {
         let fan = FanCurve { follow, ..FanCurve::default() };
         let curves = Curves { fans: fans.iter().map(|i| (*i, fan.clone())).collect() };
         setup(&self.0).curves.write(&curves).unwrap();
+        let _ = fs::remove_file(setup(&self.0).settings.path());
+    }
+
+    /// The settings as they are written.
+    fn written(&self) -> Settings {
+        setup(&self.0).settings.read().unwrap().unwrap()
     }
 
     fn run_dir(&self, file: &str) -> PathBuf {
@@ -77,10 +85,93 @@ impl Scratch {
             "SIGTERM"
         };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(skips).build().unwrap();
-        let status = runtime.block_on(run(&setup, open, &mut log, stop));
+        let (_ask, requests) = mpsc::channel(1);
+        let status = runtime.block_on(run(&setup, open, &mut log, requests, stop));
         drop(log);
         (status, said.into_inner())
     }
+
+    /// Runs the daemon for as long as `script` goes on, which asks things of it. The exit status, and
+    /// what it logged.
+    fn scripted<S: SmcIo + Send + 'static>(
+        &self,
+        setup: Setup,
+        skips: bool,
+        open: impl Fn() -> Result<S, SmcError>,
+        script: impl AsyncFnOnce(&Remote),
+    ) -> (u8, String) {
+        let (ask, requests) = mpsc::channel(32);
+        let remote = Remote { ask, said: RefCell::default() };
+        let mut log = Log::new(|line| {
+            let mut said = remote.said.borrow_mut();
+            said.push_str(line);
+            said.push('\n');
+        });
+        let stop = async {
+            script(&remote).await;
+            "SIGTERM"
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(skips).build().unwrap();
+        let status = runtime.block_on(run(&setup, open, &mut log, requests, stop));
+        drop(log);
+        (status, remote.said.into_inner())
+    }
+}
+
+/// What asks the daemon of a script for things, and sees its log.
+struct Remote {
+    ask: mpsc::Sender<wire::Ask>,
+    said: RefCell<String>,
+}
+
+impl Remote {
+    fn said(&self, words: &str) -> usize {
+        self.said.borrow().matches(words).count()
+    }
+
+    async fn until(&self, what: &str, mut done: impl FnMut() -> bool) {
+        let until = Instant::now() + NEVER;
+        while !done() {
+            assert!(Instant::now() < until, "never: {what}: {}", self.said.borrow());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn says(&self, words: &str, times: usize) {
+        self.until(words, || self.said(words) >= times).await;
+    }
+
+    /// Asks, without waiting for the answer.
+    fn send(&self, request: wire::Request) -> std_mpsc::Receiver<wire::Answer> {
+        let (answer, answers) = std_mpsc::channel();
+        self.ask.try_send(wire::Ask { request, answer }).unwrap();
+        answers
+    }
+
+    async fn asks(&self, request: wire::Request) -> wire::Answer {
+        let answers = self.send(request);
+        let mut got = None;
+        self.until("an answer", || {
+            got = answers.try_recv().ok();
+            got.is_some()
+        })
+        .await;
+        got.unwrap()
+    }
+}
+
+fn set(fan: u8, setting: Setting) -> wire::Request {
+    wire::Request::Set { fan, setting, edit: None }
+}
+
+fn fixed(rpm: f64) -> Setting {
+    Setting::Fixed(Rpm::new(rpm).unwrap())
+}
+
+const SENSORS: [&str; 7] = ["Tp0a", "Tp0b", "Tp0c", "Te05", "Te0H", "Tg0U", "Tg0V"];
+
+fn all_read(smc: &FakeSmc, celsius: f32) {
+    SENSORS.iter().for_each(|key| smc.set_flt(key, celsius));
 }
 
 fn setup(top: &Path) -> Setup {
@@ -89,6 +180,7 @@ fn setup(top: &Path) -> Setup {
         lease_dir: top.join("run"),
         owner,
         boot: Some("boot".into()),
+        settings: SettingsFile::below(top, owner),
         curves: Place::below(top, owner),
         lock_every: Duration::from_millis(20),
         retry_first: Duration::from_millis(20),
@@ -715,7 +807,8 @@ fn the_log_says_a_line_once_in_a_row_and_when() {
 /// As the daemon is set up on a Mac, but in the scratch folder.
 fn as_shipped(top: &Path) -> Setup {
     let test = setup(top);
-    Setup { lease_dir: test.lease_dir, owner: test.owner, curves: test.curves, ..Setup::system(test.boot) }
+    let Setup { lease_dir, owner, settings, curves, boot, .. } = test;
+    Setup { lease_dir, owner, settings, curves, ..Setup::system(boot) }
 }
 
 #[test]
@@ -1231,77 +1324,76 @@ fn an_anemo<T: Send + 'static>(s: &Scratch, with: impl FnOnce(aside::Held) -> T 
 }
 
 #[test]
-fn it_steps_aside_for_an_anemo_and_goes_on_with_the_curves_that_one_left() {
+fn it_steps_aside_for_an_anemo_and_goes_on_with_what_was_set_meanwhile() {
     let s = Scratch::following(&[0, 1]);
     let smc = Arc::new(FakeSmc::m3_pro());
-    let mut anemo = None;
-    let mut done = false;
-    let (code, log) = s.run(
+    let mut written = 0;
+    let (code, log) = s.scripted(
+        setup(&s.0),
+        false,
         || Ok(smc.clone()),
-        |log| {
-            if anemo.is_none() && log.matches("following its curve").count() == 2 {
-                let (smc, top) = (smc.clone(), s.0.to_path_buf());
-                anemo = Some(an_anemo(&s, move |held| {
-                    let setup = setup(&top);
-                    assert_eq!(modes(&smc), BACK, "handed back by the time it answers");
-                    let taken = Lease::take(&smc, &setup.lease_dir, setup.owner, setup.boot, |_| panic!("no mark"));
-                    let lease = taken.unwrap().lease;
-                    assert!(fs::read_to_string(top.join("run/status.toml")).unwrap().contains("state = \"aside\""));
-                    let written = smc.writes().len();
-                    thread::sleep(Duration::from_millis(300));
-                    assert_eq!(smc.writes().len(), written, "and nothing is written while it is aside");
-                    // Fan 0 is the Mac's from now on.
-                    let mut curves = Curves::default();
-                    curves.fan_mut(1).follow = true;
-                    setup.curves.write(&curves).unwrap();
-                    drop(lease);
-                    drop(held);
-                    written
-                }));
-            }
-            done |= anemo.as_ref().is_some_and(JoinHandle::is_finished);
-            done && log.matches("fan 1: following").count() == 2
+        async |remote| {
+            remote.says("following its curve", 2).await;
+            let (there, top) = (smc.clone(), s.0.to_path_buf());
+            let (go, may_go) = std_mpsc::channel();
+            let anemo = an_anemo(&s, move |held| {
+                let setup = setup(&top);
+                assert_eq!(modes(&there), BACK, "handed back by the time it answers");
+                let taken = Lease::take(&there, &setup.lease_dir, setup.owner, setup.boot, |_| panic!("no mark"));
+                let lease = taken.unwrap().lease;
+                assert!(fs::read_to_string(top.join("run/status.toml")).unwrap().contains("state = \"aside\""));
+                // What a 0.4 app leaves in its file is not taken over.
+                let mut curves = Curves::default();
+                curves.fan_mut(0).follow = true;
+                setup.curves.write(&curves).unwrap();
+                let written = there.writes().len();
+                may_go.recv().unwrap();
+                thread::sleep(Duration::from_millis(300));
+                assert_eq!(there.writes().len(), written, "and nothing is written while it is aside");
+                drop(lease);
+                drop(held);
+                written
+            });
+            remote.says("standing aside", 1).await;
+            // Fan 0 is the Mac's from now on.
+            assert_eq!(remote.asks(set(0, Setting::Mac)).await, Ok(2));
+            go.send(()).unwrap();
+            remote.until("it goes", || anemo.is_finished()).await;
+            written = anemo.join().unwrap();
+            remote.says("fan 1: following", 2).await;
         },
     );
-    let written = anemo.unwrap().join().unwrap();
     assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
     assert!(smc.writes()[written..].iter().all(|(key, _)| !key.starts_with("F0")), "taken off its curve: {log}");
-    assert!(log.contains("standing aside") && log.contains("it ended: going on"));
+    assert!(log.contains("it ended: going on"));
 }
 
 #[test]
-fn whatever_it_does_it_steps_aside_and_afterwards_reads_the_curves_anew() {
+fn whatever_it_does_it_steps_aside_and_afterwards_goes_by_what_was_set_meanwhile() {
     // Idle; waiting for another's lease; waiting to try again.
     for state in ["idle", "waits", "retries"] {
         let s = Scratch::new();
         let smc = Arc::new(FakeSmc::m3_pro());
-        let mut lease = None;
-        match state {
-            "idle" => {}
-            "waits" => lease = Some(s.acquire().unwrap()),
-            _ => {}
-        }
-        let broken = Arc::new(AtomicBool::new(state == "retries"));
+        let mut lease = (state == "waits").then(|| s.acquire().unwrap());
+        let broken = AtomicBool::new(state == "retries");
         let setup = Setup { retry_first: Duration::from_secs(600), ..setup(&s.0) };
-        let (mut anemo, mut lease) = (None, lease);
-        let (smc2, broken2) = (smc.clone(), broken.clone());
-        let open = move || if broken2.load(Ordering::SeqCst) { Err(SmcError::NoService) } else { Ok(smc2.clone()) };
-        let (code, log) = s.run_as(setup, false, open, |log| {
-            let there = ["\nidle\n", "waiting until it ends", "trying again"].iter().any(|words| log.contains(words));
-            if anemo.is_none() && there {
-                lease = None;
-                broken.store(false, Ordering::SeqCst);
-                let top = s.0.to_path_buf();
-                anemo = Some(an_anemo(&s, move |held| {
-                    let mut curves = Curves::default();
-                    curves.fan_mut(0).follow = true;
-                    self::setup(&top).curves.write(&curves).unwrap();
-                    drop(held);
-                }));
-            }
-            log.contains("fan 0: following")
+        let open = || if broken.load(Ordering::SeqCst) { Err(SmcError::NoService) } else { Ok(smc.clone()) };
+        let (code, log) = s.scripted(setup, false, open, async |remote| {
+            let there = ["\nidle\n", "waiting until it ends", "trying again"];
+            remote.until("it waits", || there.iter().any(|words| remote.said(words) > 0)).await;
+            lease = None;
+            broken.store(false, Ordering::SeqCst);
+            let (go, may_go) = std_mpsc::channel();
+            let anemo = an_anemo(&s, move |held| {
+                may_go.recv().unwrap();
+                drop(held);
+            });
+            remote.says("standing aside", 1).await;
+            assert_eq!(remote.asks(set(0, Setting::Custom)).await, Ok(1));
+            go.send(()).unwrap();
+            remote.says("fan 0: following", 1).await;
+            anemo.join().unwrap();
         });
-        anemo.unwrap().join().unwrap();
         assert_eq!((code, modes(&smc)), (0, BACK), "{state}: {log}");
     }
 }
@@ -1418,8 +1510,9 @@ fn a_second_daemon_ends_and_leaves_the_first_its_socket() {
                     let mut said = String::new();
                     let mut log = Log::new(|line| said.push_str(line));
                     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-                    let code =
-                        runtime.block_on(run(&setup(&top), || Ok(smc.clone()), &mut log, std::future::pending()));
+                    let (_ask, requests) = mpsc::channel(1);
+                    let never = std::future::pending();
+                    let code = runtime.block_on(run(&setup(&top), || Ok(smc.clone()), &mut log, requests, never));
                     drop(log);
                     (code, said)
                 }));
@@ -1489,4 +1582,376 @@ fn a_lock_held_a_moment_longer_is_not_that_of_an_anemo_that_lives() {
     });
     assert!(!none_left(&setup));
     child.join().unwrap();
+}
+
+/// Whether fan 0 is held at that speed.
+fn held_at(smc: &FakeSmc, rpm: f32) -> bool {
+    smc.u8_of("F0Md") == Some(1) && smc.flt_of("F0Tg") == Some(rpm)
+}
+
+#[test]
+fn a_request_wakes_it_from_its_rest_and_all_mac_brings_it_back_to_that() {
+    let s = Scratch::new();
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let (code, log) = s.scripted(
+        setup(&s.0),
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            remote.says("\nidle\n", 1).await;
+            for round in 1..=2 {
+                let revision = remote.asks(set(0, fixed(3000.0))).await.unwrap();
+                assert_eq!((s.written().fan(0).setting, s.written().revision()), (fixed(3000.0), revision));
+                remote.until("held", || held_at(&smc, 3000.0)).await;
+                remote.says("fan 0: held at its speed", round).await;
+                assert!(matches!(s.acquire(), Err(Refused::Busy)));
+                // One on its curve besides, without a new start.
+                remote.asks(set(1, Setting::Custom)).await.unwrap();
+                remote.says("fan 1: following its curve", round).await;
+                remote.asks(wire::Request::AllMac).await.unwrap();
+                remote.says("\nidle\n", round + 1).await;
+                assert_eq!(modes(&smc), BACK);
+                assert!(s.acquire().is_ok() && !s.run_dir("owned").exists(), "the lock is let go");
+                assert!(!s.written().fans().any(|(_, fan)| fan.setting != Setting::Mac));
+            }
+            // What changes nothing, or takes no fan, does not wake it.
+            remote.asks(wire::Request::AllMac).await.unwrap();
+            assert_eq!(remote.asks(set(2, Setting::Custom)).await, Err(wire::Refusal::NoSuchFan));
+            assert_eq!(remote.said("\nidle\n"), 3);
+        },
+    );
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+}
+
+#[test]
+fn a_fixed_speed_is_taken_again_after_a_restart_and_a_kill() {
+    let s = Scratch::new();
+    let smc = Arc::new(FakeSmc::m3_pro());
+    s.scripted(
+        setup(&s.0),
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            remote.asks(set(0, fixed(2500.0))).await.unwrap();
+            remote.until("held", || held_at(&smc, 2500.0)).await;
+        },
+    );
+    assert_eq!(modes(&smc), BACK);
+    let (code, _) = s.run(|| Ok(smc.clone()), |_| held_at(&smc, 2500.0));
+    assert_eq!((code, modes(&smc)), (0, BACK));
+    let smc = killed(&s);
+    let (code, log) = s.run(|| Ok(smc.clone()), |log| log.contains("fan 0: held") && held_at(&smc, 2500.0));
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+    assert!(log.contains("left its mark"));
+}
+
+#[test]
+fn a_fixed_speed_waits_for_a_temperature_and_is_kept_until_then() {
+    let s = Scratch::new();
+    let smc = Arc::new(FakeSmc::m3_pro());
+    all_read(&smc, -3.1);
+    let (code, log) = s.scripted(
+        setup(&s.0),
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            remote.asks(set(0, fixed(2500.0))).await.unwrap();
+            remote.says("no CPU temperature reads", 2).await;
+            assert!(smc.writes().is_empty());
+            assert_eq!(s.written().fan(0).setting, fixed(2500.0));
+            all_read(&smc, 60.0);
+            remote.until("held", || held_at(&smc, 2500.0)).await;
+            all_read(&smc, -3.1);
+            remote.says("with the Mac: no ", 1).await;
+            assert_eq!(modes(&smc), BACK);
+            // Asked for blind, it is not taken either.
+            remote.asks(set(1, fixed(2500.0))).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(modes(&smc), BACK);
+        },
+    );
+    assert_eq!((code, s.written().fan(0).setting), (0, fixed(2500.0)), "{log}");
+}
+
+#[test]
+fn what_cannot_be_written_leaves_the_fans_as_they_are_and_says_so() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let s = Scratch::new();
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let dir = setup(&s.0).settings.path().parent().unwrap().to_path_buf();
+    let may_write = |may: bool| fs::set_permissions(&dir, fs::Permissions::from_mode(if may { 0o755 } else { 0o555 }));
+    let (code, log) = s.scripted(
+        setup(&s.0),
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            let revision = remote.asks(set(0, fixed(2500.0))).await;
+            remote.until("held", || held_at(&smc, 2500.0)).await;
+            may_write(false).unwrap();
+            for request in [set(0, Setting::Custom), set(1, Setting::Custom), wire::Request::AllMac] {
+                assert_eq!(remote.asks(request).await, Err(wire::Refusal::NotSaved));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(held_at(&smc, 2500.0) && smc.u8_of("F1Md") == Some(0));
+            may_write(true).unwrap();
+            assert_eq!(remote.asks(set(0, fixed(2500.0))).await, revision, "nothing was changed");
+            remote.asks(wire::Request::AllMac).await.unwrap();
+            remote.until("back", || modes(&smc) == BACK).await;
+        },
+    );
+    assert_eq!(code, 0, "{log}");
+    assert!(log.contains("the settings stay as they were"), "{log}");
+}
+
+#[test]
+fn a_dragged_speed_is_followed_at_once_and_written_once_it_rests() {
+    let s = Scratch::new();
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let targets = || smc.writes().iter().filter(|(key, _)| key == "F0Tg").count();
+    let (code, _) = s.scripted(
+        setup(&s.0),
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            remote.asks(set(0, fixed(2000.0))).await.unwrap();
+            remote.until("held", || held_at(&smc, 2000.0)).await;
+            let before = targets();
+            let began = Instant::now();
+            let mut last = Ok(0);
+            for rpm in 1..=60 {
+                last = remote.asks(set(0, fixed(2000.0 + 10.0 * f64::from(rpm)))).await;
+            }
+            assert_eq!(s.written().fan(0).setting, fixed(2000.0), "not written while it moves");
+            remote.until("the last one", || held_at(&smc, 2600.0)).await;
+            let most = 2 + began.elapsed().as_millis() / DRAG_EVERY.as_millis();
+            assert!((targets() - before) as u128 <= most, "{} of 60", targets() - before);
+            remote.until("written", || s.written().fan(0).setting == fixed(2600.0)).await;
+            assert_eq!(Ok(s.written().revision()), last);
+            // Told to end before it rests, it is written all the same.
+            remote.asks(set(0, fixed(3000.0))).await.unwrap();
+        },
+    );
+    assert_eq!((code, s.written().fan(0).setting), (0, fixed(3000.0)));
+}
+
+#[test]
+fn what_is_written_at_once_is_so_only_so_often() {
+    let s = Scratch::new();
+    let smc = Arc::new(FakeSmc::m3_pro());
+    s.scripted(
+        setup(&s.0),
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            remote.asks(set(0, fixed(2000.0))).await.unwrap();
+            let began = Instant::now();
+            for _ in 0..3 {
+                remote.asks(set(0, Setting::Custom)).await.unwrap();
+                remote.asks(set(0, fixed(2000.0))).await.unwrap();
+            }
+            assert!(began.elapsed() >= Duration::from_millis(1100), "{:?}", began.elapsed());
+            assert_eq!(remote.said("too often"), 0, "a fan that is held is not taken anew");
+        },
+    );
+}
+
+#[test]
+fn fans_taken_too_often_are_the_macs_for_a_while_and_then_run_as_they_are_set() {
+    let s = Scratch::new();
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let takes = || smc.writes().iter().filter(|(key, value)| key == "F0Md" && value == &[1]).count();
+    let (code, log) = s.scripted(
+        setup(&s.0),
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            for _ in 0..keep::MAX_TAKES {
+                remote.asks(set(0, fixed(2500.0))).await.unwrap();
+                remote.until("held", || smc.u8_of("F0Md") == Some(1)).await;
+                remote.asks(set(0, Setting::Mac)).await.unwrap();
+                remote.until("back", || smc.u8_of("F0Md") == Some(0)).await;
+            }
+            let before = takes();
+            let began = tokio::time::Instant::now();
+            remote.asks(set(0, fixed(2500.0))).await.unwrap();
+            remote.says("taken too often", 1).await;
+            // Asked for on and on, it stays so, and what is set is kept.
+            for rpm in [2600.0, 2700.0] {
+                remote.asks(set(0, Setting::Mac)).await.unwrap();
+                remote.asks(set(0, fixed(rpm))).await.unwrap();
+            }
+            assert_eq!((takes(), modes(&smc)), (before, BACK));
+            // From here on the clock skips.
+            tokio::time::pause();
+            remote.until("held again", || held_at(&smc, 2700.0)).await;
+            assert!(began.elapsed() >= keep::TAKES_WITHIN, "{:?}", began.elapsed());
+        },
+    );
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+}
+
+#[test]
+fn a_fan_held_while_another_is_taken_too_often_goes_back_too() {
+    let s = Scratch::following(&[1]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let (code, log) = s.scripted(
+        setup(&s.0),
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            remote.says("fan 1: following", 1).await;
+            for _ in 0..=keep::MAX_TAKES {
+                remote.asks(set(0, fixed(2500.0))).await.unwrap();
+                remote.asks(set(0, Setting::Mac)).await.unwrap();
+            }
+            remote.says("\nidle\n", 1).await;
+            assert_eq!(modes(&smc), BACK);
+            assert_eq!(s.written().fan(1).setting, Setting::Custom);
+        },
+    );
+    assert_eq!(code, 0, "{log}");
+}
+
+#[test]
+fn one_that_ended_badly_too_often_takes_no_fixed_fan_either_not_even_when_asked() {
+    let s = Scratch::new();
+    let smc = Arc::new(FakeSmc::m3_pro());
+    s.scripted(
+        setup(&s.0),
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            remote.asks(set(0, fixed(2500.0))).await.unwrap();
+            remote.until("held", || held_at(&smc, 2500.0)).await;
+        },
+    );
+    let written = smc.writes().len();
+    fs::write(s.run_dir("starts"), format!("{}\n", unix_now() - 5).repeat(MAX_CRASHES)).unwrap();
+    let (_, log) = s.scripted(
+        setup(&s.0),
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            remote.says("\nidle\n", 1).await;
+            remote.asks(set(1, fixed(3000.0))).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        },
+    );
+    assert!(log.contains("ended badly too often"), "{log}");
+    assert_eq!((smc.writes().len(), s.written().fan(1).setting), (written, fixed(3000.0)));
+}
+
+#[test]
+fn a_fan_kept_at_its_maximum_stays_there_when_it_is_let_go_and_asked_for_again() {
+    let s = Scratch::new();
+    let smc = Arc::new(FakeSmc::m3_pro());
+    all_read(&smc, 60.0);
+    // The clock of the controller is the real one: what is noted is what counts.
+    fs::create_dir(s.0.join("run")).unwrap();
+    let status = |kept_at_max, fixed| ControlStatus { kept_at_max, fixed, ..ControlStatus::default() };
+    let mut log = Log::new(|_| {});
+    let mut files = Files::new(&s.0.join("run"));
+    files.keep_at_max(&status(true, vec![(0, 1400.0)]), &mut log);
+    files.keep_at_max(&status(false, vec![]), &mut log);
+    assert!(files.at_max && Files::new(&s.0.join("run")).at_max, "while no such fan is held nothing is known");
+    let (code, log) = s.scripted(
+        setup(&s.0),
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            for _ in 0..2 {
+                remote.asks(set(0, fixed(1400.0))).await.unwrap();
+                remote.until("at its maximum", || held_at(&smc, 5349.0)).await;
+                remote.asks(wire::Request::AllMac).await.unwrap();
+                remote.until("back", || modes(&smc) == BACK).await;
+            }
+        },
+    );
+    assert_eq!(code, 0, "{log}");
+    assert!(!smc.writes().contains(&("F0Tg".into(), 1400f32.to_le_bytes().to_vec())), "never slow: {log}");
+    assert!(s.run_dir("at-max").exists(), "the next daemon goes on so");
+    files.keep_at_max(&status(false, vec![(0, 1400.0)]), &mut Log::new(|_| {}));
+    assert!(!files.at_max && !s.run_dir("at-max").exists());
+}
+
+#[test]
+fn a_fan_that_does_not_go_back_when_all_are_to_is_tried_on() {
+    let s = Scratch::new();
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let (code, log) = s.scripted(
+        setup(&s.0),
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            remote.asks(set(0, fixed(1400.0))).await.unwrap();
+            remote.until("held", || held_at(&smc, 1400.0)).await;
+            smc.refuse("F0Md", 0x86);
+            remote.asks(wire::Request::AllMac).await.unwrap();
+            remote.says("fan 0: did not go back", 1).await;
+            assert!(held_at(&smc, 5349.0), "fast meanwhile");
+            assert_eq!(remote.said("\nidle\n"), 0);
+            smc.allow("F0Md");
+            remote.says("\nidle\n", 1).await;
+            assert_eq!(modes(&smc), BACK);
+        },
+    );
+    assert_eq!(code, 0, "{log}");
+}
+
+#[test]
+fn settings_that_cannot_be_read_leave_every_fan_to_the_mac_and_are_kept_aside() {
+    let s = Scratch::following(&[0]);
+    let path = setup(&s.0).settings.path();
+    fs::write(&path, "broken [").unwrap();
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let (code, log) = s.scripted(
+        setup(&s.0),
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            remote.says("\nidle\n", 1).await;
+            assert!(smc.writes().is_empty());
+            assert_eq!(fs::read_to_string(&path).unwrap(), "broken [");
+            remote.asks(set(1, fixed(2000.0))).await.unwrap();
+            remote.says("fan 1: held", 1).await;
+        },
+    );
+    assert_eq!(code, 0, "{log}");
+    assert!(log.contains("the settings are not used"), "{log}");
+    assert_eq!(s.written().fan(1).setting, fixed(2000.0));
+    assert_eq!(fs::read_to_string(path.with_extension("toml.unreadable")).unwrap(), "broken [");
+}
+
+#[test]
+fn the_curves_of_an_older_anemo_are_moved_over_once() {
+    let (s, smc) = one_followed(Preset::Quiet);
+    s.run(|| Ok(smc.clone()), |log| log.contains(ALONG));
+    let written = s.written();
+    assert_eq!((written.fan(0).setting, written.fan(1).setting), (Setting::Custom, Setting::Mac));
+    assert_eq!(written.fan(1).curve, Preset::Quiet.curve());
+    // From now on the settings are what counts.
+    setup(&s.0).curves.write(&Curves::default()).unwrap();
+    let (_, log) = s.run(|| Ok(smc.clone()), |log| log.contains(ALONG));
+    assert!(!log.contains("are now in") && s.written() == written, "{log}");
+}
+
+#[test]
+fn when_one_fan_takes_anothers_place_the_fans_stay_unlocked() {
+    let (s, smc) = one_followed(Preset::Balanced);
+    let (code, log) = s.scripted(
+        setup(&s.0),
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            remote.says(ALONG, 1).await;
+            let mut curves = Curves::default();
+            curves.fan_mut(0).follow = false;
+            curves.fan_mut(1).follow = true;
+            remote.asks(wire::Request::Import(curves)).await.unwrap();
+            remote.says("fan 0: following its curve, along with fan 1", 1).await;
+            let relocked = smc.writes().iter().filter(|(key, value)| key == "Ftst" && value == &[0]).count();
+            assert_eq!((relocked, modes(&smc)), (0, [Some(1); 3]));
+        },
+    );
+    assert_eq!((code, modes(&smc)), (0, LOCKED), "{log}");
 }
