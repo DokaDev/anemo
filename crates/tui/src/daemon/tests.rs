@@ -2696,3 +2696,66 @@ fn as_the_user_becomes_known_no_window_is_cut_off_and_no_request_is_lost() {
     );
     assert_eq!(code, 0, "{log}");
 }
+
+#[test]
+fn when_another_user_may_the_windows_of_the_one_before_are_closed() {
+    let s = Scratch::following(&[0]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let owner = setup(&s.0).owner;
+    let may = Arc::new(Mutex::new(owner));
+    let theirs = may.clone();
+    let user = Arc::new(move || Some(*theirs.lock().unwrap()));
+    let setup = Setup { user, user_every: Duration::from_millis(100), ..setup(&s.0) };
+    let (code, log) = s.scripted(
+        setup,
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            let window = Window::open(&s);
+            remote.until("connected", || window.state().is_some()).await;
+            *may.lock().unwrap() = owner + 1;
+            remote.until("closed", || window.told.lock().unwrap().2 == 1).await;
+            assert_eq!(smc.u8_of("F0Md"), Some(1), "no fan depends on it");
+        },
+    );
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+}
+
+#[test]
+fn a_fan_that_waits_does_so_in_a_new_session_too_and_is_taken_when_its_time_is_over() {
+    let s = Scratch::following(&[1]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let (code, log) = s.scripted(
+        setup(&s.0),
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            remote.says("fan 1: following", 1).await;
+            for _ in 0..keep::MAX_TAKES {
+                remote.asks(set(0, fixed(2500.0))).await.unwrap();
+                remote.asks(set(0, Setting::Mac)).await.unwrap();
+            }
+            let waits_from = tokio::time::Instant::now();
+            assert_eq!(remote.asks(set(0, fixed(2500.0))).await, Err(wire::Refusal::NotYet));
+            // An older anemo with a screen comes and goes, and three seconds of the time are left then.
+            let (go, may_go) = std_mpsc::channel();
+            let anemo = an_anemo(&s, move |held| {
+                may_go.recv().unwrap();
+                drop(held);
+            });
+            remote.says("standing aside", 1).await;
+            tokio::time::pause();
+            let left = Duration::from_secs(3);
+            tokio::time::advance(keep::TAKES_WITHIN - waits_from.elapsed() - left).await;
+            tokio::time::resume();
+            let began = Instant::now();
+            go.send(()).unwrap();
+            remote.says("fan 1: following", 2).await;
+            remote.until("held", || held_at(&smc, 2500.0)).await;
+            let took = began.elapsed();
+            assert!(took > left / 2 && took < left * 3, "{took:?}");
+            anemo.join().unwrap();
+        },
+    );
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+}
