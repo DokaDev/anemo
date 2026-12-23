@@ -581,3 +581,20 @@ fn what_would_need_root_is_not_done() {
     }
     assert_eq!(folder.read("smc.log"), "");
 }
+
+#[test]
+fn a_window_without_a_daemon_never_comes_to_sudo() {
+    let folder = Folder::new("none");
+    // Its input is a terminal, in which the real one offers the install.
+    let mut window = Demo::window(&folder, &[]);
+    // It says how to come by a daemon once it takes it that there is none.
+    window.shows("daemon install");
+    // An offer would take the next key for its answer, and the page would stay.
+    window.press("x2");
+    window.shows("Sensors · 243");
+    window.press("1xy2");
+    window.shows("Sensors · 243");
+    let bytes = String::from_utf8_lossy(&window.bytes.lock().unwrap_or_else(PoisonError::into_inner)).into_owned();
+    assert!(!bytes.contains("\x1b[?1049l"), "it left the screen, as for sudo");
+    assert_eq!(folder.log_of(&window.pid()), Vec::<String>::new());
+}
