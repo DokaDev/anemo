@@ -874,12 +874,20 @@ fn an_edit_never_takes_a_fan_that_another_window_gave_back() {
         let ask = daemon.asked();
         daemon.change(0, Setting::Mac, curve.clone());
         daemon.answer(ask);
-        while pane.app.remote.as_ref().unwrap().wishes() {
+        // Neither side is waited for alone: a request that comes late would be told "busy" meanwhile.
+        for _ in 0..500 {
             if let Some(ask) = daemon.asked_within(Duration::from_millis(20)) {
                 daemon.answer(ask);
             }
-            pane.hears();
+            while let Ok(news) = pane.news.try_recv() {
+                pane.app.on_news(news, Instant::now());
+                pane.window.send(&mut pane.app);
+            }
+            if !pane.app.remote.as_ref().unwrap().wishes() {
+                break;
+            }
         }
+        assert!(!pane.app.remote.as_ref().unwrap().wishes(), "not everything was answered");
         let fan = daemon.settings.fan(0);
         assert_eq!((fan.setting, fan.curve), (Setting::Mac, curve.unwrap_or(mine)));
     }
