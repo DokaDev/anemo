@@ -86,8 +86,9 @@ impl Folder {
     #[track_caller]
     fn daemon(&self) -> Daemon {
         let mut command = Command::new(ANEMO);
-        command.args(["daemon", "run"]).env("ANEMO_DEMO_DIR", &self.0);
-        let daemon = Daemon(command.stdin(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+        // Its input closes with this process, however that ends, and it goes too.
+        command.args(["daemon", "run"]).env("ANEMO_DEMO_DIR", &self.0).env("ANEMO_DEMO_TIED", "1");
+        let daemon = Daemon(command.stdin(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap());
         let socket = self.0.join("lease/anemo.sock");
         wait_for("daemon", || UnixStream::connect(&socket).is_ok(), String::new);
         daemon
@@ -562,11 +563,27 @@ fn a_mac_of_its_own_goes_with_the_window_however_that_ends() {
     command.env_remove("ANEMO_DEMO_DIR");
     let mut window = Demo::open(command, (40, 140));
     window.shows("x max");
-    let its = folder.0.join(format!("anemo-demo-{}", window.pid()));
-    assert!(its.join("lease/anemo.sock").exists());
+    let its = fs::read_dir(&folder.0).unwrap().next().unwrap().unwrap().path();
+    assert!(its.join("lease/anemo.sock").exists(), "{}", its.display());
     send("-KILL", &window.pid());
     wait_for("end of the window", || matches!(window.child.try_wait(), Ok(Some(_))), String::new);
     wait_for("end of its Mac", || !its.exists(), String::new);
+}
+
+#[test]
+fn a_daemon_goes_with_who_started_it_and_leaves_a_folder_it_was_given() {
+    let folder = Folder::new("given");
+    fs::write(folder.0.join("mine"), "").unwrap();
+    let mut daemon = folder.daemon();
+    drop(daemon.0.stdin.take());
+    let mut status = None;
+    let ended = || {
+        status = daemon.0.try_wait().unwrap();
+        status.is_some()
+    };
+    wait_for("end of the daemon", ended, String::new);
+    assert!(status.is_some_and(|status| status.success()), "{status:?}");
+    assert!(folder.0.join("mine").exists(), "the folder was taken away");
 }
 
 #[test]

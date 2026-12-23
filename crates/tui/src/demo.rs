@@ -6,7 +6,7 @@
 //!
 //! That folder is the Mac. `ANEMO_DEMO_DIR` names it, and it stays: `anemo daemon run` is its
 //! daemon, which launchd would start on a real one, and every `anemo` a window on it. Without that
-//! name a window makes a temporary one, with a daemon, and both go with the window.
+//! name a window has a daemon that makes a temporary one, and both go with the window.
 //! `ANEMO_DEMO_SUDO=1` has it hold the fans itself, as `sudo anemo` does without a daemon.
 
 mod sim;
@@ -14,7 +14,7 @@ mod sim;
 mod tests;
 
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -41,9 +41,9 @@ use crate::{Mac, on_screen, say};
 const DIR: &str = "ANEMO_DEMO_DIR";
 /// Set, it holds the fans itself.
 const SUDO: &str = "ANEMO_DEMO_SUDO";
-/// Set for the daemon of a window with a temporary folder: it goes when its input closes, as that
-/// does however the window ends, and the folder with it.
-const TEMPORARY: &str = "ANEMO_DEMO_TEMPORARY";
+/// Set, a daemon ends when its input closes, as that does however whoever started it ends. Without
+/// a folder it makes one then, says which, and takes it away in the end: only what it made itself.
+const TIED: &str = "ANEMO_DEMO_TIED";
 /// Where in that folder the lease and the socket are.
 const LEASE: &str = "lease";
 /// Where the header says which Mac this is.
@@ -75,6 +75,19 @@ pub fn main() -> ExitCode {
     }
 }
 
+/// The folder that is named, which stays.
+fn given() -> Option<PathBuf> {
+    std::env::var_os(DIR).filter(|dir| !dir.is_empty()).map(PathBuf::from)
+}
+
+/// Makes a folder that was not there before, so that whoever made it may take it away.
+fn make_temporary() -> io::Result<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("anemo-demo-{}", std::process::id()));
+    let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", dir.display()));
+    fs::create_dir(&dir).map_err(named)?;
+    Ok(dir)
+}
+
 /// The folder of a Mac, made when it is missing, and whose it is.
 fn folder(dir: &Path) -> io::Result<u32> {
     // What the daemon keeps is in a folder in this one, and it makes only the last.
@@ -94,9 +107,20 @@ fn unusable(dir: &Path, e: impl std::fmt::Display) -> ExitCode {
 
 /// The real daemon, with nothing of the real Mac.
 fn run_daemon() -> ExitCode {
-    let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) else {
-        say(format!("{DIR} says which simulated Mac the daemon is for: any folder"));
-        return ExitCode::from(2);
+    let tied = std::env::var_os(TIED).is_some();
+    let (dir, made) = match given() {
+        Some(dir) => (dir, None),
+        None if tied => match make_temporary() {
+            Ok(dir) => (dir.clone(), Some(dir)),
+            Err(e) => {
+                say(e);
+                return ExitCode::FAILURE;
+            }
+        },
+        None => {
+            say(format!("{DIR} says which simulated Mac the daemon is for: any folder"));
+            return ExitCode::from(2);
+        }
     };
     let owner = match folder(&dir) {
         Ok(owner) => owner,
@@ -104,8 +128,10 @@ fn run_daemon() -> ExitCode {
     };
     // Its output is a log, not a screen to put right.
     let _ = std::panic::take_hook();
-    let temporary = std::env::var_os(TEMPORARY).map(|_| dir.clone());
-    if temporary.is_some() {
+    if let Some(dir) = &made {
+        let _ = writeln!(io::stdout(), "{}", dir.display());
+    }
+    if tied {
         std::thread::spawn(|| {
             let _ = io::copy(&mut io::stdin(), &mut io::sink());
             // It ends as it does when launchd says so.
@@ -132,17 +158,25 @@ fn run_daemon() -> ExitCode {
         }
     };
     // Only now that nothing is written there any more.
-    if let Some(dir) = temporary {
+    if let Some(dir) = made {
         let _ = fs::remove_dir_all(dir);
     }
     code
 }
 
-/// Starts the daemon of a temporary folder.
-fn start_daemon(dir: &Path) -> io::Result<Child> {
-    let mut daemon = Command::new(std::env::current_exe()?);
-    daemon.args(["daemon", "run"]).env(DIR, dir).env(TEMPORARY, "1");
-    daemon.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+/// Starts a daemon that goes with this process, and gives the folder it made.
+fn start_daemon() -> io::Result<(PathBuf, Child)> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command.args(["daemon", "run"]).env_remove(DIR).env(TIED, "1");
+    let mut daemon = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut dir = String::new();
+    if let Some(said) = daemon.stdout.take() {
+        io::BufReader::new(said).read_line(&mut dir)?;
+    }
+    match dir.trim_end() {
+        "" => Err(io::Error::other("its daemon did not start")),
+        dir => Ok((dir.into(), daemon)),
+    }
 }
 
 fn window(opts: cli::Opts) -> ExitCode {
@@ -150,16 +184,20 @@ fn window(opts: cli::Opts) -> ExitCode {
         say("it draws a full-screen view, and its output is not a terminal");
         return ExitCode::from(2);
     }
-    let given = std::env::var_os(DIR).map(PathBuf::from);
     let itself = std::env::var_os(SUDO).is_some();
-    let temporary = given.is_none();
-    let dir = given.unwrap_or_else(|| std::env::temp_dir().join(format!("anemo-demo-{}", std::process::id())));
-    let opened = folder(&dir).and_then(|owner| {
-        let smc = open(&dir)?;
-        let daemon = if temporary && !itself { Some(start_daemon(&dir)?) } else { None };
-        Ok((owner, smc, daemon))
-    });
-    let (owner, smc, daemon) = match opened {
+    let its = match given() {
+        Some(dir) => Ok((dir, None, false)),
+        None if itself => make_temporary().map(|dir| (dir, None, true)),
+        None => start_daemon().map(|(dir, daemon)| (dir, Some(daemon), false)),
+    };
+    let (dir, daemon, made) = match its {
+        Ok(its) => its,
+        Err(e) => {
+            say(format!("the demo has no Mac: {e}"));
+            return ExitCode::FAILURE;
+        }
+    };
+    let (owner, smc) = match folder(&dir).and_then(|owner| Ok((owner, open(&dir)?))) {
         Ok(opened) => opened,
         Err(e) => return unusable(&dir, e),
     };
@@ -192,7 +230,7 @@ fn window(opts: cli::Opts) -> ExitCode {
             // Its input closes, and it takes the folder with it.
             let _ = daemon.wait();
         }
-        None if temporary => _ = fs::remove_dir_all(&dir),
+        None if made => _ = fs::remove_dir_all(&dir),
         None => {}
     }
     code
