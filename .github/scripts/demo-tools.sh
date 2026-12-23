@@ -3,7 +3,8 @@
 # VHS, the ffmpeg it drives and JetBrainsMono Nerd Font, each pinned to a version and to the
 # SHA-256 of the file (from the GitHub release's asset digest); a download that does not match
 # fails here. ttyd, which VHS also drives, publishes no macOS binary: it comes from Homebrew,
-# which checks its own bottles, and its version is checked. VHS records with the runner's Chrome.
+# which checks its own bottles, and its version is checked. So does tmux, which shows two windows at
+# once in one tape. VHS records with the runner's Chrome.
 # CI tools only, never dependencies of anemo.
 # To bump one: change its version and its digest together.
 set -euo pipefail
@@ -52,7 +53,7 @@ mkdir -p "$work/font" "$HOME/Library/Fonts"
 tar -xJf "$work/JetBrainsMono.tar.xz" -C "$work/font"
 cp "$work"/font/JetBrainsMonoNerdFont-*.ttf "$HOME/Library/Fonts/"
 
-HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ttyd
+HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ttyd tmux
 got=$(ttyd --version)
 if [[ $got != "ttyd version $ttyd_version"* ]]; then
   echo "Homebrew has another ttyd than $ttyd_version: $got" >&2
