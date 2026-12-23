@@ -69,7 +69,7 @@ pub enum Request {
     Set { fan: u8, setting: Setting, edit: Option<Edit> },
     /// Leave every fan to the Mac. The curves are kept.
     AllMac,
-    /// Take these curves in place of every setting (`Settings::with_curves`).
+    /// Take these curves, and follow those that are to be (`Settings::with_curves`).
     Import(Curves),
 }
 
