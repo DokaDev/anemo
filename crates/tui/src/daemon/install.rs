@@ -30,6 +30,7 @@ use anemo_core::smc::{SmcError, SmcIo};
 use super::aside::{self, Asked};
 use super::{CRASHED, Status, logfile, remote};
 use crate::config::{self, Curves};
+use crate::format;
 use crate::lease::{self, Lease, Refused};
 use crate::settings::{MAX_FANS, Setting, Settings, SettingsFile};
 use crate::system_curves::{self, Place};
@@ -211,6 +212,11 @@ fn found(success: bool, stderr: &str) -> Option<bool> {
     if success { Some(true) } else { stderr.to_lowercase().contains("could not find service").then_some(false) }
 }
 
+/// Whether a daemon of this version goes by the curves alone: it knows no settings, and no windows.
+fn is_0_4(version: &str) -> bool {
+    version.starts_with("0.4.")
+}
+
 /// A version, when it looks like one.
 fn plain(version: &str) -> Option<String> {
     let version = version.trim();
@@ -339,7 +345,7 @@ pub fn install(
     // A fan there cannot be is left out: a file of too many could not be written.
     let own = &Curves { fans: own.fans.clone().into_iter().filter(|(fan, _)| *fan < MAX_FANS).collect() };
     let before = places.installed();
-    let followed = before.as_ref().and_then(Option::as_ref).is_some_and(|version| !version.starts_with("0.4."));
+    let followed = before.as_ref().and_then(Option::as_ref).is_some_and(|version| !is_0_4(version));
     if followed {
         places.settings.read().map_err(|why| format!("{why}: remove it, and install again"))?;
     }
@@ -437,7 +443,14 @@ pub fn install(
     if !fixed.is_empty() {
         say(format!("it goes on holding {}", fixed.join(", ")));
     }
-    say("anemo opens as before, and has the daemon step aside for as long; one of 0.3 only reads then. Quit any older than 0.3: it can take a fan the daemon does not hold".into());
+    let whom = match &account {
+        Some((user, _)) => format!("for user {user} without a password"),
+        None => "with sudo only".into(),
+    };
+    say(format!(
+        "anemo now changes the fans through the daemon, {whom}. They go on as they are set with no window open, a Fixed speed too"
+    ));
+    say("quit any anemo older than 0.3 that is still open: it does not know of the daemon".into());
     Ok(())
 }
 
@@ -653,7 +666,9 @@ pub fn apply(places: &Places, own: &Curves, within: Duration, say: &mut dyn FnMu
 pub fn status(places: &Places, launchd: &impl Launchd, version: &str, told: Option<Status>) -> (Vec<String>, bool) {
     let mut words = Vec::new();
     let runs = told.is_some() || launchd.has_it() == Some(true);
-    match places.installed() {
+    let installed = places.installed();
+    let old = installed.as_ref().and_then(Option::as_ref).is_some_and(|version| is_0_4(version));
+    match installed {
         None if runs => words.push("not installed, but one runs".into()),
         None => return (vec![format!("not installed: {INSTALL}")], false),
         Some(installed) => {
@@ -667,26 +682,26 @@ pub fn status(places: &Places, launchd: &impl Launchd, version: &str, told: Opti
             }
         }
     }
-    match told {
+    match &told {
         Some(told) => {
             words.push(format!(
-                "runs, pid {}: {}",
+                "runs, pid {}{}",
                 told.pid,
                 match told.state.as_str() {
-                    "running" => "following curves",
-                    "aside" => "standing aside for an anemo with a screen",
-                    "idle" => "no curve to follow",
-                    CRASHED => "it ended badly too often lately, and follows no curve until it is started anew",
-                    _ => "doing something this anemo does not know",
+                    "running" => "",
+                    "aside" => ": standing aside for an anemo with a screen",
+                    "idle" => ": it holds no fan",
+                    CRASHED =>
+                        ": it ended badly too often lately, and leaves the fans to the Mac until it is started anew",
+                    _ => ": doing something this anemo does not know",
                 }
             ));
             if told.state == CRASHED {
                 words.push(format!("why is in {}; to start it anew: {INSTALL}", places.log.display()));
             }
             if told.hot {
-                words.push("a sensor is too hot: the fans it follows are at their maximum".into());
+                words.push("a sensor is too hot: the fans it holds are at their maximum".into());
             }
-            words.extend(told.fans.iter().map(|(fan, how)| format!("fan {fan}: {how}")));
         }
         None => words.push(match launchd.has_it() {
             Some(true) => {
@@ -701,11 +716,68 @@ pub fn status(places: &Places, launchd: &impl Launchd, version: &str, told: Opti
     {
         words.push(format!("not safe: {why}"));
     }
-    match places.curves.read() {
-        Ok(Some(curves)) if follows(&curves).is_empty() => words.push("its curves: none is followed".into()),
-        Ok(Some(curves)) => words.push(format!("its curves: followed by fan {}", follows(&curves))),
-        Ok(None) => words.push("it has no curves".into()),
-        Err(why) => words.push(format!("its curves are not used: {why}")),
+    if old {
+        words.extend(told.iter().flat_map(|told| &told.fans).map(|(fan, how)| format!("fan {fan}: {how}")));
+        words.push(match places.curves.read() {
+            Ok(Some(curves)) if follows(&curves).is_empty() => "its curves: none is followed".into(),
+            Ok(Some(curves)) => format!("its curves: followed by fan {}", follows(&curves)),
+            Ok(None) => "it has no curves".into(),
+            Err(why) => format!("its curves are not used: {why}"),
+        });
+        return (words, runs);
     }
+    let settings = match places.settings.read() {
+        Ok(settings) => settings.unwrap_or_default(),
+        Err(why) => {
+            words.push(format!("its settings are not used, and every fan is left to the Mac: {why}"));
+            Settings::default()
+        }
+    };
+    words.extend(fans(&settings, told.as_ref(), &places.log));
+    words.push(match places.user(launchd) {
+        Some(user) => format!("user {user} may control the fans without a password, and root"),
+        None => "only root may control the fans".into(),
+    });
     (words, runs)
+}
+
+/// How each fan is set, and what the daemon says that it does now, in words.
+fn fans(settings: &Settings, told: Option<&Status>, log: &Path) -> Vec<String> {
+    let its = |fan: u8| told.and_then(|told| told.fans.get(&fan.to_string())).map(String::as_str);
+    let idle = told.is_some_and(|told| told.state == "idle");
+    let mut words = Vec::new();
+    let mut left = false;
+    for fan in 0..MAX_FANS {
+        let state = settings.fan(fan);
+        if state.setting == Setting::Mac && its(fan).is_none() && settings.fans().all(|(set, _)| set != fan) {
+            continue;
+        }
+        let set = match state.setting {
+            Setting::Mac => "Mac".into(),
+            Setting::Fixed(rpm) => {
+                let since = state.since.map(|then| format!(", since {}", super::utc(then))).unwrap_or_default();
+                format!("Fixed at {} rpm{since}", format::rpm(rpm.get()))
+            }
+            Setting::Custom => "its own curve".into(),
+        };
+        let now = match its(fan) {
+            // Its speed and since when are said already.
+            Some(how) if how.starts_with("held at its speed") => "; held at its speed".into(),
+            Some("with the Mac") if state.setting == Setting::Mac => String::new(),
+            Some(how) => format!("; now {how}"),
+            None if idle && state.setting != Setting::Mac => {
+                left = true;
+                "; now with the Mac".into()
+            }
+            None => String::new(),
+        };
+        words.push(format!("fan {fan}: set to {set}{now}"));
+    }
+    if words.is_empty() {
+        words.push("every fan is set to Mac".into());
+    }
+    if left {
+        words.push(format!("why a fan is with the Mac now is in {}", log.display()));
+    }
+    words
 }
