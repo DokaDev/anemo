@@ -53,6 +53,7 @@ use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
 use anemo_core::control::{Controller, Request};
+use anemo_core::fan::FanMode;
 use anemo_core::sample::{Sampler, Snapshot, fan_count};
 use anemo_core::smc::{AppleSmc, SmcError, SmcIo};
 use anemo_core::system::{self, Machine};
@@ -66,11 +67,13 @@ use ratatui::{DefaultTerminal, Terminal};
 use tokio::sync::mpsc;
 use tokio::time::{self, MissedTickBehavior};
 
+use crate::app::remote::refused_words;
 use crate::app::{App, Other, ReadOnly};
 use crate::cli::{Daemon, Parsed};
 use crate::daemon::aside::{self, Link};
-use crate::daemon::install::{self, Launchctl, Places};
-use crate::daemon::remote::client::{Client, News};
+use crate::daemon::install::{self, Launchctl, Launchd, Places};
+use crate::daemon::remote::client::{self, Apart, Client, News};
+use crate::daemon::remote::wire::{self, Answer, Refusal};
 use crate::device::{Command, Device, Message};
 use crate::edits::{CurveFiles, Edits, saved_curves};
 use crate::elevate::{Screen, Step, Want};
@@ -91,6 +94,13 @@ const FIRST_AGAIN: Duration = Duration::from_millis(250);
 const OTHER_ANEMO_EVERY: Duration = Duration::from_secs(30);
 /// How often it reads what the daemon says meanwhile, when it is that.
 const DAEMON_EVERY: Duration = Duration::from_secs(3);
+/// How long a command tries to get through to the daemon: one that is being started, or has many
+/// windows, does not answer at once. And how long it waits for each answer.
+const REACH_WITHIN: Duration = Duration::from_secs(6);
+const REACH_AGAIN: Duration = Duration::from_millis(250);
+const ANSWER_WITHIN: Duration = Duration::from_secs(10);
+/// How long the daemon may take to have every fan back: longer than two that refuse take it.
+const BACK_WITHIN: Duration = Duration::from_secs(30);
 
 fn main() -> ExitCode {
     install_panic_hook();
@@ -107,6 +117,9 @@ fn anemo() -> ExitCode {
     let opts = match parsed {
         Parsed::Run(opts) => opts,
         Parsed::Restore => {
+            if let Some(code) = restore_over_socket(&Places::system()) {
+                return code;
+            }
             return match step(Want::Root, true) {
                 Step::Go => restore(),
                 step => ask_or_say(step, "handing the fans back", &args),
@@ -114,6 +127,20 @@ fn anemo() -> ExitCode {
         }
         Parsed::Daemon(Daemon::Run { log }) => return daemon(system::is_root(), log),
         Parsed::Daemon(Daemon::Status) => return daemon_status(),
+        Parsed::Daemon(Daemon::Apply) if !old_daemon(&Places::system()) => {
+            let places = Places::system();
+            let reach = Reach { dir: &places.lease_dir, owner: lease::OWNER, there: places.installed().is_some() };
+            return match apply_over_socket(&reach, curves.as_deref(), REACH_WITHIN) {
+                Ok(done) => {
+                    let _ = writeln!(io::stdout(), "{done}");
+                    ExitCode::SUCCESS
+                }
+                Err(why) => {
+                    say(why);
+                    ExitCode::FAILURE
+                }
+            };
+        }
         Parsed::Daemon(what) => {
             // Before any password: root would not find a fan either.
             if what == Daemon::Install
@@ -680,6 +707,173 @@ fn daemon_status() -> ExitCode {
         let _ = writeln!(io::stdout(), "{line}");
     }
     ExitCode::from(u8::from(!runs))
+}
+
+/// Where a command finds the daemon.
+struct Reach<'a> {
+    dir: &'a Path,
+    owner: u32,
+    /// There is one: when it does not answer, that is not the end of it.
+    there: bool,
+}
+
+impl Reach<'_> {
+    /// Asks for one thing, again for `within` that time while the daemon cannot be reached or is
+    /// busy. Each request may come twice: it says what is to be.
+    fn ask(&self, request: &wire::Request, within: Duration) -> Result<Answer, Apart> {
+        let until = Instant::now() + within;
+        loop {
+            let answer = client::request(self.dir, self.owner, request.clone(), ANSWER_WITHIN);
+            let last = match &answer {
+                Ok(Err(Refusal::Busy)) => false,
+                Ok(_) | Err(Apart::OtherProtocol(_)) => true,
+                Err(Apart::NoDaemon) => !self.there,
+                // Early after a start of the Mac it does not know its user yet.
+                Err(_) => false,
+            };
+            if last || Instant::now() >= until {
+                return answer;
+            }
+            std::thread::sleep(REACH_AGAIN);
+        }
+    }
+}
+
+/// Why the daemon was not reached, in words.
+fn apart_words(why: &Apart) -> String {
+    match why {
+        Apart::NoDaemon => format!("the anemo daemon does not run: {} starts it", install::INSTALL),
+        Apart::NotAllowed => refused_words(Refusal::NotAllowed).into(),
+        Apart::OtherProtocol(its) => {
+            format!("the daemon is anemo {}, which this one does not understand: {}", its.version, install::INSTALL)
+        }
+        Apart::TooMany => refused_words(Refusal::TooMany).into(),
+        Apart::Lost => "the daemon does not answer".into(),
+        Apart::Unusable(why) => format!("the daemon cannot be used: {why}"),
+    }
+}
+
+/// `anemo daemon apply`, as the user who installed the daemon: it takes the curves in their file.
+fn apply_over_socket(reach: &Reach, own: Option<&Path>, within: Duration) -> Result<String, String> {
+    let own = own.map_or(Ok(None), config::load_saved)?.ok_or("you have no curves saved: there is nothing to apply")?;
+    let fans: Vec<String> = own.fans.iter().filter(|(_, fan)| fan.follow).map(|(fan, _)| fan.to_string()).collect();
+    match reach.ask(&wire::Request::Import(own), within) {
+        Ok(Ok(_)) if fans.is_empty() => Ok("the daemon has your curves, and follows none".into()),
+        Ok(Ok(_)) => Ok(format!("the daemon follows your curves: fan {}", fans.join(", "))),
+        Ok(Err(why)) => Err(refused_words(why).into()),
+        Err(Apart::NoDaemon) if !reach.there => {
+            Err(format!("there is no daemon to give them to: {}", install::INSTALL))
+        }
+        Err(why) => Err(apart_words(&why)),
+    }
+}
+
+/// Whether a fan's mode reads as the Mac's: automatic, or held by the firmware.
+fn by_system(mode: Option<FanMode>) -> bool {
+    mode.is_some_and(|mode| mode != FanMode::Manual)
+}
+
+/// What came of asking the daemon for every fan.
+#[derive(Debug, PartialEq)]
+enum Asked {
+    /// It was, and this is the exit status.
+    Done(u8),
+    NoDaemon,
+    /// It did not do it, and why.
+    Not(String),
+}
+
+/// `--restore` by the daemon: every fan is set to Mac, and read until it is.
+fn restore_by_daemon<S: SmcIo>(
+    reach: &Reach,
+    (within, back): (Duration, Duration),
+    open: impl FnOnce() -> Result<S, SmcError>,
+    out: &mut impl Write,
+) -> Asked {
+    match reach.ask(&wire::Request::AllMac, within) {
+        Ok(Ok(_)) => {}
+        Ok(Err(why @ Refusal::HandedBackNotSaved)) => say(refused_words(why)),
+        Ok(Err(why)) => return Asked::Not(refused_words(why).into()),
+        Err(Apart::NoDaemon) if !reach.there => return Asked::NoDaemon,
+        Err(why) => return Asked::Not(apart_words(&why)),
+    }
+    let mut sampler = match open().and_then(Sampler::discover) {
+        Ok(sampler) => sampler,
+        Err(e) => {
+            say(format!("the daemon has set every fan to Mac, which cannot be seen: {}", describe(&e)));
+            return Asked::Done(1);
+        }
+    };
+    let until = Instant::now() + back;
+    let read = loop {
+        let read = sampler.sample(Instant::now());
+        let held = read.unlocked || !read.fans.iter().all(|fan| by_system(fan.mode));
+        if !held || Instant::now() >= until {
+            break read;
+        }
+        std::thread::sleep(REACH_AGAIN);
+    };
+    let mut all_back = !read.unlocked;
+    for fan in &read.fans {
+        let line = if by_system(fan.mode) {
+            format!("fan {} is the Mac's again, and reads so", fan.index)
+        } else {
+            all_back = false;
+            format!("fan {} does not read as the Mac's", fan.index)
+        };
+        let _ = writeln!(out, "{line}");
+    }
+    if !all_back {
+        say(
+            "the daemon has set every fan to Mac, but not all read so: another fan app, or an anemo run with sudo, may hold them: quit it. If there is none, restarting the Mac resets the fans",
+        );
+    }
+    Asked::Done(u8::from(!all_back))
+}
+
+/// Has launchd end the daemon, which hands its fans back first; else how to do it by hand.
+fn stop_daemon(launchd: &impl Launchd, runs: impl Fn() -> bool, within: Duration) -> Result<(), String> {
+    let told = launchd.stop();
+    let until = Instant::now() + within;
+    while launchd.has_it().unwrap_or_else(&runs) {
+        if Instant::now() >= until {
+            let why = told.err().unwrap_or_else(|| "it does not end".into());
+            let by_hand = format!("sudo launchctl bootout system/{}", install::LABEL);
+            return Err(format!(
+                "the daemon could not be stopped: {why} · {by_hand}, then anemo --restore, or restart the Mac"
+            ));
+        }
+        std::thread::sleep(REACH_AGAIN);
+    }
+    Ok(())
+}
+
+/// `--restore` where there may be a daemon for windows: how it ended, or `None` to go on as without
+/// one.
+fn restore_over_socket(places: &Places) -> Option<ExitCode> {
+    if old_daemon(places) {
+        return None;
+    }
+    let there = places.installed().is_some() || listens(&places.lease_dir);
+    let reach = Reach { dir: &places.lease_dir, owner: lease::OWNER, there };
+    match restore_by_daemon(&reach, (REACH_WITHIN, BACK_WITHIN), AppleSmc::open, &mut io::stdout()) {
+        Asked::Done(code) => return Some(ExitCode::from(code)),
+        Asked::NoDaemon => return None,
+        Asked::Not(why) => say(why),
+    }
+    if system::is_root() {
+        say("stopping the daemon instead, which hands the fans back first…");
+        let within = Duration::from_secs(u64::from(install::EXIT_TIMEOUT) + 10);
+        if let Err(how) = stop_daemon(&Launchctl, || aside::runs(&places.lease_dir, lease::OWNER), within) {
+            say(how);
+            return Some(ExitCode::FAILURE);
+        }
+        say(format!(
+            "the daemon is stopped. It starts with the Mac, or by {}, and holds the fans as they were set",
+            install::INSTALL
+        ));
+    }
+    None
 }
 
 /// Who else runs that may hold a fan: by the processes that run as root, and by what the daemon

@@ -26,8 +26,8 @@ More about the daemon: anemo daemon --help.
   --view         only look: nothing is asked of the daemon (not with --restore)
   --interval S   seconds between reads (default 1, from 0.25 to 10)
   --no-icons     no Nerd Font icons, for a font without them
-  --restore      hand every fan back to the system and exit, after anemo was killed
-                 while it held one
+  --restore      hand every fan back to the system and exit: the daemon does it, and
+                 without one, or when it does not, root
   -h, --help     this text
   -V, --version  the version";
 
@@ -47,7 +47,8 @@ anemo from before 0.5, which holds the fans itself, it steps aside until that en
   install    install it, or put this version in place of the one installed
              asks for your password, and lets you alone control the fans without it
   status     whether it is installed and runs, what it does, and how each fan is set
-  apply      have it follow the curves in your file, all of them, as they are now
+  apply      have it follow the curves in your file, all of them, as they are now; like status,
+             without a password
   uninstall  hand the fans back, and take away all of it; your own file stays as it is";
 
 /// What is asked of, or about, the daemon.
