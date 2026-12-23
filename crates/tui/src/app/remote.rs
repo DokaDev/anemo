@@ -19,12 +19,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anemo_core::control::{ControlError, ControlStatus, FanControl, GUARD_CELSIUS, Guard, Request as Asked};
 use anemo_core::curve::Curve;
 use anemo_core::fan::FanReading;
-use anemo_core::smc::SmcError;
 
-use super::{App, Daemons, Other, Page, ReadOnly};
+use super::{App, Daemons, Other, Page, ReadOnly, TOO_OFTEN, UNSAID};
 use crate::daemon::install::INSTALL;
 use crate::daemon::remote::client::{Apart, News, NotSent};
-use crate::daemon::remote::wire::{self, Answer, Edit, Hello, Now, Overruled, Refusal, Request, State};
+use crate::daemon::remote::wire::{self, Answer, Edit, Hello, Now, Overruled, PROTOCOL, Refusal, Request, State};
 use crate::format;
 use crate::mode::{Mode, Shown};
 use crate::settings::{Rpm, Setting};
@@ -33,6 +32,8 @@ use crate::slider::Slides;
 /// How long no daemon must have answered before there is none: one that is just being started, or
 /// has many windows at once, does not answer for a moment either.
 pub const NONE_AFTER: Duration = Duration::from_secs(4);
+/// The same where one is installed: launchd takes up to 10 s to start it anew.
+pub const DOWN_AFTER: Duration = Duration::from_secs(12);
 /// How long before a fan the daemon left held is said to need `--restore`: until then a new daemon
 /// hands it back.
 pub const LEFT_AFTER: Duration = Duration::from_secs(30);
@@ -41,6 +42,12 @@ const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// What is said as the install is offered.
 pub const OFFER: &str =
     "y installs the anemo daemon, which controls the fans (sudo asks your password) · other keys: no";
+
+/// The same over a daemon of an older version.
+pub const OFFER_ANEW: &str =
+    "y replaces the older anemo daemon with this version (sudo asks your password) · other keys: no";
+/// What is said when the daemon's curves take the place of those just drawn.
+const DREW: &str = "these are the daemon's curves · what you drew is in your own file: anemo daemon apply brings it in";
 
 /// How the window stands with the daemon.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -96,6 +103,10 @@ pub struct Remote {
     left_held: bool,
     /// The speeds set before were told of.
     greeted: bool,
+    /// The daemon is another user's, as far as was heard last.
+    barred: bool,
+    /// A curve was drawn while no daemon was there, which is in the user's own file.
+    pub drew: bool,
 }
 
 impl Remote {
@@ -187,10 +198,22 @@ impl Remote {
             let ours = |edited: &Edited| fan.curve == edited.from || fan.curve == edited.curve;
             let Some(want) = self.wants.get(&fan.index) else { continue };
             if want.edited.as_ref().is_some_and(|edited| !ours(edited)) && !sent.is_some_and(ours) {
-                self.wants.remove(&fan.index);
                 fans.push(fan.index);
             }
         }
+        for fan in &fans {
+            // Only the edit: how the fan is to run was asked for all the same, where it is not so yet.
+            let coming = match &self.sent {
+                Some(Sent::AllMac) => Some(Setting::Mac),
+                Some(Sent::Set { fan: index, want, .. }) if index == fan => want.setting,
+                _ => None,
+            };
+            let set = coming.or(self.fan(*fan).and_then(|its| its.setting));
+            let want = self.wants.entry(*fan).or_default();
+            want.edited = None;
+            want.setting.take_if(|setting| Some(*setting) == set);
+        }
+        self.wants.retain(|_, want| *want != Want::default());
         fans
     }
 
@@ -202,6 +225,16 @@ impl Remote {
         if std::mem::take(&mut self.all_mac) {
             self.sent = Some(Sent::AllMac);
             return Some(Request::AllMac);
+        }
+        // A fan that is handed back goes first, and without its curve, which could have it refused.
+        let back = self.wants.iter_mut().find(|(_, want)| want.setting == Some(Setting::Mac));
+        if let Some((&fan, want)) = back {
+            let seen = self.last.as_ref()?.revision;
+            want.setting = None;
+            self.wants.retain(|_, want| *want != Want::default());
+            let want = Want { setting: Some(Setting::Mac), edited: None };
+            self.sent = Some(Sent::Set { fan, want, seen });
+            return Some(Request::Set { fan, setting: Setting::Mac, edit: None });
         }
         while let Some((fan, want)) = self.wants.pop_first() {
             let state = self.last.as_ref()?;
@@ -216,30 +249,38 @@ impl Remote {
         None
     }
 
-    /// Takes in the answer to what was sent. The fan whose curve another window changed meanwhile, or
-    /// why nothing was done, when it was not.
-    fn answered(&mut self, answer: Answer) -> Result<(), (Refusal, Option<u8>)> {
+    /// Takes in the answer to what was sent: what to say of it, and the fan whose curve another window
+    /// changed meanwhile.
+    fn answered(&mut self, answer: Answer) -> (Option<Refusal>, Option<u8>) {
         let sent = self.sent.take();
-        let Err(why) = answer else { return Ok(()) };
-        let Some(Sent::Set { fan, want, seen }) = sent else { return Err((why, None)) };
-        let Some(edited) = want.edited else { return Err((why, None)) };
-        let now = self.last.as_ref().and_then(|state| {
-            state.fans.iter().find(|its| its.index == fan).map(|its| (state.revision, its.curve.clone()))
-        });
-        // Something else was changed, not this curve: it is asked again from there.
-        let again =
-            why == Refusal::Changed && now.is_some_and(|(revision, curve)| revision != seen && curve == edited.from);
-        let newer = self.wants.get_mut(&fan);
-        match newer {
-            Some(newer) => match &mut newer.edited {
-                Some(newest) => newest.from = edited.from,
-                None if again => newer.edited = Some(edited),
-                None => {}
-            },
-            None if again => drop(self.wants.insert(fan, Want { setting: want.setting, edited: Some(edited) })),
-            None => {}
+        let why = match done(answer) {
+            Ok(said) => return (said, None),
+            Err(why) => why,
+        };
+        let Some(Sent::Set { fan, want: Want { setting, edited: Some(edited) }, seen }) = sent else {
+            return (Some(why), None);
+        };
+        let its = self.last.iter().flat_map(|state| &state.fans).find(|its| its.index == fan);
+        let same = its.is_some_and(|its| its.curve == edited.from);
+        let newer = self.wants.entry(fan).or_default();
+        if why != Refusal::Changed {
+            // The daemon still has the curve this one was made from.
+            newer.edited.iter_mut().for_each(|newest| newest.from = edited.from.clone());
+            self.wants.retain(|_, want| *want != Want::default());
+            return (Some(why), None);
         }
-        if again { Ok(()) } else { Err((why, Some(fan))) }
+        // Something else was changed, not this curve: that is asked again from there too.
+        let again = same && self.last.as_ref().is_some_and(|state| state.revision != seen);
+        // How the fan is to run is asked again whatever became of its curve, but where it is so already.
+        let set = its.and_then(|its| its.setting);
+        newer.setting = newer.setting.or(setting.filter(|setting| again || Some(*setting) != set));
+        newer.edited = match newer.edited.take() {
+            Some(newest) if again => Some(Edited { from: edited.from, ..newest }),
+            None if again => Some(edited),
+            _ => None,
+        };
+        self.wants.retain(|_, want| *want != Want::default());
+        if again { (None, None) } else { (None, Some(fan)) }
     }
 }
 
@@ -275,17 +316,16 @@ impl App {
             }
             News::State(state) => self.on_state(state),
             News::Answer(answer) => {
-                if let Err((why, fan)) = remote.answered(answer) {
-                    self.notice = Some(match (why, fan) {
-                        (Refusal::Changed, Some(fan)) => overtaken_words(fan),
-                        _ => refused_words(why).into(),
-                    });
-                }
+                let (said, overtaken) = remote.answered(answer);
+                let said = said.map(|why| refused_words(why).to_owned());
+                self.notice = overtaken.map(overtaken_words).or(said).or(self.notice.take());
             }
             News::Apart(why) => {
                 let nobody = matches!(why, Apart::NoDaemon | Apart::Lost);
                 remote.none_since = if nobody { remote.none_since.or(Some(now)) } else { None };
                 remote.none &= nobody;
+                // Its daemon may only be starting anew: this user is not asked to install another.
+                remote.barred |= why == Apart::NotAllowed;
                 let said = match &why {
                     Apart::Unusable(why) => Some(format!("the daemon cannot be used: {why}")),
                     _ => None,
@@ -308,13 +348,25 @@ impl App {
         if let Some(hello) = remote.coming.take() {
             remote.link = Link::To(hello);
             (remote.none_since, remote.none, remote.left_held) = (None, false, false);
+            remote.barred = false;
         }
         let was = remote.last.replace(state);
         if remote.runs().is_none() {
             // Another anemo has the fans now: what waits would come when nobody expects it.
+            if remote.all_mac || !remote.wants.is_empty() {
+                self.notice = Some("another anemo has the fans now: what was asked last is not done".into());
+            }
             remote.all_mac = false;
             remote.wants.clear();
         }
+        // They are the daemon's from now on, whatever was wrong with the user's.
+        self.curves_problem = None;
+        let drew = std::mem::take(&mut remote.drew)
+            && remote
+                .last
+                .iter()
+                .flat_map(|state| &state.fans)
+                .any(|fan| self.curves.fan(fan.index).curve != fan.curve);
         let overtaken = remote.overtaken();
         let Some(state) = remote.state().cloned() else { return };
         if let Some(fan) = overtaken.first() {
@@ -328,12 +380,17 @@ impl App {
         {
             self.notice = Some(format!("another window changed the curve of fan {fan}"));
         }
-        let overruled = was.and_then(|was| was.overruled);
+        let was_waiting = |index| was.as_ref().and_then(|was| find(was, index)).is_some_and(waits);
+        let overruled = was.as_ref().and_then(|was| was.overruled);
         let first = !std::mem::replace(&mut remote.greeted, true);
         if state.overruled != overruled
             && let Some(why) = state.overruled.and_then(overruled_words)
         {
             self.notice = Some(why.into());
+        } else if drew {
+            self.notice = Some(DREW.into());
+        } else if let Some(fan) = state.fans.iter().find(|fan| waits(fan) && !was_waiting(fan.index)) {
+            self.notice = Some(waits_words(fan));
         } else if first {
             let version = remote.other_version().map(|its| {
                 let this = env!("CARGO_PKG_VERSION");
@@ -353,7 +410,7 @@ impl App {
         let Some(since) = remote.none_since else { return };
         let gone = now.saturating_duration_since(since);
         let was = (remote.none, remote.left_held);
-        remote.none = gone >= NONE_AFTER;
+        remote.none = gone >= if self.daemon { DOWN_AFTER } else { NONE_AFTER };
         if gone >= LEFT_AFTER && remote.looked.is_none_or(|at| now.saturating_duration_since(at) >= LOOK_EVERY) {
             (remote.looked, remote.left_held) = (Some(now), marked());
         }
@@ -391,6 +448,11 @@ impl App {
                 self.control = control;
             }
         }
+        // It was for a reason that is gone.
+        if self.offer && self.read_only().is_none_or(|why| self.offers(why).is_none()) {
+            self.offer = false;
+            self.notice.take_if(|said| *said == OFFER || *said == OFFER_ANEW);
+        }
     }
 
     fn why_apart(&self, remote: &Remote) -> ReadOnly {
@@ -398,6 +460,7 @@ impl App {
             // It is connected, and has not said how things stand.
             Link::To(_) if remote.state().is_some() => ReadOnly::OtherAnemo,
             Link::Apart(Apart::NotAllowed) => ReadOnly::NotAllowed,
+            Link::Apart(Apart::OtherProtocol(its)) if its.protocol > PROTOCOL => ReadOnly::NewerDaemon,
             Link::Apart(Apart::OtherProtocol(_)) => ReadOnly::OtherProtocol,
             Link::Apart(Apart::TooMany) => ReadOnly::TooMany,
             Link::Apart(Apart::Unusable(_)) => ReadOnly::Unusable,
@@ -430,7 +493,8 @@ impl App {
                 Now::TakenBack => FanControl::Failed(ControlError::TakenBack),
                 Now::NoTemperature => FanControl::Failed(ControlError::Blind),
                 // Which answer it gave, the daemon's log has.
-                Now::Refused => FanControl::Failed(ControlError::Refused(SmcError::Result(0))),
+                Now::Refused => FanControl::Failed(UNSAID),
+                Now::TakenTooOften => FanControl::Failed(TOO_OFTEN),
                 Now::Mac | Now::AtMinimum | Now::Elsewhere | Now::Unknown => FanControl::System,
             };
             (fan.index, control)
@@ -584,7 +648,7 @@ impl App {
             Some([]) => {
                 // The curves edited before go all the same.
                 remote.wants.retain(|_, want| want.edited.is_some());
-                remote.wants.values_mut().for_each(|want| want.setting = Some(Setting::Mac));
+                remote.wants.values_mut().for_each(|want| want.setting = None);
                 remote.all_mac = true;
             }
             Some(fans) => fans.iter().for_each(|fan| remote.want(*fan, Setting::Mac)),
@@ -614,9 +678,38 @@ impl App {
 
     /// A key or the mouse asks for what this anemo may not do: why, or the offer to change that.
     pub(super) fn refuse(&mut self, why: ReadOnly) {
-        let helps = matches!(why, ReadOnly::NoDaemon | ReadOnly::DaemonDown | ReadOnly::OtherProtocol);
-        self.offer = helps && self.can_install;
-        self.notice = Some(if self.offer { OFFER.into() } else { self.read_only_words(why) });
+        let offer = self.offers(why);
+        self.offer = offer.is_some();
+        self.notice = Some(offer.map_or_else(|| self.read_only_words(why), str::to_owned));
+    }
+
+    /// The offer to install the daemon, where that helps against this reason.
+    fn offers(&self, why: ReadOnly) -> Option<&'static str> {
+        let barred = self.remote.as_ref().is_none_or(|remote| remote.barred);
+        match why {
+            _ if barred || !self.can_install => None,
+            ReadOnly::NoDaemon | ReadOnly::DaemonDown => Some(OFFER),
+            ReadOnly::OtherProtocol => Some(OFFER_ANEW),
+            _ => None,
+        }
+    }
+
+    /// A daemon was just installed, and may take a moment to answer.
+    pub fn expect_daemon(&mut self, now: Instant) {
+        if let Some(remote) = self.remote.as_mut().filter(|remote| remote.none_since.is_some()) {
+            (remote.none_since, remote.none) = (Some(now), false);
+        }
+        self.settle();
+    }
+
+    /// Why the curve of this fan cannot be edited here now, though the fans can be set.
+    pub(super) fn no_edit(&self, index: u8) -> Option<String> {
+        let remote = self.remote.as_ref()?;
+        match remote.fan(index).map(|fan| fan.setting) {
+            Some(Some(_)) => None,
+            Some(None) => Some(format!("this version does not know how fan {index} is set: its curve stays as it is")),
+            None => Some(format!("the daemon has not read fan {index} yet: its curve stays as it is")),
+        }
     }
 }
 
@@ -676,7 +769,27 @@ fn overtaken_words(fan: u8) -> String {
     format!("another window changed the curve of fan {fan} meanwhile: yours is not taken, this is theirs")
 }
 
-/// Why the daemon did not do what it was asked, in words.
+/// Whether the daemon did what it was asked, with what there is to say of it all the same.
+pub fn done(answer: Answer) -> Result<Option<Refusal>, Refusal> {
+    match answer {
+        Ok(_) => Ok(None),
+        Err(why @ (Refusal::HandedBackNotSaved | Refusal::OthersUnread | Refusal::NotYet)) => Ok(Some(why)),
+        Err(why) => Err(why),
+    }
+}
+
+/// It is to be held, and fans were taken too often for that now.
+fn waits(fan: &wire::Fan) -> bool {
+    fan.now == Now::TakenTooOften
+}
+
+fn waits_words(fan: &wire::Fan) -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let when = fan.again.map(|again| format!(", about {} min", again.saturating_sub(now).div_ceil(60).max(1)));
+    format!("fan {} is set, and waits{}: fans were taken too often", fan.index, when.unwrap_or_default())
+}
+
+/// What the daemon says besides that it did what it was asked, or why it did not, in words.
 pub fn refused_words(why: Refusal) -> &'static str {
     match why {
         Refusal::NotAllowed => "only the user who installed the daemon, and root, may control the fans",
@@ -687,6 +800,8 @@ pub fn refused_words(why: Refusal) -> &'static str {
         Refusal::Changed => "another window changed it meanwhile: nothing was changed",
         Refusal::NotSaved => "the daemon could not save that: the fans are left as they were",
         Refusal::HandedBackNotSaved => "handed back, not saved: a daemon that starts anew would hold it as before",
+        Refusal::OthersUnread => "it is set · how the other fans were set could not be read: they are the Mac's now",
+        Refusal::NotYet => "it is set, and waits: fans were taken too often in a short time",
         Refusal::Busy => "the daemon is busy: nothing was changed",
         Refusal::Unknown => "the daemon did not do that, for a reason this version does not know",
     }
@@ -699,7 +814,7 @@ pub fn overruled_words(why: Overruled) -> Option<&'static str> {
         Overruled::Hot | Overruled::Aside => return None,
         Overruled::HotAgain => "too hot again and again: the fans stay at their maximum until it was cool a while",
         Overruled::NoTemperature => "no CPU temperature reads: the fans are with the Mac until one does",
-        Overruled::TakenTooOften => "the fans were taken too often: they are with the Mac for a while",
+        Overruled::TakenTooOften => "fans were taken too often: those to be held wait a while",
         Overruled::Crashed => "the daemon ended badly too often: the fans are with the Mac until it is installed anew",
         Overruled::BadSettings => "the daemon's settings cannot be read: the fans are with the Mac",
         Overruled::NoSmc => "the daemon cannot reach the SMC: the fans are with the Mac",

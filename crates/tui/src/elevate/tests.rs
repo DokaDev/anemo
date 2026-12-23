@@ -105,3 +105,20 @@ fn root_runs_anemo_itself_so_the_user_who_asked_stays_known() {
     );
     assert_eq!(as_root(Path::new("/x/anemo"), &args, false).get_program(), SUDO);
 }
+
+#[test]
+fn ctrl_z_stops_nothing_while_sudo_has_the_terminal() {
+    let pty = portable_pty::native_pty_system().openpty(portable_pty::PtySize::default()).unwrap();
+    let tty = pty.master.tty_name().unwrap();
+    let key = || {
+        let all = String::from_utf8(stty(&tty, &["-a"]).unwrap()).unwrap();
+        all.split([';', '\n']).find(|part| part.trim().starts_with("susp =")).unwrap().trim().to_owned()
+    };
+    let before = key();
+    assert_ne!(before, "susp = <undef>");
+    let off = NoSuspend::on(tty.clone()).unwrap();
+    assert_eq!(key(), "susp = <undef>");
+    drop(off);
+    assert_eq!(key(), before);
+    assert!(NoSuspend::on("/dev/null".into()).is_none());
+}

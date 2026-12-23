@@ -24,7 +24,7 @@ use super::{
     allowed, config, give_back_mouse, in_the_way, lease, restore_whole, restore_with, signals, start, started,
 };
 use super::{Asked, Reach, There, apply_over_socket, before_windows, is_remote, listens, restore_by_daemon};
-use super::{daemon, fans_for_a_daemon, other_version, stop_daemon, who_else};
+use super::{daemon, fans_for_a_daemon, other_version, others_in_the_way, stop_daemon, who_else};
 use crate::config::{Curves, FanCurve};
 use crate::daemon::install::Launchd;
 use crate::daemon::remote::server::{Server as Windows, Who};
@@ -371,6 +371,9 @@ fn cpu_sensors_silent_for_a_moment_as_it_starts_are_let_pass() {
 
 #[test]
 fn restore_leaves_a_running_daemon_and_any_other_anemo_to_it() {
+    // A remote control run as root holds no fan: once the daemon is stopped it is not in the way.
+    assert_eq!(others_in_the_way(false, || vec![12]), [12]);
+    assert!(others_in_the_way(true, || panic!("the lease tells")).is_empty());
     assert_eq!(in_the_way(false, &[]), None);
     assert!(in_the_way(false, &[12]).unwrap().contains("another anemo runs as root (pid [12])"));
     let daemon = in_the_way(true, &[12]).unwrap();
@@ -606,6 +609,15 @@ fn restore_asks_the_daemon_and_reads_whether_the_fans_are_back() {
     let began = Instant::now();
     assert!(matches!(restore_by_daemon(&reach, TIMES, closed, &mut Vec::new()), Asked::Not(_)));
     assert!(began.elapsed() >= TIMES.0, "one failed connection is not the end of it");
+    // Unlocked, no fan is the Mac's, however it reads; and with none that reads nothing is known.
+    for (key, value) in [("Ftst", 1), ("FNum", 0)] {
+        let smc = Arc::new(FakeSmc::m3_pro());
+        smc.set_u8(key, value);
+        // Set, but with a word beside it.
+        let daemon = answers(&dir, smc.clone(), vec![Err(Refusal::OthersUnread)]);
+        assert_eq!(restore_by_daemon(&reach, TIMES, || Ok(smc.clone()), &mut Vec::new()), Asked::Done(1), "{key}");
+        daemon.join().unwrap();
+    }
     // None was ever installed: as before.
     let none = Reach { there: false, ..reach };
     assert_eq!(restore_by_daemon(&none, TIMES, closed, &mut Vec::new()), Asked::NoDaemon);
@@ -656,15 +668,18 @@ fn apply_brings_the_users_curves_in_over_the_socket() {
     let owner = fs::metadata(&dir).unwrap().uid();
     let reach = Reach { dir: &dir, owner, there: true };
     let own = dir.join("curves.toml");
-    let apply = |reach: &Reach| apply_over_socket(reach, Some(&own), TIMES.0);
+    let apply = |reach: &Reach| apply_over_socket(reach, Some(&own), Some(2), TIMES.0);
     assert!(apply(&reach).unwrap_err().contains("no curves saved"));
-    let curves = Curves { fans: [(1, FanCurve { follow: true, ..FanCurve::default() })].into() };
+    // The Mac has two.
+    let followed = || FanCurve { follow: true, ..FanCurve::default() };
+    let curves = Curves { fans: [(1, followed()), (7, followed())].into() };
     config::save(&own, &curves).unwrap();
     let smc = || Arc::new(FakeSmc::m3_pro());
-    let daemon = answers(&dir, smc(), vec![Ok(3), Err(Refusal::NotSaved)]);
-    assert_eq!(apply(&reach).unwrap(), "the daemon follows your curves: fan 1");
+    let daemon = answers(&dir, smc(), vec![Ok(3), Err(Refusal::NotYet), Err(Refusal::NotSaved)]);
+    assert_eq!(apply(&reach).unwrap(), "the daemon is to follow your curves: fan 1");
+    assert!(apply(&reach).unwrap().ends_with(super::refused_words(Refusal::NotYet)));
     assert_eq!(apply(&reach).unwrap_err(), super::refused_words(Refusal::NotSaved));
-    assert_eq!(daemon.join().unwrap(), vec![Wire::Import(curves.clone()); 2]);
+    assert_eq!(daemon.join().unwrap(), vec![Wire::Import(curves.clone()); 3]);
     assert!(apply(&reach).unwrap_err().contains("does not run"));
     assert!(apply(&Reach { there: false, ..reach }).unwrap_err().contains("there is no daemon"));
 }

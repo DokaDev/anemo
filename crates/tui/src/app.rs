@@ -59,6 +59,8 @@ pub enum ReadOnly {
     NotAllowed,
     /// The daemon and this window do not understand each other.
     OtherProtocol,
+    /// The same, and the daemon is the newer one.
+    NewerDaemon,
     /// The daemon has as many windows as it takes.
     TooMany,
     /// What is in the daemon's place cannot be trusted.
@@ -80,9 +82,10 @@ impl ReadOnly {
             }
             ReadOnly::LeftHeld => "read-only: the daemon is gone, a fan may be held still · anemo --restore",
             ReadOnly::NotAllowed => "read-only: only the user who installed the daemon may control the fans",
-            ReadOnly::OtherProtocol => "read-only: the daemon is of another version · anemo daemon install",
+            ReadOnly::OtherProtocol => "read-only: the daemon is of an older version · anemo daemon install",
+            ReadOnly::NewerDaemon => "read-only: the daemon is newer than this anemo · update anemo",
             ReadOnly::TooMany => "read-only: the daemon has too many windows · this one can once another closes",
-            ReadOnly::Unusable => "read-only: the daemon's socket in /var/run/anemo cannot be trusted",
+            ReadOnly::Unusable => "read-only: the daemon does not answer as it should · anemo daemon status",
         }
     }
 }
@@ -425,6 +428,8 @@ impl App {
                     continue;
                 }
                 match state {
+                    // The daemon says it with the time (`remote`).
+                    FanControl::Failed(TOO_OFTEN) => {}
                     FanControl::Failed(e) => self.notice = Some(format!("fan {index} not held: {}", control_error(e))),
                     FanControl::Held { target } if !was.is_some_and(FanControl::owned) => {
                         let min = self
@@ -875,11 +880,19 @@ impl App {
             KeyCode::Char(c) => "HLkjKJndpfa".contains(c),
             _ => false,
         };
-        if let Some(why) = self.read_only()
-            && self.daemons_curves()
-            && changes
-        {
+        let view = self.read_only() == Some(ReadOnly::View);
+        let daemons = self.daemons_curves() || self.remote.is_some() && self.daemon && !view;
+        if let Some(why) = self.read_only().filter(|_| daemons && changes) {
             self.refuse(why);
+            return None;
+        }
+        let sets = matches!(code, KeyCode::Enter | KeyCode::Char('f' | 'a'));
+        if changes
+            && !sets
+            && self.read_only().is_none()
+            && let Some(why) = self.no_edit(fan)
+        {
+            self.notice = Some(why);
             return None;
         }
         let mut edited = true;
@@ -948,6 +961,10 @@ impl App {
         }
         if !edited || self.curves.fan(fan).curve == before {
             return None;
+        }
+        let own = !self.daemons_curves();
+        if let Some(remote) = self.remote.as_mut().filter(|_| own) {
+            remote.drew = true;
         }
         // A fan that follows this curve, or is being taken to, follows the edit. For another it is
         // what it goes by once it goes along.
@@ -1096,6 +1113,12 @@ impl App {
     }
 }
 
+/// The SMC refused, and the daemon does not say with what: this is no answer that it gives.
+pub const UNSAID: ControlError = ControlError::Refused(SmcError::Result(0));
+/// Not a refusal of the SMC's, nor one it could give: the daemon has the fan wait, since fans were
+/// taken too often. Only the daemon knows of this, so the controller has no word for it.
+pub const TOO_OFTEN: ControlError = ControlError::Refused(SmcError::Kern(0));
+
 /// Why anemo could not hold a fan, in words.
 pub fn control_error(e: ControlError) -> String {
     match e {
@@ -1104,8 +1127,8 @@ pub fn control_error(e: ControlError) -> String {
         ControlError::Timeout => "the firmware kept it".into(),
         ControlError::TakenBack => "the system kept taking it back".into(),
         ControlError::Blind => "no CPU temperature reads".into(),
-        // No answer the SMC refuses with: the daemon does not say which it was.
-        ControlError::Refused(SmcError::Result(0)) => "the SMC refused".into(),
+        UNSAID => "the SMC refused".into(),
+        TOO_OFTEN => "fans were taken too often, it waits".into(),
         ControlError::Refused(e) => format!("the SMC refused ({e})"),
     }
 }

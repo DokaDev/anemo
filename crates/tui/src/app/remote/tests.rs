@@ -407,16 +407,19 @@ fn a_view_never_asks_for_anything_and_shows_what_the_daemon_does() {
 #[test]
 fn one_failed_connection_is_not_no_daemon_and_then_the_install_is_offered() {
     let dir = Folder::new();
-    let began = Instant::now();
     for (there, why) in [(false, ReadOnly::NoDaemon), (true, ReadOnly::DaemonDown)] {
         let mut pane = Pane::open(&dir, false);
         (pane.app.can_install, pane.app.daemon) = (true, there);
+        let began = Instant::now();
         pane.hears();
         let none = || false;
         pane.app.watch_remote(began, none);
         pane.press(KeyCode::Char('x'));
         assert!(!pane.app.offer && pane.says() == ReadOnly::Connecting.words(), "{}", pane.says());
-        pane.app.watch_remote(Instant::now() + NONE_AFTER, none);
+        let after = if there { DOWN_AFTER } else { NONE_AFTER };
+        pane.app.watch_remote(began + after - Duration::from_millis(1), none);
+        assert_eq!(pane.app.read_only(), Some(ReadOnly::Connecting));
+        pane.app.watch_remote(Instant::now() + after, none);
         assert_eq!(pane.app.read_only(), Some(why));
         // Offered by a key for a fan; any key but one is a no, and does nothing else.
         for (key, installs) in [(KeyCode::Esc, false), (KeyCode::Char('x'), false), (KeyCode::Char('y'), true)] {
@@ -450,10 +453,12 @@ fn why_there_is_no_control_is_told_and_a_daemon_that_left_a_fan_too() {
     app.set_control(Err(ReadOnly::Connecting), false);
     app.follow_daemon();
     let now = Instant::now();
-    let newer = Hello { protocol: PROTOCOL + 1, version: "9.0.0".into() };
+    let of = |protocol, version: &str| Apart::OtherProtocol(Hello { protocol, version: version.into() });
     let cases = [
+        (of(PROTOCOL - 1, "0.5.0"), ReadOnly::OtherProtocol, true),
+        // It would put an older one in its place.
+        (of(PROTOCOL + 1, "9.0.0"), ReadOnly::NewerDaemon, false),
         (Apart::NotAllowed, ReadOnly::NotAllowed, false),
-        (Apart::OtherProtocol(newer), ReadOnly::OtherProtocol, true),
         (Apart::TooMany, ReadOnly::TooMany, false),
         (Apart::Unusable("no".into()), ReadOnly::Unusable, false),
     ];
@@ -473,6 +478,219 @@ fn why_there_is_no_control_is_told_and_a_daemon_that_left_a_fan_too() {
     assert_eq!(app.read_only(), Some(ReadOnly::LeftHeld));
     app.watch_remote(now + LEFT_AFTER + LOOK_EVERY, || false);
     assert_eq!(app.read_only(), Some(ReadOnly::NoDaemon));
+    app.refuse(ReadOnly::NoDaemon);
+    assert!(!app.offer, "it was another user's daemon a moment ago");
+}
+
+#[test]
+fn an_offer_ends_with_its_reason_and_each_failure_does_not_begin_the_wait_anew() {
+    let now = Instant::now();
+    for apart in [Apart::NotAllowed, Apart::TooMany, Apart::Unusable("no".into())] {
+        let mut app = App::new(Default::default(), Duration::from_secs(1), Theme::new(Depth::TrueColor));
+        app.set_control(Err(ReadOnly::Connecting), false);
+        app.follow_daemon();
+        app.can_install = true;
+        app.on_news(News::Apart(Apart::Lost), now);
+        app.on_news(News::Apart(Apart::NoDaemon), now + NONE_AFTER - Duration::from_secs(1));
+        app.watch_remote(now + NONE_AFTER, || false);
+        assert_eq!(app.read_only(), Some(ReadOnly::NoDaemon), "it is since the first");
+        app.refuse(ReadOnly::NoDaemon);
+        assert!(app.offer);
+        app.on_news(News::Apart(apart), now);
+        assert!(!app.offer && app.notice.as_deref() != Some(OFFER));
+        app.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(!app.install);
+    }
+    // Just installed: it has its time to start.
+    let mut app = App::new(Default::default(), Duration::from_secs(1), Theme::new(Depth::TrueColor));
+    app.set_control(Err(ReadOnly::Connecting), false);
+    app.follow_daemon();
+    (app.can_install, app.daemon) = (true, true);
+    app.on_news(News::Apart(Apart::NoDaemon), now);
+    app.watch_remote(now + DOWN_AFTER, || false);
+    assert_eq!(app.read_only(), Some(ReadOnly::DaemonDown));
+    app.expect_daemon(now + DOWN_AFTER);
+    app.watch_remote(now + DOWN_AFTER, || false);
+    assert_eq!(app.read_only(), Some(ReadOnly::Connecting));
+}
+
+#[test]
+fn a_fan_is_handed_back_or_followed_whatever_becomes_of_the_edit_with_it() {
+    for (key, setting) in [('a', Setting::Mac), ('f', Setting::Custom)] {
+        for theirs in [true, false] {
+            let dir = Folder::new();
+            let mut daemon = Daemon::start(&dir, with(0, if key == 'a' { Setting::Custom } else { Setting::Mac }));
+            let mut pane = Pane::connected(&dir);
+            for key in ['3', 'k', 'k', key] {
+                pane.press(KeyCode::Char(key));
+            }
+            let first = daemon.asked();
+            let set = daemon.settings.fan(0).setting;
+            // Of this curve, or of anything else.
+            if theirs {
+                daemon.change(0, set, Some(Preset::Cool.curve()));
+            } else {
+                daemon.change(1, fixed(2000.0), None);
+            }
+            daemon.answer(first);
+            if key == 'a' {
+                // It comes before all else, and with nothing that could have it refused.
+                while pane.app.remote.as_ref().unwrap().wished(0) != Some(Setting::Mac)
+                    || !matches!(&pane.app.remote.as_ref().unwrap().sent, Some(Sent::Set { want, .. }) if want.setting == Some(Setting::Mac))
+                {
+                    pane.hears();
+                }
+            }
+            while pane.app.remote.as_ref().unwrap().wishes() {
+                if let Some(ask) = daemon.asked_within(Duration::from_millis(20)) {
+                    // Another edit while the follow is on its way.
+                    if key == 'f' && !theirs && daemon.settings.fan(1).setting == fixed(2000.0) {
+                        pane.press(KeyCode::Char('k'));
+                        daemon.change(1, fixed(2100.0), None);
+                    }
+                    daemon.answer(ask);
+                }
+                while let Ok(news) = pane.news.try_recv() {
+                    pane.app.on_news(news, Instant::now());
+                    pane.window.send(&mut pane.app);
+                }
+            }
+            assert_eq!(daemon.settings.fan(0).setting, setting, "{key} {theirs}");
+            assert_eq!(daemon.settings.fan(0).curve == Preset::Cool.curve(), theirs);
+            assert_eq!(pane.app.curves.fan(0).curve, daemon.settings.fan(0).curve);
+            assert_eq!(pane.says().contains("yours is not taken"), theirs, "{}", pane.says());
+        }
+    }
+}
+
+#[test]
+fn an_edit_right_after_a_conflict_does_not_write_over_theirs() {
+    let dir = Folder::new();
+    let mut daemon = Daemon::start(&dir, with(0, Setting::Custom));
+    let mut pane = Pane::connected(&dir);
+    pane.press(KeyCode::Char('3'));
+    pane.press(KeyCode::Char('k'));
+    let first = daemon.asked();
+    daemon.change(0, Setting::Custom, Some(Preset::Cool.curve()));
+    pane.until(|app| app.remote.as_ref().unwrap().last.as_ref().unwrap().revision == 2);
+    // The answer is not there yet.
+    pane.press(KeyCode::Char('k'));
+    daemon.answer(first);
+    pane.settled();
+    assert!(daemon.quiet());
+    assert_eq!(daemon.settings.fan(0).curve, Preset::Cool.curve());
+}
+
+#[test]
+fn what_is_done_with_a_word_beside_it_is_no_refusal() {
+    let dir = Folder::new();
+    let mut daemon = Daemon::start(&dir, with(0, fixed(2000.0)));
+    let mut pane = Pane::connected(&dir);
+    for word in [Refusal::NotYet, Refusal::OthersUnread] {
+        assert_eq!(done(Err(word)), Ok(Some(word)));
+        // With an edit too, and one that waits behind it goes on from there.
+        pane.press(KeyCode::Char('3'));
+        pane.press(KeyCode::Char('k'));
+        pane.press(KeyCode::Char('k'));
+        let edited = pane.app.curves.fan(0).curve;
+        let ask = daemon.asked();
+        daemon.settings = apply(&daemon.settings, &ask.request, 2, 7).unwrap();
+        daemon.publish();
+        ask.answer.send(Err(word)).unwrap();
+        pane.until(|app| app.notice.is_some());
+        assert_eq!(pane.says(), refused_words(word));
+        let ask = daemon.asked();
+        daemon.answer(ask);
+        pane.settled();
+        assert_eq!(daemon.settings.fan(0).curve, edited);
+    }
+    let in_a_while = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 290;
+    let mut fan = pane.app.remote.as_ref().unwrap().fan(0).unwrap().clone();
+    fan.again = Some(in_a_while);
+    assert_eq!(waits_words(&fan), "fan 0 is set, and waits, about 5 min: fans were taken too often");
+    daemon.now = Some(Now::TakenTooOften);
+    daemon.publish();
+    pane.until(|app| app.fan_control(0) == Some(FanControl::Failed(TOO_OFTEN)));
+    assert!(pane.says().starts_with("fan 0 is set, and waits"), "{}", pane.says());
+}
+
+#[test]
+fn a_drag_ends_with_the_connection_and_nothing_counts_before_the_state_is_there() {
+    let dir = Folder::new();
+    let daemon = Daemon::start(&dir, with(0, fixed(2000.0)));
+    let mut pane = Pane::connected(&dir);
+    pane.draw(140, 40);
+    let slider = pane.app.sliders()[0];
+    let at = |column: u16| (slider.bar.x + column, slider.bar.y);
+    pane.mouse(MouseEventKind::Down(MouseButton::Left), at(3));
+    drop(daemon);
+    pane.until(|app| app.control().is_none());
+    let mut daemon = Daemon::start(&dir, with(0, fixed(2000.0)));
+    let connected = |app: &App| app.remote.as_ref().unwrap().coming.is_some();
+    pane.until(connected);
+    assert_eq!(pane.app.read_only(), Some(ReadOnly::Connecting), "what was so before is no word of this one");
+    pane.until(|app| app.control().is_some());
+    pane.mouse(MouseEventKind::Drag(MouseButton::Left), at(9));
+    assert!(daemon.quiet());
+    assert_eq!(pane.app.thumb(slider.slides), Some(2000.0));
+}
+
+#[test]
+fn steps_of_all_fans_count_before_their_answers_and_what_waits_ends_with_another_anemo() {
+    let dir = Folder::new();
+    let both = with(0, fixed(2000.0)).with_fan(1, fixed(2000.0), None, 1).unwrap();
+    let mut daemon = Daemon::start(&dir, both);
+    let mut pane = Pane::connected(&dir);
+    for key in ['j', 'j', '+', '+', '+'] {
+        pane.press(KeyCode::Char(key));
+    }
+    let ask = daemon.asked();
+    daemon.answer(ask);
+    pane.until(|app| !matches!(&app.remote.as_ref().unwrap().sent, Some(Sent::Set { seen: 2, .. })));
+    let mut speeds = Vec::new();
+    while let Some(ask) = daemon.asked_within(SHORT) {
+        speeds.push(daemon.answer(ask));
+        pane.hears();
+        pane.hears();
+    }
+    assert!(speeds.contains(&set(0, fixed(2300.0))) && speeds.contains(&set(1, fixed(2300.0))), "{speeds:?}");
+    pane.settled();
+    pane.press(KeyCode::Char('+'));
+    let ask = daemon.asked();
+    daemon.overruled = Some(Overruled::Aside);
+    daemon.answer(ask);
+    pane.settled();
+    assert!(pane.says().contains("another anemo has the fans now"), "{}", pane.says());
+    assert!(daemon.quiet());
+}
+
+#[test]
+fn a_curve_is_not_edited_where_it_would_be_lost_and_a_drawn_one_is_told_of() {
+    // A daemon is installed, and away.
+    let dir = Folder::new();
+    let mut pane = Pane::open(&dir, false);
+    pane.app.daemon = true;
+    let before = pane.app.curves.fan(0).curve;
+    pane.press(KeyCode::Char('3'));
+    pane.press(KeyCode::Char('p'));
+    assert_eq!((pane.app.curves.fan(0).curve, pane.says()), (before, ReadOnly::Connecting.words()));
+    // None was: it is drawn, and then there is one after all.
+    pane.app.daemon = false;
+    pane.press(KeyCode::Char('p'));
+    pane.app.curves_problem = Some("the user's file does not read".into());
+    let mut daemon = Daemon::start(&dir, with(0, fixed(2000.0)));
+    pane.until(|app| app.control().is_some());
+    assert_eq!((pane.says(), &pane.app.curves_problem), (DREW, &None));
+    // Fans the daemon has not read, or whose mode is of a later version.
+    let state = pane.app.remote.as_ref().unwrap().last.clone().unwrap();
+    for fans in [vec![], vec![wire::Fan { setting: None, ..state.fans[0].clone() }]] {
+        pane.app.on_news(News::State(State { fans, ..state.clone() }), Instant::now());
+        let before = pane.app.curves.fan(0).curve;
+        pane.press(KeyCode::Char('p'));
+        assert_eq!(pane.app.curves.fan(0).curve, before);
+        assert!(pane.says().contains("its curve stays as it is"), "{}", pane.says());
+    }
+    assert!(daemon.quiet());
 }
 
 #[test]
