@@ -112,6 +112,9 @@ pub enum Refusal {
     /// It is done, but how the other fans were set before could not be read: they are the Mac's, and
     /// the old settings are put aside.
     OthersUnread,
+    /// The fan is set so, but was not taken now: that was done too often in a short time. Its state
+    /// says about when it is ([`Fan::again`]).
+    NotYet,
     /// The daemon could not take the request in time.
     Busy,
     /// One that this version does not know. Only received.
@@ -172,6 +175,8 @@ pub enum Now {
     NoTemperature,
     /// Not held: the SMC refused.
     Refused,
+    /// Not held yet: fans were taken too often in a short time.
+    TakenTooOften,
     /// One that this version does not know. Only received.
     #[serde(other)]
     Unknown,
@@ -187,7 +192,7 @@ pub enum Overruled {
     HotAgain,
     /// No CPU or GPU temperature reads: the fans are with the Mac.
     NoTemperature,
-    /// The fans were taken too often in a short time: they are with the Mac for a while.
+    /// Fans were taken too often in a short time: those to be held wait a while, and none is held.
     TakenTooOften,
     /// The daemon ended badly too often: the fans are with the Mac.
     Crashed,

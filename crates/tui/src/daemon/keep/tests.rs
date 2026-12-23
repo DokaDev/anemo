@@ -132,9 +132,9 @@ async fn what_is_asked_while_the_mac_has_the_fans_does_not_make_that_longer() {
     }
     // From the one too many on.
     let since = Duration::from_secs(2 * MAX_TAKES as u64 - 1);
-    assert_eq!(keep.left_to_mac(), Some(TAKES_WITHIN - since));
+    assert_eq!(keep.left_to_wait(), Some(TAKES_WITHIN - since));
     tokio::time::advance(TAKES_WITHIN).await;
-    assert_eq!(keep.left_to_mac(), None);
+    assert_eq!(keep.left_to_wait(), None);
 }
 
 /// Settings with fan 0 at 1,400 rpm and fan 1 at 1,500, which others can write: so they do not read.
@@ -217,4 +217,23 @@ fn what_reads_and_is_no_settings_is_not_tried_again() {
     std::fs::write(file.path(), "broken [").unwrap();
     let (_, keep) = load(&top);
     assert!(keep.unknown() && keep.reread_at().is_none());
+}
+
+#[test]
+fn only_what_goes_over_the_limit_waits_and_what_is_the_macs_again_does_not() {
+    let (_top, _, mut keep) = kept();
+    let mut log = Log::new(|_| {});
+    keep.change(&fixed(1, 1500.0), &mut log).unwrap();
+    for _ in 1..MAX_TAKES {
+        keep.change(&fixed(0, 1400.0), &mut log).unwrap();
+        assert!(!keep.late());
+        keep.change(&Request::Set { fan: 0, setting: Setting::Mac, edit: None }, &mut log).unwrap();
+    }
+    keep.change(&fixed(0, 1400.0), &mut log).unwrap();
+    assert!(keep.late() && keep.waits(0) && !keep.waits(1) && keep.wants_now());
+    // A try for one that failed is refused as well, and that one is none of those that wait.
+    assert!(!keep.try_now(&fixed(1, 1500.0), Change::Nothing, &mut log));
+    assert!(keep.late() && !keep.waits(1));
+    keep.change(&Request::AllMac, &mut log).unwrap();
+    assert!(!keep.waits(0) && !keep.late());
 }

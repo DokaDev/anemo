@@ -10,7 +10,9 @@
 //! minute and before each request, and followed from then on. What reads and is no settings stays so.
 //!
 //! Requests come from a user's process, so what they can cause is bounded: so many writes to the disk
-//! a second, and so many fans taken in ten minutes, after which the Mac has them for a while.
+//! a second, and so many fans taken in ten minutes. After that no request has another fan taken for a
+//! while: it is set, and waits. One that is held stays so, but if it is handed back it waits as well,
+//! so no fan goes back and forth, whoever asks for it.
 
 #[cfg(test)]
 mod tests;
@@ -36,7 +38,8 @@ const REWRITE: Duration = Duration::from_secs(60);
 const REREAD: Duration = Duration::from_secs(60);
 /// How far apart what is written at once is.
 const APART: Duration = Duration::from_millis(200);
-/// More fans taken anew than this, within [`TAKES_WITHIN`], and the Mac has them all for as long.
+/// More fans taken anew than this, within [`TAKES_WITHIN`], and no request has another taken for as
+/// long.
 pub const MAX_TAKES: usize = 6;
 pub const TAKES_WITHIN: Duration = Duration::from_secs(10 * 60);
 
@@ -65,6 +68,11 @@ pub struct Keep {
     /// When the next request may be taken.
     next: Instant,
     takes: Takes,
+    /// The fans that wait because of that, and until when, in seconds since 1970.
+    waiting: BTreeSet<u8>,
+    waiting_until: u64,
+    /// The last request had a fan wait, or not tried for, which nobody was told yet.
+    late: bool,
 }
 
 /// What a request did.
@@ -98,6 +106,9 @@ impl Keep {
             owed: BTreeSet::new(),
             next: Instant::now(),
             takes: Takes::default(),
+            waiting: BTreeSet::new(),
+            waiting_until: 0,
+            late: false,
         };
         match read(file, owner) {
             Ok(Some(settings)) => keep.settings = settings,
@@ -161,8 +172,10 @@ impl Keep {
                 }
                 (self.settings, self.unknown, self.news) = (merged, None, true);
                 log.say("the settings read again, and are used");
-                if self.wants_any() {
-                    self.count_take(now);
+                let to_hold = self.settings.fans().filter(|(_, fan)| fan.setting != Setting::Mac);
+                let to_hold: Vec<u8> = to_hold.map(|(index, _)| index).collect();
+                if !to_hold.is_empty() {
+                    self.take(&to_hold, now, log);
                 }
             }
             // It is gone. Whoever took it away starts the daemon anew, if it is to be so.
@@ -191,8 +204,20 @@ impl Keep {
     /// back is not written here, but by [`handed_back`](Self::handed_back) after.
     ///
     /// Each time a fan is no more to be the Mac's counts as a take, whatever the daemon is at: it is
-    /// taken now or soon. Not while the Mac has them because of too many.
+    /// taken now or soon.
     pub fn change(&mut self, request: &Request, log: &mut Log<'_>) -> Result<Change, Refusal> {
+        let change = self.carry_out(request, log)?;
+        let settings = &self.settings;
+        self.waiting.retain(|fan| settings.fan(*fan).setting != Setting::Mac);
+        self.late = match request {
+            Request::Set { fan, .. } => self.waits(*fan),
+            Request::Import(curves) => curves.fans.keys().any(|fan| self.waits(*fan)),
+            Request::AllMac => false,
+        };
+        Ok(change)
+    }
+
+    fn carry_out(&mut self, request: &Request, log: &mut Log<'_>) -> Result<Change, Refusal> {
         if self.reread_at().is_some() {
             self.reread(log);
         }
@@ -245,13 +270,13 @@ impl Keep {
         let taken = |(index, fan): (u8, &FanState)| {
             fan.setting != Setting::Mac && self.settings.fan(index).setting == Setting::Mac
         };
-        let taken = new.fans().any(taken);
-        if taken {
-            self.count_take(now);
+        let taken: Vec<u8> = new.fans().filter(|its| taken(*its)).map(|(index, _)| index).collect();
+        if !taken.is_empty() {
+            self.take(&taken, now, log);
         }
         self.settings = new;
         self.saved();
-        Ok(if taken { Change::Taken } else { Change::More })
+        Ok(if taken.is_empty() { Change::More } else { Change::Taken })
     }
 
     fn hand_back(&mut self, new: Settings, now: Instant) -> Change {
@@ -276,27 +301,41 @@ impl Keep {
         self.to_mac.clear();
     }
 
-    fn count_take(&mut self, now: Instant) {
-        if self.takes.left(now).is_none() {
-            self.takes.count(now);
+    /// Counts that these fans are taken because of a request, or has them wait when that is too often.
+    fn take(&mut self, fans: &[u8], now: Instant, log: &mut Log<'_>) {
+        if !self.may_take(now, log) {
+            self.waiting.extend(fans);
         }
+    }
+
+    /// Whether a request may have a fan taken now, which counts then.
+    fn may_take(&mut self, now: Instant, log: &mut Log<'_>) -> bool {
+        if self.left_to_wait().is_some() {
+            return false;
+        }
+        self.takes.count(now);
+        let too_many = self.takes.left(now);
+        if let Some(left) = too_many {
+            self.waiting_until = unix_now() + left.as_secs();
+            log.say(format!("fans were taken too often: no request has another taken for {} s", left.as_secs()));
+        }
+        too_many.is_none()
     }
 
     /// Whether a request that did this is to have the fans tried for now, rather than after the wait
     /// for the next try. That counts as a take. Each step of a drag would, so those do not.
-    pub fn try_now(&mut self, request: &Request, change: Change) -> bool {
+    pub fn try_now(&mut self, request: &Request, change: Change, log: &mut Log<'_>) -> bool {
         let to_hold = match request {
             Request::Set { setting, .. } => *setting != Setting::Mac,
             Request::Import(_) => self.wants_any(),
             Request::AllMac => false,
         };
-        if !to_hold || change == Change::Speeds || self.left_to_mac().is_some() {
+        if !to_hold || change == Change::Speeds {
             return false;
         }
-        if change != Change::Taken {
-            self.count_take(Instant::now());
-        }
-        self.left_to_mac().is_none()
+        let may = if change == Change::Taken { !self.late } else { self.may_take(Instant::now(), log) };
+        self.late |= !may;
+        may
     }
 
     fn write(&mut self, settings: &Settings, log: &mut Log<'_>) -> Result<(), String> {
@@ -344,9 +383,33 @@ impl Keep {
         self.next
     }
 
-    /// For how long the Mac still has the fans because they were taken too often.
-    pub fn left_to_mac(&mut self) -> Option<Duration> {
-        self.takes.left(Instant::now())
+    /// For how long no request has another fan taken, because that was so too often.
+    pub fn left_to_wait(&mut self) -> Option<Duration> {
+        let left = self.takes.left(Instant::now());
+        if left.is_none() {
+            self.waiting.clear();
+        }
+        left
+    }
+
+    /// Whether a fan is to be held, and waits because of that.
+    pub fn waits(&self, fan: u8) -> bool {
+        self.waiting.contains(&fan) && self.takes.until.is_some_and(|until| until > Instant::now())
+    }
+
+    /// Until when those do, in seconds since 1970.
+    pub fn waiting_until(&self) -> u64 {
+        self.waiting_until
+    }
+
+    /// Whether a fan is to be held and does not wait.
+    pub fn wants_now(&self) -> bool {
+        self.settings.fans().any(|(index, fan)| fan.setting != Setting::Mac && !self.waits(index))
+    }
+
+    /// Whether the last request had a fan wait, since this was last asked.
+    pub fn late(&mut self) -> bool {
+        std::mem::take(&mut self.late)
     }
 }
 

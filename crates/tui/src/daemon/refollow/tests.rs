@@ -381,7 +381,7 @@ impl World {
     }
 
     fn set(&mut self, fan: u8, want: Option<Want>) {
-        if let Some(request) = self.refollow.set(fan, want, self.now) {
+        if let Some(request) = self.refollow.set(fan, want, None, self.now) {
             self.asked += 1;
             self.control.request(&self.smc, request, self.now);
         }
@@ -504,4 +504,14 @@ fn a_try_that_was_asked_for_leaves_the_waits_as_they_were() {
     let blind = r.blind.clone();
     r.asks_seeing(BLIND, 10, &blind);
     assert_eq!(r.refollow.try_now(0, r.start + Duration::from_secs(r.at)), None);
+}
+
+#[test]
+fn a_fan_that_is_to_be_taken_only_later_is_so_then() {
+    let mut r = Rig::new();
+    r.refollow = Refollow::new(Vec::<(u8, Want)>::new(), r.start);
+    let later = r.start + Duration::from_secs(600);
+    assert_eq!(r.refollow.set(0, Some(Preset::Balanced.curve().into()), Some(later), r.start), None);
+    assert_eq!(r.refollow.set(0, Some(Preset::Cool.curve().into()), Some(later), r.start), None);
+    assert_eq!(r.asks(FanControl::System, 601), [600]);
 }
