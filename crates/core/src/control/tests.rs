@@ -2452,9 +2452,9 @@ fn a_fan_the_guard_had_to_speed_up_three_times_stays_at_its_max_until_it_is_cool
     let status = r.control.status();
     assert_eq!((r.fan(0), status.fixed(0), status.guard), (held(5349.0), Some(1400.0), None));
     assert!(status.kept_at_max);
-    // Below 75 °C since 402 s: a warmer spell starts the five minutes anew.
+    // Below 75 °C since 402 s. A warmer spell does not count, but takes nothing off.
     heat(&mut r, 60.0, 601, 690);
-    heat(&mut r, 78.0, 690, 710);
+    heat(&mut r, 90.0, 690, 710);
     heat(&mut r, 60.0, 710, 711);
     assert!(r.control.status().kept_at_max);
     // No request lowers it meanwhile.
@@ -2462,11 +2462,11 @@ fn a_fan_the_guard_had_to_speed_up_three_times_stays_at_its_max_until_it_is_cool
     assert_eq!((r.fan(0), r.control.status().fixed(0)), (held(5349.0), Some(1500.0)));
     let mut s = 711;
     while r.control.status().kept_at_max {
-        assert!(s < 1100 && r.fan(0) == held(5349.0), "at {s} s: {:?}", r.fan(0));
+        assert!(s < 800 && r.fan(0) == held(5349.0), "at {s} s: {:?}", r.fan(0));
         r.tick(s * 1000);
         s += 1;
     }
-    assert!((1010..=1013).contains(&s), "five minutes from about 710 s: {s}");
+    assert!((715..=735).contains(&s), "five minutes in all: {s}");
     assert!(r.fan(0).target().unwrap() >= 5299.0, "it eases down from then, not from before: {:?}", r.fan(0));
     heat(&mut r, 60.0, s, s + 90);
     assert_eq!(r.fan(0), held(1500.0));
@@ -2498,7 +2498,7 @@ fn the_guard_acting_now_and_then_or_on_a_curve_does_not_keep_a_fan_at_its_max() 
     let mut r = rig_unattended();
     r.request(hold(0, 1400.0), 0);
     // Never three within half an hour.
-    for s in [1, 901, 1802, 2702, 3603] {
+    for s in [1, 901, 1801, 2702, 3603] {
         trip(&mut r, s);
         assert!(!r.control.status().kept_at_max, "at {s} s");
     }
@@ -2542,7 +2542,7 @@ fn an_unattended_fan_goes_back_to_the_system_when_no_temperature_reads() {
 }
 
 #[test]
-fn a_blink_of_the_sensors_does_not_start_the_five_minutes_anew() {
+fn a_blink_of_the_sensors_does_not_hold_up_the_five_minutes() {
     let mut r = tripped_too_often();
     for s in 601..720 {
         if s % 2 == 0 {
@@ -2616,4 +2616,112 @@ fn a_fan_lost_in_the_dark_is_asked_for_again_with_its_curve_as_edited_since() {
     r.control = r.control.unattended();
     assert_eq!(again(r), [hold(0, 2500.0), follow(1, Preset::Cool)]);
     assert_eq!(again(lost_in_the_dark()), [hold(0, 2500.0), follow(1, Preset::Balanced)], "attended, as it was");
+}
+
+#[test]
+fn the_guard_acting_again_starts_the_five_minutes_anew() {
+    let mut r = tripped_too_often();
+    trip(&mut r, 690);
+    heat(&mut r, 60.0, 692, 985);
+    assert!(r.control.status().kept_at_max);
+    heat(&mut r, 60.0, 985, 1000);
+    assert!(!r.control.status().kept_at_max);
+}
+
+#[test]
+fn short_warm_spells_do_not_keep_a_cool_mac_at_its_max() {
+    let mut r = tripped_too_often();
+    let mut s = 601;
+    while r.control.status().kept_at_max {
+        assert!(s < 900, "never let go");
+        heat(&mut r, 60.0, s, s + 50);
+        heat(&mut r, 85.0, s + 50, s + 60);
+        s += 60;
+    }
+}
+
+#[test]
+fn time_without_samples_does_not_count_as_cool() {
+    // As over a sleep, should the clock run on, or while the thread hangs.
+    let mut r = tripped_too_often();
+    for s in [601, 4_000, 8_000, 12_000] {
+        r.tick(s * 1000);
+        assert!(r.control.status().kept_at_max, "at {s} s");
+    }
+}
+
+#[test]
+fn it_cools_with_no_fan_held_too() {
+    let mut r = tripped_too_often();
+    r.request(Request::Release { fan: 0 }, 600_500);
+    assert!(!r.control.status().kept_at_max && r.control.keeps_at_max());
+    heat(&mut r, 60.0, 601, 720);
+    assert!(!r.control.keeps_at_max());
+    r.request(hold(0, 1400.0), 720_000);
+    assert_eq!(r.fan(0), held(1400.0));
+}
+
+#[test]
+fn a_controller_told_so_keeps_an_unattended_fan_at_its_max_from_the_start() {
+    let mut r = rig_unattended();
+    r.control = r.control.keeping_at_max(true);
+    r.request(hold(0, 1400.0), 0);
+    assert_eq!((r.fan(0), r.control.status().kept_at_max), (held(5349.0), true));
+    heat(&mut r, 60.0, 0, 400);
+    assert_eq!((r.fan(0), r.control.keeps_at_max()), (held(1400.0), false));
+}
+
+#[test]
+fn going_blind_is_no_sign_of_a_speed_too_low() {
+    let mut r = rig_unattended();
+    for n in 0..4 {
+        heat(&mut r, 60.0, n * 10, n * 10 + 5);
+        r.request(hold(0, 1400.0), n * 10_000 + 4500);
+        assert_eq!(r.fan(0), held(1400.0));
+        blind(&r);
+        for s in 5..8 {
+            r.tick((n * 10 + s) * 1000);
+        }
+        assert_eq!(r.fan(0), BLIND);
+    }
+    assert!(!r.control.keeps_at_max());
+}
+
+#[test]
+fn a_speed_out_of_range_is_told_as_the_one_a_fan_is_held_at() {
+    let mut r = rig_unattended();
+    for (asked, rpm) in [(0.0, 1350.0), (-5.0, 1350.0), (99_999.0, 5349.0), (2000.4, 2000.0)] {
+        r.request(hold(0, asked), 0);
+        assert_eq!((r.fan(0), r.control.status().fixed(0)), (held(rpm), Some(rpm)));
+    }
+}
+
+#[test]
+fn together_steps_go_from_the_speeds_asked_for_while_the_guard_acts() {
+    let mut r = rig_unattended();
+    r.request(Request::HoldAll { rpm: 2040.0 }, 0);
+    heat(&mut r, 101.0, 1, 2);
+    r.request(Request::StepAll { by: 100.0 }, 1100);
+    assert_eq!(r.control.status().fixed, [(0, 2140.0), (1, 2140.0)]);
+    // Apart: from their average.
+    r.request(hold(0, 2000.0), 1200);
+    r.request(hold(1, 3000.0), 1200);
+    r.request(Request::StepAll { by: 100.0 }, 1300);
+    assert_eq!(r.control.status().fixed, [(0, 2600.0), (1, 2600.0)]);
+}
+
+#[test]
+fn a_fan_that_does_not_go_back_has_no_speed_and_does_not_count() {
+    let mut r = rig_unattended();
+    r.request(hold(0, 1400.0), 0);
+    r.smc.refuse("F0Md", 0x86);
+    r.request(Request::Release { fan: 0 }, 100);
+    r.request(hold(0, 1400.0), 200);
+    assert_eq!((r.fan(0), r.control.status().fixed), (FanControl::NotBack, vec![]));
+    for s in [1, 11, 21] {
+        heat(&mut r, 60.0, s - 1, s);
+        heat(&mut r, 101.0, s, s + 1);
+        heat(&mut r, 60.0, s + 1, s + 9);
+    }
+    assert!(!r.control.keeps_at_max());
 }
