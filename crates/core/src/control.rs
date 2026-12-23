@@ -551,6 +551,7 @@ impl Controller {
     ///   [`CURVE_EASE_RPM_PER_S`]. Asked for another speed meanwhile, it goes by that one;
     /// - when the guard acts too often it stays at its maximum until it is cool for long
     ///   ([`ControlStatus::kept_at_max`]), whatever speed it is asked for;
+    /// - a fan lost in the Mac's sleep that is asked for again follows its curve as edited since;
     /// - when no CPU or GPU sensor can be read, every fan goes back: [`BlindPolicy::Release`].
     pub fn unattended(mut self) -> Controller {
         self.unattended = true;
@@ -676,6 +677,11 @@ impl Controller {
             }
             Request::Curve { fan, curve } => {
                 if let Some(i) = self.slots.iter().position(|s| s.index == fan) {
+                    if self.unattended
+                        && let Some(Request::Follow { curve: lost, .. }) = &mut self.slots[i].wish
+                    {
+                        *lost = curve.clone();
+                    }
                     self.slots[i].own = curve;
                     if self.slots[i].along() {
                         self.go_along(smc, i);

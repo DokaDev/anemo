@@ -2579,3 +2579,20 @@ fn a_fan_lost_in_the_dark_while_the_guard_acts_is_asked_for_again_at_its_own_spe
     assert_eq!(r.ticks(41, 80), [70]);
     assert_eq!(r.fan(0), held(2500.0));
 }
+
+#[test]
+fn a_fan_lost_in_the_dark_is_asked_for_again_with_its_curve_as_edited_since() {
+    let edited = || Request::Curve { fan: 1, curve: Preset::Cool.curve() };
+    let again = |mut r: Rig| {
+        r.request(edited(), 40_000);
+        // Fan 0 has a speed: a curve for it is only what to go by along with another.
+        r.request(Request::Curve { fan: 0, curve: Preset::Cool.curve() }, 40_000);
+        r.smc.lock_manual(0);
+        r.wakes_for_its_user(41);
+        r.control.again(r.at(71_000))
+    };
+    let mut r = lost_in_the_dark();
+    r.control = r.control.unattended();
+    assert_eq!(again(r), [hold(0, 2500.0), follow(1, Preset::Cool)]);
+    assert_eq!(again(lost_in_the_dark()), [hold(0, 2500.0), follow(1, Preset::Balanced)], "attended, as it was");
+}
