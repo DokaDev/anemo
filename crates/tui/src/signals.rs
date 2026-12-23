@@ -4,6 +4,7 @@
 
 use std::io;
 
+use futures_util::FutureExt as _;
 use tokio::runtime::Runtime;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
@@ -52,6 +53,16 @@ impl Signals {
             _ = self.interrupt.recv() => Told::End,
             _ = self.quit.recv() => Told::End,
             _ = self.resumed.recv() => Told::Resumed,
+        }
+    }
+}
+
+impl Signals {
+    /// Forgets what the keys sent (Ctrl-C) while another program had the terminal: it was meant for
+    /// that one. Those to end that came otherwise are kept.
+    pub fn forget_keys(&mut self) {
+        for key in [&mut self.interrupt, &mut self.quit] {
+            while key.recv().now_or_never().flatten().is_some() {}
         }
     }
 }

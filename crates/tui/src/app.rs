@@ -1,7 +1,9 @@
 //! The app's state: the last snapshot, the histories behind the charts, the state of fan
 //! control, and what the keys do. Keys that act on a fan come back from [`App::on_key`] as a
-//! request for the device thread.
+//! request for the device thread, or for the daemon where this is a remote control for it
+//! ([`remote`]).
 
+pub mod remote;
 #[cfg(test)]
 mod tests;
 
@@ -15,15 +17,19 @@ use anemo_core::fan::{FanMode, FanReading};
 use anemo_core::history::Ring;
 use anemo_core::sample::Snapshot;
 use anemo_core::sensor::Group;
+use anemo_core::smc::SmcError;
 use anemo_core::system::Machine;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 
+use self::remote::Remote;
 use crate::config::Curves;
+use crate::daemon::remote::wire::Now;
 use crate::device::Message;
 use crate::format;
 use crate::icons::Icons;
 use crate::mode::{self, Choice, Mode, Shown};
+use crate::settings::Setting;
 use crate::slider::{Slider, Slides, shared_range};
 use crate::spin::Spin;
 use crate::theme::Theme;
@@ -41,6 +47,22 @@ pub enum ReadOnly {
     OtherAnemo,
     /// The control lease cannot be taken (its folder or files; `main` says why).
     NoLease,
+    /// A remote control that has no answer from the daemon yet, or for a moment.
+    Connecting,
+    /// No daemon is installed.
+    NoDaemon,
+    /// One is, and does not answer.
+    DaemonDown,
+    /// The daemon is gone, and left a fan held.
+    LeftHeld,
+    /// Another user installed the daemon.
+    NotAllowed,
+    /// The daemon and this window do not understand each other.
+    OtherProtocol,
+    /// The daemon has as many windows as it takes.
+    TooMany,
+    /// What is in the daemon's place cannot be trusted.
+    Unusable,
 }
 
 impl ReadOnly {
@@ -51,6 +73,16 @@ impl ReadOnly {
             ReadOnly::NoGuard => "read-only: no CPU temperature reads to guard a held fan with",
             ReadOnly::OtherAnemo => "read-only: another anemo controls the fans · this one can once it ends",
             ReadOnly::NoLease => "read-only: /var/run/anemo cannot be used · quit to see why",
+            ReadOnly::Connecting => "read-only: no answer from the anemo daemon yet · tried on",
+            ReadOnly::NoDaemon => "read-only: controlling the fans needs the daemon · anemo daemon install",
+            ReadOnly::DaemonDown => {
+                "read-only: the anemo daemon does not answer · anemo daemon install, or anemo --restore"
+            }
+            ReadOnly::LeftHeld => "read-only: the daemon is gone, a fan may be held still · anemo --restore",
+            ReadOnly::NotAllowed => "read-only: only the user who installed the daemon may control the fans",
+            ReadOnly::OtherProtocol => "read-only: the daemon is of another version · anemo daemon install",
+            ReadOnly::TooMany => "read-only: the daemon has too many windows · this one can once another closes",
+            ReadOnly::Unusable => "read-only: the daemon's socket in /var/run/anemo cannot be trusted",
         }
     }
 }
@@ -142,6 +174,16 @@ pub struct App {
     /// A daemon is installed: what does not go back is tried on by it too, once anemo ends, and
     /// `--restore` is refused while it runs.
     pub daemon: bool,
+    /// The daemon as this window knows it over its socket: this is then a remote control for it, or
+    /// shows what it says.
+    pub remote: Option<Remote>,
+    /// The daemon's install is offered, and waits for a `y`; and that was said.
+    pub offer: bool,
+    pub install: bool,
+    /// There is a terminal to ask for the password in.
+    pub can_install: bool,
+    /// The fans the daemon holds at a speed, when only its file tells ([`Other::Daemon`]).
+    pub daemon_fixed: Vec<u8>,
     /// The hottest CPU or GPU sensor smoothed as curves read it, for the curve page.
     smoothed: Option<f64>,
     /// How far each fan's drawing has turned.
@@ -206,6 +248,11 @@ impl App {
             no_lease: None,
             other_anemo: None,
             daemon: false,
+            remote: None,
+            offer: false,
+            install: false,
+            can_install: false,
+            daemon_fixed: Vec::new(),
             smoothed: None,
             spin: Spin::default(),
             spin_area: Cell::new(None),
@@ -240,6 +287,7 @@ impl App {
     pub fn set_control(&mut self, control: Result<ControlStatus, ReadOnly>, other_app: bool) {
         self.control = control;
         self.other_app = other_app;
+        self.settle();
     }
 
     pub fn control(&self) -> Option<&ControlStatus> {
@@ -284,14 +332,17 @@ impl App {
         self.control().and_then(|c| c.fan(index))
     }
 
-    /// Whether anemo owns a fan: it must hand it back.
+    /// Whether anemo owns a fan: it must hand it back. A remote control owns none.
     pub fn owns_any(&self) -> bool {
-        self.control().is_some_and(|c| c.fans.iter().any(|(_, f)| f.owned()))
+        self.remote.is_none() && self.control().is_some_and(|c| c.fans.iter().any(|(_, f)| f.owned()))
     }
 
     /// Whether this fan's mode reads manual although anemo does not own it: another program
     /// holds it, or an anemo that was killed.
     pub fn is_held_elsewhere(&self, index: u8) -> bool {
+        if let Some(fan) = self.remote.as_ref().and_then(|remote| remote.fan(index)) {
+            return fan.now == Now::Elsewhere;
+        }
         let Some(snapshot) = &self.snapshot else { return false };
         snapshot.fans.iter().any(|f| {
             f.index == index
@@ -364,7 +415,7 @@ impl App {
     /// with heat, and why one is held that nobody asked for.
     fn on_control(&mut self, new: ControlStatus) {
         self.no_lease = None;
-        if self.read_only().is_some_and(|why| why != ReadOnly::View) {
+        if matches!(self.read_only(), Some(ReadOnly::NoGuard | ReadOnly::OtherAnemo | ReadOnly::NoLease)) {
             self.notice = Some("the other anemo ended: this one controls the fans now".into());
         }
         if let Ok(old) = &self.control {
@@ -433,6 +484,7 @@ impl App {
             self.fans[i].push(fan.actual);
         }
         self.snapshot = Some(snapshot);
+        self.settle();
     }
 
     pub fn group_history(&self, group: Group) -> Option<&Ring> {
@@ -542,12 +594,16 @@ impl App {
 
     /// How a fan runs: Mac, Fixed or Curve (or on its way), held elsewhere, not back, or nobody's.
     pub fn shown(&self, fan: &FanReading) -> Shown {
+        if let Some(shown) = self.shown_by_daemon(fan) {
+            return shown;
+        }
         if self.is_the_daemons(fan.index) {
+            let mode = if self.daemon_fixed.contains(&fan.index) { Mode::Fixed } else { Mode::Curve };
             let stuck = self.daemons().is_some_and(|d| d.stuck.contains(&fan.index));
             return match fan.mode {
                 _ if stuck => Shown::NotBack,
-                Some(FanMode::Manual) => Shown::In(Mode::Curve, fan.target),
-                _ => Shown::Going(Mode::Curve),
+                Some(FanMode::Manual) => Shown::In(mode, fan.target),
+                _ => Shown::Going(mode),
             };
         }
         let follows = self.curves.fan(fan.index).follow || self.along_with(fan.index).is_some();
@@ -585,7 +641,9 @@ impl App {
             }
             Slides::All => (self.shown_together(), self.control().is_some_and(|c| !c.along.is_empty())),
         };
-        if mode == Mode::Curve && matches!(now, Some(Shown::In(Mode::Curve, _))) && !along {
+        // Unless it was just asked to be something else.
+        let wished = self.wished_mode(slides).is_some_and(|wished| wished != Mode::Curve);
+        if mode == Mode::Curve && matches!(now, Some(Shown::In(Mode::Curve, _))) && !along && !wished {
             return None;
         }
         let request = self.manual(request)?;
@@ -634,6 +692,9 @@ impl App {
         {
             return Some(rpm);
         }
+        if let Some(rpm) = self.wished_speed(slides) {
+            return Some(rpm);
+        }
         match slides {
             Slides::Fan { index, .. } => self.fan_control(index).and_then(FanControl::target),
             Slides::All => self.held_together(),
@@ -670,7 +731,7 @@ impl App {
         }
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                self.notice = None;
+                (self.notice, self.offer) = (None, false);
                 self.drag = None;
                 // A mode word is a button: pressed and let go on it, it picks that mode (a press
                 // alone, as a click that only brings the window forward, picks nothing).
@@ -686,7 +747,7 @@ impl App {
                     return None;
                 }
                 if let Some(why) = self.read_only() {
-                    self.notice = Some(self.read_only_words(why));
+                    self.refuse(why);
                     return None;
                 }
                 self.drag = Some(Drag { slider, last: None });
@@ -754,6 +815,11 @@ impl App {
             self.quit = true;
             return None;
         }
+        if std::mem::take(&mut self.offer) {
+            // Any other key is a no, and does nothing else: it was not meant for the fans.
+            self.install = key.code == KeyCode::Char('y');
+            return None;
+        }
         if self.help {
             match key.code {
                 KeyCode::Char('q') => self.quit = true,
@@ -803,6 +869,19 @@ impl App {
         // The point may belong to the fan picked before.
         self.point = self.point.min(points - 1);
         let before = self.curves.fan(fan).curve;
+        // What the daemon has cannot be edited here while it does not hear of it.
+        let changes = match code {
+            KeyCode::Up | KeyCode::Down | KeyCode::Enter => true,
+            KeyCode::Char(c) => "HLkjKJndpfa".contains(c),
+            _ => false,
+        };
+        if let Some(why) = self.read_only()
+            && self.daemons_curves()
+            && changes
+        {
+            self.refuse(why);
+            return None;
+        }
         let mut edited = true;
         match code {
             KeyCode::Char('[') => {
@@ -851,7 +930,7 @@ impl App {
             }
             KeyCode::Enter | KeyCode::Char('f') => {
                 if let Some(why) = self.read_only() {
-                    self.notice = Some(self.read_only_words(why));
+                    self.refuse(why);
                     return None;
                 }
                 self.curves.fan_mut(fan).follow = true;
@@ -912,6 +991,8 @@ impl App {
                     let now = if nobodys { Some(Mode::Mac) } else { shown.mode() };
                     (Slides::Fan { position: self.selected, index: fan.index }, now)
                 };
+                // Pressed again before the daemon answered: on from what was asked.
+                let now = self.wished_mode(slides).or(now);
                 let next = now.map_or(Mode::Mac, Mode::next);
                 return self.choose(slides, next);
             }
@@ -924,11 +1005,16 @@ impl App {
     /// by hand no longer follows its curve as anemo starts either.
     fn manual(&mut self, request: Request) -> Option<Request> {
         if let Some(why) = self.read_only() {
-            self.notice = Some(self.read_only_words(why));
+            self.refuse(why);
             return None;
         }
+        // The daemon may be told to leave a fan that another has now, and it waits for.
+        let set = |fan| {
+            let its = self.remote.as_ref().and_then(|remote| remote.fan(fan));
+            its.is_some_and(|its| its.setting != Some(Setting::Mac))
+        };
         match request {
-            Request::Release { fan } if self.is_held_elsewhere(fan) => {
+            Request::Release { fan } if self.is_held_elsewhere(fan) && !set(fan) => {
                 self.notice = Some(elsewhere_words(fan, self.other_anemo.as_ref(), self.read_only().is_none()));
                 return None;
             }
@@ -1018,6 +1104,8 @@ pub fn control_error(e: ControlError) -> String {
         ControlError::Timeout => "the firmware kept it".into(),
         ControlError::TakenBack => "the system kept taking it back".into(),
         ControlError::Blind => "no CPU temperature reads".into(),
+        // No answer the SMC refuses with: the daemon does not say which it was.
+        ControlError::Refused(SmcError::Result(0)) => "the SMC refused".into(),
         ControlError::Refused(e) => format!("the SMC refused ({e})"),
     }
 }

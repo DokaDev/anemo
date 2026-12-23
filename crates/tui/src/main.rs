@@ -1,5 +1,9 @@
-//! anemo: fans and temperatures of your Apple Silicon Mac, in the terminal, and with root, the
-//! fans held at a speed.
+//! anemo: fans and temperatures of your Apple Silicon Mac, in the terminal, and the fans held at a
+//! speed.
+//!
+//! The daemon holds them: the app is a remote control for it, needs no root, and never writes to the
+//! SMC (`app::remote`). As root without a daemon, or with one from before 0.5, it takes the fans
+//! itself, and the rest of this is about that.
 //!
 //! The SMC belongs to the device thread (`device`), which reads it every interval and carries
 //! out fan requests; the UI draws what it sends. Ending that thread hands back every fan
@@ -41,13 +45,14 @@ mod tests;
 use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::mem::ManuallyDrop;
+use std::os::unix::net::UnixStream;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
-use anemo_core::control::Controller;
+use anemo_core::control::{Controller, Request};
 use anemo_core::sample::{Sampler, Snapshot, fan_count};
 use anemo_core::smc::{AppleSmc, SmcError, SmcIo};
 use anemo_core::system::{self, Machine};
@@ -65,6 +70,7 @@ use crate::app::{App, Other, ReadOnly};
 use crate::cli::{Daemon, Parsed};
 use crate::daemon::aside::{self, Link};
 use crate::daemon::install::{self, Launchctl, Places};
+use crate::daemon::remote::client::{Client, News};
 use crate::device::{Command, Device, Message};
 use crate::edits::{CurveFiles, Edits, saved_curves};
 use crate::elevate::{Screen, Step, Want};
@@ -145,9 +151,14 @@ fn anemo() -> ExitCode {
     };
     // An SMC that does not open ended anemo above, before any password: root would not open it.
     let has_fans = !sampler.read_fans().is_empty();
-    let allowed = match allowed(&opts, |want| step(want, has_fans)) {
-        Ok(allowed) => allowed,
-        Err(step) => return ask_or_say(step, "controlling the fans", &args),
+    let root = system::is_root();
+    let allowed = if (root || !asked) && is_remote(&opts, root, has_fans, || which_daemon(&Places::system())) {
+        Err(ReadOnly::Connecting)
+    } else {
+        match allowed(&opts, |want| step(want, has_fans)) {
+            Ok(allowed) => allowed,
+            Err(step) => return ask_or_say(step, "controlling the fans", &args),
+        }
     };
     let mac = Mac {
         lease_dir: lease::DIR.into(),
@@ -178,7 +189,8 @@ struct Mac {
     installed: fn() -> Option<Option<String>>,
 }
 
-/// From an SMC that is open to the end of the screen, with the fans handed back.
+/// From an SMC that is open to the end of the screen, with the fans handed back. Not allowed for
+/// [`ReadOnly::Connecting`], it is a remote control for the daemon.
 fn on_screen<S: SmcIo + Send + 'static>(
     mut sampler: Sampler<S>,
     allowed: Result<(), ReadOnly>,
@@ -191,6 +203,8 @@ fn on_screen<S: SmcIo + Send + 'static>(
     // The daemon steps aside for as long as this is kept: until the fans are handed back below, or
     // until this process is gone, however it ends.
     let link = Arc::new(Link::new(&lease_dir, lease_owner));
+    let watches = has_fans && matches!(allowed, Err(ReadOnly::Connecting | ReadOnly::View));
+    let remote_dir = lease_dir.clone();
     if allowed.is_ok()
         && has_fans
         && let Some(why) = link.ask(ASIDE_WITHIN, || {
@@ -212,12 +226,16 @@ fn on_screen<S: SmcIo + Send + 'static>(
     }
     app.icons = if opts.icons { Icons::NERD } else { Icons::NONE };
     app.set_control(control.as_ref().map(Controller::status).map_err(|r| *r), other_app);
+    if watches {
+        app.follow_daemon();
+        app.can_install = io::stdin().is_terminal();
+    }
     let files = CurveFiles { own: curves.as_deref(), daemon: &place };
     let edits = Edits::open(&mut app, files);
     app.on_snapshot(first, 0);
-    let installed = installed();
-    app.daemon = installed.is_some();
-    app.notice = app.notice.take().or(other_version(installed, env!("CARGO_PKG_VERSION")));
+    let its = installed();
+    app.daemon = its.is_some();
+    app.notice = app.notice.take().or(other_version(its, env!("CARGO_PKG_VERSION")));
     let has_daemon = app.daemon;
     // In control, the fans whose curve is followed as anemo starts.
     let follow = if control.is_ok() { saved_curves(&app) } else { Vec::new() };
@@ -253,8 +271,13 @@ fn on_screen<S: SmcIo + Send + 'static>(
             return ExitCode::FAILURE;
         }
     };
+    let (tell, news) = mpsc::unbounded_channel();
+    let client = watches.then(|| Client::start(&remote_dir, lease_owner, move |news| drop(tell.send(news))));
+    let client = client.and_then(|client| client.map_err(|e| say(format!("cannot reach the daemon: {e}"))).ok());
+    let window = client.map(|client| Window { client, marker: remote_dir.join(lease::MARKER), installed });
+    let inbox = Inbox { messages, news, signals };
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
-        runtime.block_on(run(app, messages, commands.clone(), files, edits, signals))
+        runtime.block_on(run(app, inbox, commands.clone(), files, edits, window))
     }));
     // Ending the device thread hands back every fan anemo holds: wait for it, whatever happened.
     if outcome.as_ref().map_or(true, |ended| ended.owned) {
@@ -369,6 +392,58 @@ fn allowed(opts: &cli::Opts, step: impl FnOnce(Want) -> Step) -> Result<Result<(
         Step::NoFans => Ok(Err(ReadOnly::NoFans)),
         step => Err(step),
     }
+}
+
+/// Which daemon there is, as far as it matters for who holds the fans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum There {
+    None,
+    /// One from before 0.5.
+    Old,
+    /// One that windows control, whether it answers now or not.
+    New,
+}
+
+fn which_daemon(places: &Places) -> There {
+    if old_daemon(places) {
+        There::Old
+    } else if places.installed().is_some() || listens(&places.lease_dir) {
+        There::New
+    } else {
+        There::None
+    }
+}
+
+/// Whether the screen is a remote control for the daemon. With root too: what is set must not be
+/// lost, and a daemon that does not answer must not find its fans taken. A user also gets one with
+/// none installed: it can be, from there.
+fn is_remote(opts: &cli::Opts, root: bool, has_fans: bool, daemon: impl FnOnce() -> There) -> bool {
+    has_fans
+        && !opts.view
+        && match daemon() {
+            There::New => true,
+            There::Old => false,
+            There::None => !root,
+        }
+}
+
+/// Whether the daemon is one from before 0.5, which has no socket for windows: anemo then takes the
+/// fans itself, and that one steps aside.
+fn old_daemon(places: &Places) -> bool {
+    let version = places.installed().flatten();
+    version.is_some_and(|its| before_windows(&its, env!("CARGO_PKG_VERSION"))) && !listens(&places.lease_dir)
+}
+
+fn before_windows(version: &str, this: &str) -> bool {
+    let mut numbers = version.split('.').map(|n| n.parse::<u32>().ok());
+    let first = (numbers.next().flatten(), numbers.next().flatten());
+    version != this && matches!(first, (Some(major), Some(minor)) if (major, minor) < (0, 5))
+}
+
+/// Whether there is a daemon's socket for windows with someone behind it, whoever may use it.
+fn listens(dir: &Path) -> bool {
+    let gone = |e: io::Error| matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused);
+    !UnixStream::connect(dir.join(daemon::remote::SOCKET)).is_err_and(gone)
 }
 
 /// Asks for root through sudo, for `what`, or says why it cannot. On success this process becomes
@@ -626,6 +701,8 @@ struct Found {
     alive: Option<Vec<u32>>,
     /// They were asked for just now.
     asked: bool,
+    /// The fans the daemon says it holds at a speed.
+    fixed: Vec<u8>,
 }
 
 fn look_who_else(known: Option<Vec<u32>>) -> Found {
@@ -637,11 +714,19 @@ fn look_who_else(known: Option<Vec<u32>>) -> Found {
 fn look_in(dir: &Path, owner: u32, known: Option<Vec<u32>>, ask: impl FnOnce() -> Option<Vec<u32>>) -> Found {
     let told = |alive: &[u32]| daemon::Status::read(dir, owner, alive);
     if let Some(told) = known.as_deref().and_then(told).filter(|told| system::is_alive(told.pid)) {
-        return Found { other: who_else(Some(told), known.clone()), alive: known, asked: false };
+        let fixed = fixed(&told);
+        return Found { other: who_else(Some(told), known.clone()), alive: known, asked: false, fixed };
     }
     let alive = ask();
-    let other = who_else(told(alive.as_deref().unwrap_or_default()), alive.clone());
-    Found { other, alive, asked: true }
+    let told = told(alive.as_deref().unwrap_or_default());
+    let fixed = told.as_ref().map(fixed).unwrap_or_default();
+    Found { other: who_else(told, alive.clone()), alive, asked: true, fixed }
+}
+
+/// The fans the daemon holds at a speed, by its words.
+fn fixed(told: &daemon::Status) -> Vec<u8> {
+    let held = told.fans.iter().filter(|(_, how)| how.starts_with("held at its speed"));
+    held.filter_map(|(fan, _)| fan.parse().ok()).collect()
 }
 
 /// What to say as anemo opens when the daemon is of another version: both go on working together.
@@ -747,22 +832,48 @@ struct Ended {
     not_handed: Option<String>,
 }
 
+/// What comes to the UI besides keys.
+struct Inbox {
+    messages: mpsc::Receiver<Message>,
+    news: mpsc::UnboundedReceiver<News>,
+    signals: Signals,
+}
+
+/// A window's end of the daemon's socket.
+struct Window {
+    client: Client,
+    /// Is there while a fan is held, or was left so.
+    marker: PathBuf,
+    installed: fn() -> Option<Option<String>>,
+}
+
+impl Window {
+    /// Sends what was asked for in `app`, as far as it can go now.
+    fn send(&self, app: &mut App) {
+        while let Some(request) = app.next_request() {
+            if let Err(why) = self.client.send(request) {
+                app.not_sent(why);
+            }
+        }
+    }
+}
+
 /// Runs the UI. At its end the daemon has its curves: before the lease is let go, since one that
 /// started meanwhile waits for that, and reads them then.
 async fn run(
     mut app: App,
-    mut messages: mpsc::Receiver<Message>,
+    mut inbox: Inbox,
     commands: std_mpsc::Sender<Command>,
     files: CurveFiles<'_>,
     mut edits: Edits,
-    mut signals: Signals,
+    window: Option<Window>,
 ) -> Ended {
     let result = match open_terminal() {
         // Never dropped: ratatui's Terminal prints from its drop when it cannot show the cursor,
         // and printing to a dead terminal panics (see install_panic_hook).
         Ok(terminal) => {
             let mut terminal = ManuallyDrop::new(terminal);
-            event_loop(&mut terminal, &mut app, &mut messages, &commands, files, &mut edits, &mut signals).await
+            event_loop(&mut terminal, &mut app, &mut inbox, &commands, files, &mut edits, window.as_ref()).await
         }
         Err(e) => Err(e),
     };
@@ -773,9 +884,42 @@ async fn run(
 
 /// The full-screen terminal, set up without ratatui's panic hook (see `install_panic_hook`).
 fn open_terminal() -> io::Result<DefaultTerminal> {
-    enable_raw_mode()?;
-    execute!(io::stdout(), EnterAlternateScreen, MouseOn)?;
+    enter_screen()?;
     Terminal::new(CrosstermBackend::new(io::stdout()))
+}
+
+fn enter_screen() -> io::Result<()> {
+    enable_raw_mode()?;
+    execute!(io::stdout(), EnterAlternateScreen, MouseOn)
+}
+
+/// Installs the daemon from the open screen, which gives the terminal to sudo for as long and then
+/// has it back. What to say when it was not installed.
+async fn install_from_screen(signals: &mut Signals) -> io::Result<Option<String>> {
+    // Whoever still reads the keys for the screen lets go of them first: they are for sudo.
+    let _ = crossterm::event::poll(Duration::from_millis(100));
+    restore_terminal();
+    say("installing the anemo daemon: sudo asks for your password…");
+    let anemo = std::env::current_exe().and_then(std::path::absolute);
+    let args = ["daemon", "install"].map(OsString::from);
+    let started = anemo.and_then(|anemo| elevate::as_root(&anemo, &args, system::is_root()).spawn());
+    let (tell, ended) = tokio::sync::oneshot::channel();
+    let ended = match started {
+        Ok(mut child) => {
+            // Signals are taken in meanwhile.
+            std::thread::Builder::new().name("install".into()).spawn(move || drop(tell.send(child.wait())))?;
+            ended.await.map_err(io::Error::other).flatten()
+        }
+        Err(e) => Err(e),
+    };
+    time::sleep(Duration::from_millis(50)).await;
+    signals.forget_keys();
+    enter_screen()?;
+    Ok(match ended {
+        Ok(status) if status.success() => None,
+        Ok(_) => Some("the daemon was not installed: the terminal says why once anemo ends".into()),
+        Err(e) => Some(format!("cannot run sudo: {e}")),
+    })
 }
 
 /// Looks whether another anemo runs that may hold a fan. It goes by the processes: the lock says
@@ -802,6 +946,9 @@ impl Others {
     /// [`OTHER_ANEMO_EVERY`]. While it is the daemon, `ask` is given the processes known already
     /// every [`DAEMON_EVERY`] in between, and starts none itself.
     fn look(&mut self, app: &mut App, now: Instant, ask: impl FnOnce(Option<Vec<u32>>) -> Found + Send + 'static) {
+        if app.knows_who() {
+            return;
+        }
         let Some(fans) = app.others_doing() else {
             (app.other_anemo, self.fans, self.alive) = (None, None, None);
             return;
@@ -827,7 +974,10 @@ impl Others {
     /// Takes in what came of it.
     fn found(&mut self, app: &mut App, found: Found, now: Instant) {
         self.asking = false;
-        app.other_anemo = found.other;
+        if app.knows_who() {
+            return;
+        }
+        (app.other_anemo, app.daemon_fixed) = (found.other, found.fixed);
         if found.asked {
             self.alive = found.alive.map(|alive| (alive, now));
         }
@@ -837,12 +987,28 @@ impl Others {
 async fn event_loop(
     terminal: &mut DefaultTerminal,
     app: &mut App,
-    messages: &mut mpsc::Receiver<Message>,
+    Inbox { messages, news, signals }: &mut Inbox,
     commands: &std_mpsc::Sender<Command>,
     files: CurveFiles<'_>,
     edits: &mut Edits,
-    signals: &mut Signals,
+    window: Option<&Window>,
 ) -> io::Result<()> {
+    // The device thread outlives this loop; a failed send means it died, which the next message
+    // reports.
+    let carry_out = |app: &mut App, edits: &mut Edits, request: Option<Request>| match window {
+        Some(window) => {
+            request.into_iter().for_each(|request| app.ask(request));
+            window.send(app);
+        }
+        None => edits.carry_out(app, files, request, |request| {
+            let _ = commands.send(Command::Control(request));
+        }),
+    };
+    let watch = |app: &mut App| {
+        if let Some(window) = window {
+            app.watch_remote(Instant::now(), || window.marker.exists());
+        }
+    };
     let began = Instant::now();
     let mut events = EventStream::new();
     let mut saved_at = Instant::now();
@@ -861,6 +1027,7 @@ async fn event_loop(
         others.look(app, Instant::now(), who_else);
         app.advance_spin(Instant::now());
         app.watch_unlock(Instant::now());
+        watch(app);
         if !std::mem::take(&mut only_turns) || app.spins_anew() {
             let drawn = terminal.draw(|frame| {
                 ui::render(frame, app);
@@ -884,29 +1051,31 @@ async fn event_loop(
             },
             event = events.next() => match event {
                 Some(Ok(Event::Key(key))) if key.kind == KeyEventKind::Press => {
+                    watch(app);
                     let request = app.on_key(key);
-                    // The device thread outlives this loop; a failed send means it died, which the
-                    // next message reports.
-                    edits.carry_out(app, files, request, |request| {
-                        let _ = commands.send(Command::Control(request));
-                    });
+                    carry_out(app, edits, request);
                     if app.mouse != mouse_on {
                         mouse_on = app.mouse;
                         let _ = if mouse_on { execute!(io::stdout(), MouseOn) } else { execute!(io::stdout(), MouseOff) };
                     }
                 }
                 Some(Ok(Event::Mouse(mouse))) => {
+                    watch(app);
                     let request = app.on_mouse(mouse);
-                    // The device thread outlives this loop; a failed send means it died, which the
-                    // next message reports.
-                    edits.carry_out(app, files, request, |request| {
-                        let _ = commands.send(Command::Control(request));
-                    });
+                    carry_out(app, edits, request);
                 }
                 Some(Ok(_)) => {}
                 Some(Err(e)) => break Err(e),
                 None => break Ok(()),
             },
+            Some(news) = news.recv() => {
+                if !app.daemons_curves() {
+                    // Those drawn so far are the user's own; from the daemon's state on, its are shown.
+                    edits.save(app, files);
+                }
+                app.on_news(news, Instant::now());
+                carry_out(app, edits, None);
+            }
             Some(found) = others.answers.recv() => others.found(app, found, Instant::now()),
             _ = frames.tick(), if app.spin_drawn() => only_turns = true,
             told = signals.next() => match told {
@@ -924,6 +1093,24 @@ async fn event_loop(
         }
         if app.quit {
             break Ok(());
+        }
+        if std::mem::take(&mut app.install)
+            && let Some(window) = window
+        {
+            edits.save(app, files);
+            drop(events);
+            let not = install_from_screen(signals).await;
+            events = EventStream::new();
+            match not.and_then(|not| terminal.clear().map(|()| not)) {
+                Ok(not) => app.notice = not,
+                Err(e) => break Err(e),
+            }
+            mouse_on = true;
+            if !app.mouse {
+                mouse_on = false;
+                let _ = execute!(io::stdout(), MouseOff);
+            }
+            app.daemon = (window.installed)().is_some();
         }
         if edits.unsaved(app, saved_at.elapsed()) {
             edits.save(app, files);
