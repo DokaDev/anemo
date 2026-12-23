@@ -125,6 +125,8 @@ pub struct State {
     pub fans: Vec<Fan>,
     /// What keeps the daemon from running the fans as they are set, when something does.
     pub overruled: Option<Overruled>,
+    /// About when that ends, or the daemon tries again, in seconds since 1970, when it is known.
+    pub until: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -138,6 +140,9 @@ pub struct Fan {
     pub now: Now,
     /// The fan it goes along with: nobody set this one, but the Mac runs none while that is held.
     pub along: Option<u8>,
+    /// About when the daemon tries for it again, in seconds since 1970: it is to be held and is not,
+    /// for the reason in `now`.
+    pub again: Option<u64>,
 }
 
 /// What becomes of a fan at the moment. The speeds are not here: a window reads them itself.
@@ -187,6 +192,14 @@ pub enum Overruled {
     BadSettings,
     /// An anemo that controls the fans itself has them.
     Aside,
+    /// The SMC does not open or answer.
+    NoSmc,
+    /// A fan that is to be held does not read.
+    FanUnread,
+    /// The daemon hung a while ago, and waits before it goes on.
+    Hung,
+    /// Something else is in the way, which the daemon's log tells.
+    Trouble,
     /// One that this version does not know. Only received.
     #[serde(other)]
     Unknown,
@@ -264,6 +277,8 @@ struct StateLine {
     fans: Vec<FanLine>,
     #[serde(skip_serializing_if = "Option::is_none")]
     overruled: Option<Overruled>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    until: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -278,6 +293,8 @@ struct FanLine {
     now: Now,
     #[serde(skip_serializing_if = "Option::is_none")]
     along: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    again: Option<u64>,
 }
 
 /// The line, without its end. `None` when it is longer than the other side reads.
@@ -411,9 +428,15 @@ impl StateLine {
                 since: fan.since,
                 now: fan.now,
                 along: fan.along,
+                again: fan.again,
             }
         };
-        StateLine { revision: state.revision, fans: state.fans.iter().map(fan).collect(), overruled: state.overruled }
+        StateLine {
+            revision: state.revision,
+            fans: state.fans.iter().map(fan).collect(),
+            overruled: state.overruled,
+            until: state.until,
+        }
     }
 
     fn checked(self) -> Option<State> {
@@ -433,9 +456,10 @@ impl StateLine {
                 since: fan.since,
                 now: fan.now,
                 along: fan.along,
+                again: fan.again,
             })
         };
         let fans = self.fans.into_iter().map(fan).collect::<Option<_>>()?;
-        Some(State { revision: self.revision, fans, overruled: self.overruled })
+        Some(State { revision: self.revision, fans, overruled: self.overruled, until: self.until })
     }
 }

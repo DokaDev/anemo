@@ -40,8 +40,8 @@ pub struct Keep {
     /// The file could not be read: every fan is the Mac's, and it is put aside before another is
     /// written.
     broken: bool,
-    /// How many fans the Mac has: until that is known, as many as there can be.
-    pub count: u8,
+    /// How many fans the Mac has, once that is known.
+    pub count: Option<u8>,
     /// When to write what changed since it was written.
     unsaved: Option<Instant>,
     /// That a fan is the Mac's again is part of it.
@@ -73,7 +73,7 @@ impl Keep {
             owner,
             settings: Settings::default(),
             broken: false,
-            count: MAX_FANS,
+            count: None,
             unsaved: None,
             owed: false,
             next: Instant::now(),
@@ -111,6 +111,11 @@ impl Keep {
         &self.settings
     }
 
+    /// Whether the settings could not be read, and none were set since.
+    pub fn broken(&self) -> bool {
+        self.broken
+    }
+
     /// Whether a fan is to be held.
     pub fn wants_any(&self) -> bool {
         self.settings.fans().any(|(_, fan)| fan.setting != Setting::Mac)
@@ -123,7 +128,7 @@ impl Keep {
     /// Each time a fan is no more to be the Mac's counts as a take, whatever the daemon is at: it is
     /// taken now or soon. Not while the Mac has them because of too many.
     pub fn change(&mut self, request: &Request, log: &mut Log<'_>) -> Result<Change, Refusal> {
-        let new = remote::apply(&self.settings, request, self.count, unix_now())?;
+        let new = remote::apply(&self.settings, request, self.count.unwrap_or(MAX_FANS), unix_now())?;
         let now = Instant::now();
         if new.revision() == self.settings.revision() {
             // Asked for again, it is tried to be written again.

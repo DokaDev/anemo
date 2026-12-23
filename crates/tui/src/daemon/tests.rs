@@ -8,6 +8,7 @@ use anemo_core::curve::Preset;
 use anemo_core::smc::fake::FakeSmc;
 use anemo_core::smc::{Key, KeyInfo};
 
+use super::remote::client;
 use super::*;
 use crate::config::{Curves, FanCurve};
 use crate::settings::Rpm;
@@ -85,8 +86,7 @@ impl Scratch {
             "SIGTERM"
         };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(skips).build().unwrap();
-        let (_ask, requests) = mpsc::channel(1);
-        let status = runtime.block_on(run(&setup, open, &mut log, requests, stop));
+        let status = runtime.block_on(run(&setup, open, &mut log, stop));
         drop(log);
         (status, said.into_inner())
     }
@@ -100,8 +100,7 @@ impl Scratch {
         open: impl Fn() -> Result<S, SmcError>,
         script: impl AsyncFnOnce(&Remote),
     ) -> (u8, String) {
-        let (ask, requests) = mpsc::channel(32);
-        let remote = Remote { ask, said: RefCell::default() };
+        let remote = Remote { dir: setup.lease_dir.clone(), owner: setup.owner, said: RefCell::default() };
         let mut log = Log::new(|line| {
             let mut said = remote.said.borrow_mut();
             said.push_str(line);
@@ -112,15 +111,16 @@ impl Scratch {
             "SIGTERM"
         };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(skips).build().unwrap();
-        let status = runtime.block_on(run(&setup, open, &mut log, requests, stop));
+        let status = runtime.block_on(run(&setup, open, &mut log, stop));
         drop(log);
         (status, remote.said.into_inner())
     }
 }
 
-/// What asks the daemon of a script for things, and sees its log.
+/// What asks the daemon of a script for things over its socket, and sees its log.
 struct Remote {
-    ask: mpsc::Sender<wire::Ask>,
+    dir: PathBuf,
+    owner: u32,
     said: RefCell<String>,
 }
 
@@ -144,7 +144,18 @@ impl Remote {
     /// Asks, without waiting for the answer.
     fn send(&self, request: wire::Request) -> std_mpsc::Receiver<wire::Answer> {
         let (answer, answers) = std_mpsc::channel();
-        self.ask.try_send(wire::Ask { request, answer }).unwrap();
+        let (dir, owner) = (self.dir.clone(), self.owner);
+        thread::spawn(move || {
+            let until = Instant::now() + NEVER;
+            let answered = loop {
+                match client::request(&dir, owner, request.clone(), NEVER) {
+                    // It may only just start.
+                    Err(client::Apart::NoDaemon) if Instant::now() < until => thread::sleep(Duration::from_millis(5)),
+                    answered => break answered,
+                }
+            };
+            let _ = answer.send(answered.expect("an answer"));
+        });
         answers
     }
 
@@ -186,6 +197,7 @@ fn setup(top: &Path) -> Setup {
         retry_first: Duration::from_millis(20),
         soon: Duration::from_millis(20),
         interval: Duration::from_millis(20),
+        user: Arc::new(|| None),
         pulse: Arc::default(),
     }
 }
@@ -807,8 +819,8 @@ fn the_log_says_a_line_once_in_a_row_and_when() {
 /// As the daemon is set up on a Mac, but in the scratch folder.
 fn as_shipped(top: &Path) -> Setup {
     let test = setup(top);
-    let Setup { lease_dir, owner, settings, curves, boot, .. } = test;
-    Setup { lease_dir, owner, settings, curves, ..Setup::system(boot) }
+    let Setup { lease_dir, owner, settings, curves, boot, user, .. } = test;
+    Setup { lease_dir, owner, settings, curves, user, ..Setup::system(boot) }
 }
 
 #[test]
@@ -1510,9 +1522,8 @@ fn a_second_daemon_ends_and_leaves_the_first_its_socket() {
                     let mut said = String::new();
                     let mut log = Log::new(|line| said.push_str(line));
                     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-                    let (_ask, requests) = mpsc::channel(1);
                     let never = std::future::pending();
-                    let code = runtime.block_on(run(&setup(&top), || Ok(smc.clone()), &mut log, requests, never));
+                    let code = runtime.block_on(run(&setup(&top), || Ok(smc.clone()), &mut log, never));
                     drop(log);
                     (code, said)
                 }));
@@ -2016,4 +2027,362 @@ fn a_request_while_it_waits_to_try_again_has_it_try_once_at_once_but_only_so_oft
         assert_eq!(opens.get(), 1 + keep::MAX_TAKES);
     });
     assert!(log.contains("trying again in 1200 s"), "the waits go on getting longer: {log}");
+}
+
+/// An answer, and the revision of the state that was seen by then.
+type Answered = (wire::Answer, Option<u64>);
+
+/// A window, connected for as long as this lives, and what it was told last.
+struct Window {
+    client: client::Client,
+    told: Arc<Mutex<(Option<wire::State>, Vec<Answered>)>>,
+}
+
+impl Window {
+    fn open(s: &Scratch) -> Window {
+        let told: Arc<Mutex<(Option<wire::State>, Vec<Answered>)>> = Arc::default();
+        let (theirs, setup) = (told.clone(), setup(&s.0));
+        let tell = move |news| {
+            let mut told = theirs.lock().unwrap();
+            match news {
+                client::News::State(state) => told.0 = Some(state),
+                client::News::Answer(answer) => {
+                    let seen = told.0.as_ref().map(|state| state.revision);
+                    told.1.push((answer, seen));
+                }
+                client::News::Connected(_) => {}
+                client::News::Apart(_) => told.0 = None,
+            }
+        };
+        Window { client: client::Client::start(&setup.lease_dir, setup.owner, tell).unwrap(), told }
+    }
+
+    fn state(&self) -> Option<wire::State> {
+        self.told.lock().unwrap().0.clone()
+    }
+
+    fn sees(&self, what: impl Fn(&wire::State) -> bool) -> bool {
+        self.state().is_some_and(|state| what(&state))
+    }
+}
+
+fn overruled(why: Overruled) -> impl Fn(&wire::State) -> bool {
+    move |state| state.overruled == Some(why)
+}
+
+#[test]
+fn two_windows_change_the_fans_and_both_see_it_and_closed_they_leave_them_so() {
+    let s = Scratch::new();
+    let smc = Arc::new(FakeSmc::m3_pro());
+    all_read(&smc, 60.0);
+    let (code, log) = s.scripted(
+        setup(&s.0),
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            let windows = [Window::open(&s), Window::open(&s)];
+            remote.until("both connected", || windows.iter().all(|w| w.sees(|state| state.fans.len() == 2))).await;
+            for (window, fan, setting) in [(0, 0, fixed(2500.0)), (1, 1, Setting::Custom), (1, 0, fixed(3000.0))] {
+                windows[window].client.send(set(fan, setting)).unwrap();
+                let there = |state: &wire::State| {
+                    let its = &state.fans[usize::from(fan)];
+                    (its.setting, its.now) == (Some(setting), wire::Now::Held) && its.since.is_some()
+                };
+                let answered = || windows[window].told.lock().unwrap().1.pop();
+                let mut answer = None;
+                remote
+                    .until("an answer", || {
+                        answer = answered();
+                        answer.is_some()
+                    })
+                    .await;
+                let (answer, seen) = answer.unwrap();
+                assert!(answer.is_ok() && answer.ok() <= seen, "the state comes before the answer: {seen:?}");
+                remote.until("both see it", || windows.iter().all(|w| w.sees(there))).await;
+            }
+            assert!(
+                windows[0].sees(|state| state.overruled.is_none() && state.fans.iter().all(|fan| fan.again.is_none()))
+            );
+            remote.until("held", || held_at(&smc, 3000.0)).await;
+            drop(windows);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(held_at(&smc, 3000.0) && smc.u8_of("F1Md") == Some(1));
+            let window = Window::open(&s);
+            remote.until("seen anew", || window.sees(|state| state.fans[0].setting == Some(fixed(3000.0)))).await;
+        },
+    );
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+    assert!(!s.run_dir("anemo.sock").exists() && s.run_dir("daemon.lock").exists());
+}
+
+#[test]
+fn a_window_that_does_not_read_keeps_neither_the_guard_nor_the_others_waiting() {
+    let s = Scratch::new();
+    let smc = Arc::new(FakeSmc::m3_pro());
+    all_read(&smc, 60.0);
+    let (code, log) = s.scripted(
+        setup(&s.0),
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            remote.asks(set(0, fixed(2000.0))).await.unwrap();
+            let mut deaf = std::os::unix::net::UnixStream::connect(s.run_dir("anemo.sock")).unwrap();
+            writeln!(deaf, "{}", wire::FromWindow::Hello(wire::Hello::own()).to_line().unwrap()).unwrap();
+            for rpm in 1..=100 {
+                remote.asks(set(0, fixed(2000.0 + f64::from(rpm)))).await.unwrap();
+            }
+            all_read(&smc, 101.0);
+            let hot = Instant::now();
+            remote.until("at its maximum", || held_at(&smc, 5349.0)).await;
+            assert!(hot.elapsed() < Duration::from_secs(2), "{:?}", hot.elapsed());
+            let window = Window::open(&s);
+            remote.until("why", || window.sees(overruled(Overruled::Hot))).await;
+            drop(deaf);
+        },
+    );
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+}
+
+#[test]
+fn windows_see_it_from_its_start_and_why_no_fan_is_held() {
+    // The SMC does not open.
+    let s = Scratch::new();
+    let smc = Arc::new(FakeSmc::m3_pro());
+    all_read(&smc, 60.0);
+    let closed = AtomicBool::new(true);
+    let open = || if closed.load(Ordering::SeqCst) { Err(SmcError::NoService) } else { Ok(smc.clone()) };
+    let slow = Setup { retry_first: Duration::from_secs(600), ..setup(&s.0) };
+    let (_, log) = s.scripted(slow, false, open, async |remote| {
+        let window = Window::open(&s);
+        remote.until("no SMC", || window.sees(overruled(Overruled::NoSmc))).await;
+        let until = window.state().unwrap().until.unwrap();
+        assert!(until.abs_diff(unix_now() + 600) <= 5, "{until}");
+        // It tries at once, and then holds it.
+        closed.store(false, Ordering::SeqCst);
+        window.client.send(set(0, fixed(2500.0))).unwrap();
+        let held = |state: &wire::State| {
+            state.fans.first().is_some_and(|fan| fan.now == wire::Now::Held)
+                && state.overruled.is_none()
+                && state.until.is_none()
+        };
+        remote.until("held", || window.sees(held)).await;
+        // No temperature reads any more.
+        all_read(&smc, -3.1);
+        let blind = |state: &wire::State| {
+            state.overruled == Some(Overruled::NoTemperature) && state.fans[0].now == wire::Now::NoTemperature
+        };
+        remote.until("blind", || window.sees(blind)).await;
+    });
+    assert!(log.contains("SIGTERM"), "{log}");
+    // Another anemo has the lease.
+    let lease = s.acquire().unwrap();
+    s.scripted(
+        setup(&s.0),
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            let window = Window::open(&s);
+            remote.until("another has them", || window.sees(overruled(Overruled::Aside))).await;
+            assert_eq!(remote.asks(set(0, Setting::Mac)).await, Ok(2));
+        },
+    );
+    drop(lease);
+    // It hung; it ended badly; its settings do not read.
+    fs::write(s.run_dir("hangs"), "1").unwrap();
+    s.scripted(
+        setup(&s.0),
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            let window = Window::open(&s);
+            remote.until("hung", || window.sees(|s| s.overruled == Some(Overruled::Hung) && s.until.is_some())).await;
+        },
+    );
+    assert!(!s.run_dir("hangs").exists(), "it ended well");
+    s.write(&[0], true);
+    fs::write(s.run_dir("starts"), format!("{}\n", unix_now()).repeat(MAX_CRASHES)).unwrap();
+    s.scripted(
+        setup(&s.0),
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            let window = Window::open(&s);
+            remote.until("crashed", || window.sees(overruled(Overruled::Crashed))).await;
+        },
+    );
+    fs::write(setup(&s.0).settings.path(), "broken [").unwrap();
+    s.scripted(
+        setup(&s.0),
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            let window = Window::open(&s);
+            remote.until("bad settings", || window.sees(overruled(Overruled::BadSettings))).await;
+            remote.asks(set(0, Setting::Custom)).await.unwrap();
+            remote.until("set anew", || window.sees(|state| state.overruled != Some(Overruled::BadSettings))).await;
+        },
+    );
+}
+
+#[test]
+fn windows_see_why_a_fan_is_not_held_and_when_it_is_tried_again() {
+    let s = Scratch::new();
+    let smc = Arc::new(FakeSmc::m3_pro());
+    all_read(&smc, 60.0);
+    smc.refuse("F0Md", 0x86);
+    let (_, log) = s.scripted(
+        setup(&s.0),
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            let window = Window::open(&s);
+            remote.asks(set(0, fixed(2500.0))).await.unwrap();
+            let again = |window: &Window| window.state().and_then(|state| state.fans.first()?.again);
+            remote.until("when", || again(&window).is_some()).await;
+            assert!(window.sees(|state| state.fans[0].now == wire::Now::Refused && state.fans[1].again.is_none()));
+            let at = again(&window).unwrap();
+            assert!(at.abs_diff(unix_now() + 60) <= 5, "{at}");
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert_eq!(again(&window), Some(at), "it does not flicker");
+            // Taken too often: until when.
+            for _ in 0..keep::MAX_TAKES {
+                remote.asks(set(0, Setting::Mac)).await.unwrap();
+                remote.asks(set(0, fixed(2500.0))).await.unwrap();
+            }
+            let there =
+                |state: &wire::State| state.overruled == Some(Overruled::TakenTooOften) && state.until.is_some();
+            remote.until("too often", || window.sees(there)).await;
+        },
+    );
+    assert!(log.contains("taken too often"), "{log}");
+}
+
+#[test]
+fn a_second_daemon_leaves_the_sockets_of_the_one_that_has_the_lock() {
+    let s = Scratch::new();
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let setup = setup(&s.0);
+    let _lock = windows::lock(&setup.lease_dir, setup.owner).unwrap().unwrap();
+    // As if of a daemon whose queue is full, which looks as if nobody listened.
+    fs::write(s.run_dir("anemo.sock"), "").unwrap();
+    fs::write(s.run_dir("control.sock"), "").unwrap();
+    let (code, log) = s.run(|| Ok(smc.clone()), |_| false);
+    assert_eq!(code, 1);
+    assert!(log.contains("another daemon runs: ending"), "{log}");
+    assert!(s.run_dir("anemo.sock").exists() && s.run_dir("control.sock").exists());
+}
+
+#[test]
+fn the_fans_do_not_wait_for_the_socket_and_it_is_tried_again() {
+    let s = Scratch::following(&[0]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    fs::create_dir(s.0.join("run")).unwrap();
+    // It is known at once who may: only that the socket could not open has it try again.
+    let owner = setup(&s.0).owner;
+    let setup = Setup { user: Arc::new(move || Some(owner)), ..setup(&s.0) };
+    // No lock can be had through a link.
+    std::os::unix::fs::symlink("elsewhere", s.run_dir("daemon.lock")).unwrap();
+    let (code, log) = s.scripted(
+        setup,
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            remote.says("fan 0: following", 1).await;
+            remote.says("windows cannot reach it", 1).await;
+            fs::remove_file(s.run_dir("daemon.lock")).unwrap();
+            remote.asks(set(0, fixed(2500.0))).await.unwrap();
+            remote.until("held", || held_at(&smc, 2500.0)).await;
+        },
+    );
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+    assert!(log.contains("cannot make sure that it is the only daemon"), "{log}");
+}
+
+#[test]
+fn who_may_control_the_fans_is_asked_for_again_and_holds_up_no_fan() {
+    let s = Scratch::following(&[0]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let gate = Arc::new(Gate::default());
+    gate.set(true);
+    let (theirs, shut, owner) = (asked.clone(), gate.clone(), setup(&s.0).owner);
+    let user = move || {
+        shut.pass();
+        // Not known at first.
+        (theirs.fetch_add(1, Ordering::SeqCst) > 0).then_some(owner)
+    };
+    let setup = Setup { user: Arc::new(user), ..setup(&s.0) };
+    let (code, log) = s.scripted(
+        setup,
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            remote.says("fan 0: following", 1).await;
+            assert!(!s.run_dir("anemo.sock").exists());
+            gate.set(false);
+            let window = Window::open(&s);
+            remote.until("root may already", || window.state().is_some()).await;
+            assert_eq!(asked.load(Ordering::SeqCst), 1);
+            remote.until("asked again", || asked.load(Ordering::SeqCst) == 2).await;
+            remote.asks(set(0, fixed(2500.0))).await.unwrap();
+            remote.until("connected again", || window.sees(|state| state.fans[0].setting == Some(fixed(2500.0)))).await;
+        },
+    );
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+}
+
+#[test]
+fn the_status_says_at_what_speed_a_fan_is_held_and_since_when() {
+    let s = Scratch::new();
+    let smc = Arc::new(FakeSmc::m3_pro());
+    s.scripted(
+        setup(&s.0),
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            for rpm in [2500.0, 2600.0] {
+                remote.asks(set(0, fixed(rpm))).await.unwrap();
+                let since = || utc(setup(&s.0).settings.read().unwrap().unwrap().fan(0).since.unwrap());
+                let text = || fs::read_to_string(s.run_dir("status.toml")).unwrap_or_default();
+                remote.until("the speed", || text().contains(&format!("held at its speed: {rpm} rpm, set "))).await;
+                remote.until("since when", || text().contains(&since())).await;
+                let status: Status = toml::from_str(&text()).unwrap();
+                assert_eq!(status.has().follows, [0]);
+            }
+            assert_eq!(remote.said("held at its speed"), 1, "a drag is no news for the log");
+        },
+    );
+}
+
+#[test]
+fn out_of_files_it_hands_the_fans_back_still() {
+    let s = Scratch::following(&[0, 1]);
+    let mut process = Process::new("/bin/sh");
+    let itself = std::env::current_exe().unwrap();
+    process.args(["-c", "ulimit -n 28 && exec \"$0\" --exact daemon::tests::the_daemon_in_a_process --nocapture"]);
+    process.arg(itself).env(CHILD, s.0.as_os_str()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let child = Child(process.spawn().unwrap());
+    let until = Instant::now() + NEVER;
+    let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+        while !done() {
+            assert!(Instant::now() < until, "never: {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_for("it follows", &|| follows(&s.0) && s.run_dir("anemo.sock").exists());
+    // Each connection takes it two files.
+    let hello = wire::FromWindow::Hello(wire::Hello::own()).to_line().unwrap();
+    let mut windows = Vec::new();
+    for _ in 0..30 {
+        if let Ok(mut window) = std::os::unix::net::UnixStream::connect(s.run_dir("anemo.sock")) {
+            let _ = writeln!(window, "{hello}");
+            windows.push(window);
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    thread::sleep(Duration::from_secs(1));
+    child.signal("TERM");
+    let (code, log) = child.end();
+    assert_eq!(code, Some(40), "every fan is back: {log}");
+    assert!(!s.run_dir("owned").exists(), "{log}");
 }

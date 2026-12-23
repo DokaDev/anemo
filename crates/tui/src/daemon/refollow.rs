@@ -94,6 +94,16 @@ impl Refollow {
         self.fans.last_mut().filter(|_| !self.was_blind).map(|fan| fan.ask(now))
     }
 
+    /// When a fan that is to be held and is not is asked for again.
+    pub fn again(&self, index: u8, now: Instant) -> Option<Instant> {
+        self.fans.iter().find(|fan| fan.index == index)?.next.filter(|next| *next > now)
+    }
+
+    /// Whether no temperature reads, or has not for long enough since.
+    pub fn blind(&self) -> bool {
+        self.was_blind
+    }
+
     /// Whether there is a fan to be held that can be.
     pub fn any(&self, status: &ControlStatus) -> bool {
         self.fans.iter().any(|fan| status.fan(fan.index).is_some())
