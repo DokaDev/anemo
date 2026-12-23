@@ -18,7 +18,6 @@
 #[cfg(test)]
 mod tests;
 
-use anemo_core::control::FanControl;
 use anemo_core::fan::FanReading;
 use anemo_core::sample::{GroupSummary, Snapshot};
 use ratatui::Frame;
@@ -123,8 +122,11 @@ fn below(area: Rect, rows: u16) -> Rect {
 
 /// Something is wrong with this fan, or nobody known has it.
 fn is_wrong(fan: &FanReading, app: &App) -> bool {
-    matches!(app.shown(fan), Shown::NotBack | Shown::Elsewhere | Shown::Parked)
-        || matches!(app.fan_control(fan.index), Some(FanControl::Failed(_)))
+    match app.shown(fan) {
+        Shown::Elsewhere => !says::is_looking(app),
+        Shown::NotBack | Shown::Parked => true,
+        _ => app.fan_control(fan.index).is_some_and(fans::fails),
+    }
 }
 
 fn mark(app: &App) -> Span<'static> {
@@ -135,6 +137,7 @@ fn mark(app: &App) -> Span<'static> {
 fn briefly(fan: &FanReading, app: &App) -> Vec<Span<'static>> {
     let words = match app.shown(fan) {
         Shown::NotBack => "NOT BACK",
+        Shown::Elsewhere if says::is_looking(app) => return vec![Span::styled("…", app.theme.dim())],
         Shown::Elsewhere if says::whose_is_unknown(app) => fans::STILL_HELD,
         Shown::Elsewhere => "elsewhere",
         Shown::Parked => "at minimum",

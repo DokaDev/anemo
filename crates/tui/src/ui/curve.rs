@@ -14,7 +14,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Axis, Chart, Dataset, GraphType, Paragraph};
 
 use super::{fans, panel, panel_titled};
-use crate::app::{App, control_error, preset_of};
+use crate::app::{App, TOO_OFTEN, control_error, preset_of};
 use crate::format;
 use crate::mode::{Mode, Shown};
 use crate::theme::{PINK, PURPLE, YELLOW};
@@ -135,11 +135,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         (None, Some(FanControl::NotBack)) => {
             Line::styled(format!(" NOT BACK: {}", super::if_it_stays(app)), theme.error())
         }
-        (None, Some(FanControl::Failed(e))) => Line::styled(format!(" not held: {}", control_error(e)), theme.error()),
+        (None, Some(FanControl::Failed(e))) if e != TOO_OFTEN => {
+            Line::styled(format!(" not held: {}", control_error(e)), theme.error())
+        }
         (None, Some(FanControl::System)) if app.shown(fan) == Shown::Parked => {
             Line::styled(" at its minimum · Enter follows it", theme.manual())
         }
-        (None, Some(FanControl::System)) => match fans::set_to(fan, app) {
+        (None, Some(FanControl::System | FanControl::Failed(_))) => match fans::set_to(fan, app) {
             Some(mode) => Line::styled(format!(" set to {}, with the Mac for now", mode.label()), theme.manual()),
             None => Line::styled(" not following · Enter follows it", theme.dim()),
         },
