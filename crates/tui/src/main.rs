@@ -258,7 +258,7 @@ fn on_screen<S: SmcIo + Send + 'static>(
     app.set_control(control.as_ref().map(Controller::status).map_err(|r| *r), other_app);
     if watches {
         app.follow_daemon();
-        app.can_install = io::stdin().is_terminal();
+        app.can_install = !cfg!(feature = "demo") && io::stdin().is_terminal();
     }
     let files = CurveFiles { own: curves.as_deref(), daemon: &place };
     let edits = Edits::open(&mut app, files);
