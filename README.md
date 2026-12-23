@@ -62,10 +62,11 @@ each group, and a chart of each over time.
 
 **Small panes.** Below 78 columns or 14 rows, as in a tmux pane beside other work, it shows what fits: the fans
 first, and always what is wrong with one, or that no CPU temperature reads. Below 78 columns two fans are drawn
-turning from 18 columns and 5 rows, each with its speed below and, where that fits, how it runs. The temperatures
-take the room left, and a hint of the keys what they leave (`view only` with `--view`). Smaller, each fan has a
-line, down to one line for all. Wide and low, as below, the fans stand beside a graph: drawn where there is room,
-else a line each. The keys that set a fan work only while `▸` shows which (`All▸`: every fan).
+turning from 18 columns and 5 rows, each with its speed below and, where that fits, how it runs; that one is
+Fixed always shows, if only as `F`. The temperatures take the room left, and a hint of the keys what they leave
+(`view only` with `--view`). Smaller, each fan has a line, down to one line for all. Wide and low, as below, the
+fans stand beside a graph: drawn where there is room, else a line each. The keys that set a fan work only while
+`▸` shows which (`All▸`: every fan).
 
 ![The overview in a pane 200 columns wide and 6 rows high: both fans, a graph of the temperatures and their figures side by side](https://dokadev.github.io/anemo/demo/small.png)
 
@@ -82,6 +83,8 @@ anemo --restore          # every fan back to the Mac
 From a checkout, `cargo build --release -p anemo-tui` makes it as `./target/release/anemo`.
 
 Open as many as you like: what you change in one, the others show at once. Closing one changes nothing.
+
+![Two anemo windows, opened without a password: a fan set to its maximum in one shows so in the other, and still turns at it after both were closed](https://dokadev.github.io/anemo/demo/remote.gif)
 
 Each fan runs one of three ways, shown under its bar with the one it runs in lit:
 
@@ -173,8 +176,9 @@ that is, run `anemo daemon install` as the other user.
 No password also means that any program you run can do what you can in anemo. At worst it holds your fans at
 their minimum, and the Mac is hot and slow, or at their maximum, and it is loud, and that stays after a
 restart. It cannot go below a fan's minimum, change the guard at 95 °C, have the daemon run a command or
-open a file, or replace or remove it. Fans that are taken more than six times in ten minutes are left to the
-Mac for ten. You see what is set in every window and in `anemo daemon status`.
+open a file, or replace or remove it. Nor can it switch the fans on and off without end: after six
+takes in ten minutes a fan that is set waits with the Mac for ten. You see what is set in every window and in
+`anemo daemon status`.
 
 ## Curves
 
@@ -290,7 +294,7 @@ target/demo/debug/anemo daemon run       # its daemon, until Ctrl-C
 target/demo/debug/anemo                  # a window on it, in as many other terminals as you like
 ```
 
-The pictures above are made again from each release, from that build, with [VHS](https://github.com/charmbracelet/vhs). With `vhs`, `ttyd`, `ffmpeg` and
+The pictures above are made again from each release, from that build, with [VHS](https://github.com/charmbracelet/vhs). With `vhs`, `ttyd`, `ffmpeg`, `tmux` and
 JetBrainsMono Nerd Font installed, `bash docs/demo/render.sh <out-dir>` makes them again, and
 fails when a screen no longer matches its tape.
 
