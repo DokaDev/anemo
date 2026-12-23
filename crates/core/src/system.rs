@@ -1,11 +1,17 @@
 //! Which Mac this is, for the header: its model identifier and chip; whether anemo runs as
-//! root (writes to the SMC need it); who is at the other end of a socket; whether another fan app
+//! root (writes to the SMC need it); who is at the other end of a socket, and what comes from there;
+//! the flags of a file; whether another fan app
 //! runs; whether a process still does; which boot this is; how long it is since then.
 #![allow(unsafe_code)]
 
+use std::ffi::{CString, c_char, c_void};
 use std::io;
-use std::os::fd::AsRawFd as _;
+#[cfg(any(test, feature = "test-util"))]
+use std::os::fd::BorrowedFd;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
@@ -14,7 +20,37 @@ unsafe extern "C" {
     fn getpeereid(socket: i32, uid: *mut u32, gid: *mut u32) -> i32;
     fn kill(pid: i32, signal: i32) -> i32;
     fn clock_gettime(clock: i32, time: *mut Timespec) -> i32;
+    fn recvmsg(socket: i32, message: *mut MsgHdr, flags: i32) -> isize;
+    #[cfg(any(test, feature = "test-util"))]
+    fn sendmsg(socket: i32, message: *const MsgHdr, flags: i32) -> isize;
+    fn lchflags(path: *const c_char, flags: u32) -> i32;
 }
+
+/// The C `struct iovec`.
+#[repr(C)]
+struct IoVec {
+    base: *mut c_void,
+    len: usize,
+}
+
+/// The C `struct msghdr` of macOS.
+#[repr(C)]
+struct MsgHdr {
+    name: *mut c_void,
+    name_len: u32,
+    parts: *mut IoVec,
+    part_count: i32,
+    control: *mut c_void,
+    control_len: u32,
+    flags: i32,
+}
+
+/// `SOL_SOCKET`, `SCM_RIGHTS` and `MSG_CTRUNC` on macOS.
+const SOL_SOCKET: u32 = 0xffff;
+const SCM_RIGHTS: u32 = 1;
+const MSG_CTRUNC: i32 = 0x20;
+/// The words of a `struct cmsghdr`: its length in bytes with what follows, the level, the type.
+const CMSG_WORDS: usize = 3;
 
 /// The C `struct timespec`.
 #[repr(C)]
@@ -53,6 +89,72 @@ pub fn peer_uid(socket: &UnixStream) -> io::Result<u32> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// Reads from a connected socket as `read` does, and closes every file descriptor that was sent
+/// along. Whether there were any. `read` itself would leave them open in this process, with nobody
+/// told, for the other end to pile up.
+pub fn receive(socket: &UnixStream, bytes: &mut [u8]) -> io::Result<(usize, bool)> {
+    // Far more than the 254 descriptors that macOS takes in one message. The kernel lets those
+    // that do not fit leak, so the size matters. Words, as that is how what is in it is aligned.
+    let mut control = [0u32; 2048];
+    let mut part = IoVec { base: bytes.as_mut_ptr().cast(), len: bytes.len() };
+    let mut message = MsgHdr {
+        name: std::ptr::null_mut(),
+        name_len: 0,
+        parts: &mut part,
+        part_count: 1,
+        control: control.as_mut_ptr().cast(),
+        control_len: size_of_val(&control) as u32,
+        flags: 0,
+    };
+    // SAFETY: the socket is open for as long as it is borrowed, and every pointer is to a value
+    // that outlives the call, with its true size.
+    let read = unsafe { recvmsg(socket.as_raw_fd(), &mut message, 0) };
+    let Ok(read) = usize::try_from(read) else { return Err(io::Error::last_os_error()) };
+    let mut passed = message.flags & MSG_CTRUNC != 0;
+    let mut left = &control[..(message.control_len as usize / 4).min(control.len())];
+    while let [len, level, kind, ..] = *left {
+        let words = (len as usize).div_ceil(4).clamp(CMSG_WORDS, left.len());
+        if (level, kind) == (SOL_SOCKET, SCM_RIGHTS) {
+            passed = true;
+            for fd in left[CMSG_WORDS..words].iter().map(|fd| *fd as i32).filter(|fd| *fd >= 0) {
+                // SAFETY: the kernel has just opened it for this process, and nobody else knows it.
+                drop(unsafe { OwnedFd::from_raw_fd(fd) });
+            }
+        }
+        left = &left[words..];
+    }
+    Ok((read, passed))
+}
+
+/// Writes to a connected socket and sends these file descriptors along, for a test of [`receive`].
+#[cfg(any(test, feature = "test-util"))]
+pub fn send_along(socket: &UnixStream, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<usize> {
+    let mut control = vec![((CMSG_WORDS + fds.len()) * 4) as u32, SOL_SOCKET, SCM_RIGHTS];
+    control.extend(fds.iter().map(|fd| fd.as_raw_fd() as u32));
+    let mut part = IoVec { base: bytes.as_ptr().cast_mut().cast(), len: bytes.len() };
+    let message = MsgHdr {
+        name: std::ptr::null_mut(),
+        name_len: 0,
+        parts: &mut part,
+        part_count: 1,
+        control: control.as_mut_ptr().cast(),
+        control_len: (control.len() * 4) as u32,
+        flags: 0,
+    };
+    // SAFETY: the descriptors are open for as long as they are borrowed, and every pointer is to a
+    // value that outlives the call, with its true size. The bytes are only read.
+    let sent = unsafe { sendmsg(socket.as_raw_fd(), &message, 0) };
+    usize::try_from(sent).map_err(|_| io::Error::last_os_error())
+}
+
+/// Sets the flags of a file (`chflags`), not of what a link leads to. 0 clears them, among them the
+/// one with which its owner keeps even root from removing it.
+pub fn set_flags(path: &Path, flags: u32) -> io::Result<()> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: the pointer is to a string with its end, which outlives the call.
+    if unsafe { lchflags(path.as_ptr(), flags) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 /// The processes of exactly this name that run as root, other than this one (`pgrep -x -u 0`).

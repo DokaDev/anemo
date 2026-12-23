@@ -13,10 +13,13 @@ pub mod wire;
 #[cfg(test)]
 mod tests;
 
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Write as _};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
+use anemo_core::system;
+
+use crate::config::Curves;
 use crate::settings::Settings;
 use wire::{Refusal, Request};
 
@@ -31,7 +34,8 @@ const PIECE: usize = 64;
 const PIECE_WITHIN: Duration = Duration::from_millis(10);
 
 /// The settings with the request in them, for the daemon to write and then follow, or why it is
-/// refused. The Mac has the fans below `count`. `now` is in seconds since 1970.
+/// refused. The Mac has the fans below `count`: curves for others are left out. `now` is in seconds
+/// since 1970.
 ///
 /// The daemon calls this with the settings as they are at that moment: only so does no edit of a
 /// curve write over one that came before it.
@@ -44,7 +48,10 @@ pub fn apply(settings: &Settings, request: &Request, count: u8, now: u64) -> Res
             settings.with_fan(*fan, *setting, curve, now).ok_or(Refusal::NoSuchFan)
         }
         Request::AllMac => Ok(settings.with_all_mac(now)),
-        Request::Import(curves) => Ok(settings.with_curves(curves, now)),
+        Request::Import(curves) => {
+            let there = curves.fans.range(..count).map(|(index, fan)| (*index, fan.clone())).collect();
+            Ok(settings.with_curves(&Curves { fans: there }, now))
+        }
     }
 }
 
@@ -63,8 +70,8 @@ impl Lines {
     /// The next line, without its end. `None` when the other side closes before one is whole. It
     /// is waited for without end, or `within` that time; once begun it must be whole within
     /// [`LINE_WITHIN`] all the same. An error when it is not there in time
-    /// ([`io::ErrorKind::TimedOut`]) or too long ([`io::ErrorKind::InvalidData`]), after which
-    /// there are no more lines to be had.
+    /// ([`io::ErrorKind::TimedOut`]), or too long or with file descriptors sent along
+    /// ([`io::ErrorKind::InvalidData`]), after which there are no more lines to be had.
     fn next(&mut self, within: Option<Duration>) -> io::Result<Option<Vec<u8>>> {
         let start = Instant::now();
         let mut until = within.map(|within| start + within);
@@ -93,9 +100,10 @@ impl Lines {
             // On macOS this fails once the other end is closed, though what it sent is still there.
             let _ = self.stream.set_read_timeout(left);
             let mut some = [0; 1024];
-            match self.stream.read(&mut some) {
-                Ok(0) => return Ok(None),
-                Ok(n) => self.held.extend_from_slice(&some[..n]),
+            match system::receive(&self.stream, &mut some) {
+                Ok((_, true)) => return Err(io::ErrorKind::InvalidData.into()),
+                Ok((0, _)) => return Ok(None),
+                Ok((n, _)) => self.held.extend_from_slice(&some[..n]),
                 Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => {}
                 Err(e) => return Err(e),
             }

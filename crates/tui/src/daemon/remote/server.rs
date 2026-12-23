@@ -3,7 +3,8 @@
 //! It takes what a user's process sends, as root, so nothing that process does costs more than a
 //! fixed amount: there are at most [`MAX_WINDOWS`] connections with two threads each, each holds
 //! one line and has one request on its way, every wait for it to say or take something has an end,
-//! and its requests are paced.
+//! its requests are paced, by themselves and all together, and files it sends along are closed.
+//! None of that keeps root out, which has places of its own.
 //!
 //! None of this is on the daemon's own thread. That takes requests when it gets to it
 //! ([`Asks::next`]), and [`Server::publish`] only puts the state where the connections find it:
@@ -22,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anemo_core::system;
 use tokio::sync::mpsc;
@@ -33,11 +34,17 @@ use crate::lease;
 
 /// How many windows may be connected at once.
 const MAX_WINDOWS: usize = 16;
+/// How many more root may have then, so that `--restore` gets in however many the user has.
+const ROOT_MORE: usize = 4;
 /// How long the daemon has to take a request, and then again to answer it.
 const ANSWER_WITHIN: Duration = Duration::from_secs(5);
 /// How long after a line of a window's the next one is read, and after a connection that was turned
 /// away the next one is taken.
 const PACE: Duration = Duration::from_millis(20);
+/// How far apart the requests of all the user's windows are together.
+const APART: Duration = Duration::from_millis(20);
+/// How often it tries to get a socket back from its user, who may be at it at the same moment.
+const TRIES: u32 = 100;
 
 /// Who may control the fans.
 #[derive(Clone, Copy, Debug)]
@@ -58,6 +65,7 @@ impl Who {
 /// nothing.
 pub struct Server {
     path: PathBuf,
+    owner: u32,
     board: Arc<Board>,
 }
 
@@ -84,7 +92,8 @@ impl Asks {
 
 impl Server {
     /// Listens in the lease's folder. A socket a killed daemon left is replaced; one that another
-    /// daemon listens on is [`io::ErrorKind::AddrInUse`].
+    /// daemon listens on is [`io::ErrorKind::AddrInUse`]. That is not certain while its queue is
+    /// full, so only the daemon that has the lease is to call this.
     pub fn start(dir: &Path, who: Who) -> io::Result<(Server, Asks)> {
         Server::start_with(dir, who, ANSWER_WITHIN)
     }
@@ -95,21 +104,18 @@ impl Server {
         if UnixStream::connect(&path).is_ok() {
             return Err(io::ErrorKind::AddrInUse.into());
         }
-        match fs::remove_file(&path) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
+        remove(&path, who.owner)?;
         let listener = UnixListener::bind(&path)?;
         let board = Arc::new(Board::default());
         // From here on the socket goes when this fails.
-        let server = Server { path, board: board.clone() };
+        let server = Server { path, owner: who.owner, board: board.clone() };
         // Until here others could have connected, had they got the right: they are turned away.
         fs::set_permissions(&server.path, Permissions::from_mode(0o600))?;
         if let Some(user) = who.user.filter(|user| *user != who.owner) {
             lchown(&server.path, Some(user), None)?;
         }
-        let (tell, asks) = mpsc::channel(MAX_WINDOWS);
-        let windows = Windows { who, board, tell, answer_within, connected: AtomicUsize::new(0) };
+        let (tell, asks) = mpsc::channel(MAX_WINDOWS + ROOT_MORE);
+        let windows = Windows::new(who, board, tell, answer_within);
         thread::Builder::new().name("remote".into()).spawn(move || accept(&listener, &Arc::new(windows)))?;
         Ok((server, Asks(asks)))
     }
@@ -135,7 +141,26 @@ impl Drop for Server {
         self.board.changed.notify_all();
         // Wakes the thread that listens, which then ends.
         let _ = UnixStream::connect(&self.path);
-        let _ = fs::remove_file(&self.path);
+        let _ = remove(&self.path, self.owner);
+    }
+}
+
+/// Removes the socket. A missing one is fine. It belongs to a user, who can set a flag on it that
+/// keeps root from removing it: so that is cleared and `owner`, root, takes it back first, after
+/// which the user can set none.
+pub fn remove(path: &Path, owner: u32) -> io::Result<()> {
+    let mut tries = 0;
+    loop {
+        let removed = system::set_flags(path, 0)
+            .and_then(|()| lchown(path, Some(owner), None))
+            .and_then(|()| fs::remove_file(path));
+        tries += 1;
+        match removed {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            // Set again in between.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && tries < TRIES => {}
+            removed => return removed,
+        }
     }
 }
 
@@ -167,15 +192,18 @@ struct Windows {
     tell: mpsc::Sender<Slot>,
     answer_within: Duration,
     connected: AtomicUsize,
+    /// When the user's next request may go to the daemon.
+    next: Mutex<Instant>,
 }
 
-/// A place among the [`MAX_WINDOWS`], free again once this is dropped.
+/// A place among those there are, free again once this is dropped.
 struct Seat(Arc<Windows>);
 
 impl Seat {
-    fn take(windows: &Arc<Windows>) -> Option<Seat> {
+    fn take(windows: &Arc<Windows>, root: bool) -> Option<Seat> {
         let seat = Seat(windows.clone());
-        (windows.connected.fetch_add(1, Ordering::SeqCst) < MAX_WINDOWS).then_some(seat)
+        let places = if root { MAX_WINDOWS + ROOT_MORE } else { MAX_WINDOWS };
+        (windows.connected.fetch_add(1, Ordering::SeqCst) < places).then_some(seat)
     }
 }
 
@@ -197,18 +225,19 @@ fn accept(listener: &UnixListener, windows: &Arc<Windows>) {
             continue;
         };
         // Asked before anything else, so others cannot take the places either.
-        if !system::peer_uid(&stream).is_ok_and(|uid| windows.who.may(uid)) {
+        let Some(uid) = system::peer_uid(&stream).ok().filter(|uid| windows.who.may(*uid)) else {
             turn_away(&stream, Refusal::NotAllowed);
             thread::sleep(PACE);
             continue;
-        }
-        let Some(seat) = Seat::take(windows) else {
+        };
+        let root = uid == windows.who.owner;
+        let Some(seat) = Seat::take(windows, root) else {
             turn_away(&stream, Refusal::TooMany);
             thread::sleep(PACE);
             continue;
         };
         let serving = move || {
-            serve(&stream, &seat.0);
+            serve(&stream, root, &seat.0);
             drop(stream);
             // Its place stays taken a moment, so nobody has threads made without pause.
             thread::sleep(PACE);
@@ -230,7 +259,7 @@ fn turn_away(stream: &UnixStream, why: Refusal) {
 }
 
 /// One window, until it is gone or says what it should not.
-fn serve(stream: &UnixStream, windows: &Windows) {
+fn serve(stream: &UnixStream, root: bool, windows: &Windows) {
     let Ok(reads) = stream.try_clone() else { return };
     let mut lines = Lines::new(reads, MAX_FROM_WINDOW);
     let out = Out { stream, board: &windows.board, told: Mutex::new(0) };
@@ -258,7 +287,7 @@ fn serve(stream: &UnixStream, windows: &Windows) {
             let _ = stream.shutdown(Shutdown::Both);
         };
         if thread::Builder::new().name("window state".into()).spawn_scoped(scope, telling).is_ok() {
-            take_requests(&mut lines, &out, windows);
+            take_requests(&mut lines, &out, root, windows);
         }
         // Under the lock, so the other thread is either waiting or has yet to look.
         let news = windows.board.news();
@@ -269,14 +298,19 @@ fn serve(stream: &UnixStream, windows: &Windows) {
     });
 }
 
-fn take_requests(lines: &mut Lines, out: &Out<'_>, windows: &Windows) {
+fn take_requests(lines: &mut Lines, out: &Out<'_>, root: bool, windows: &Windows) {
     loop {
         let (answer, over) = match lines.next(None) {
             Ok(Some(line)) => match FromWindow::from_line(&line) {
-                Ok(FromWindow::Request(request)) => match windows.ask(request) {
-                    Some(answer) => (answer, false),
-                    None => return,
-                },
+                Ok(FromWindow::Request(request)) => {
+                    if !root {
+                        windows.wait_its_turn();
+                    }
+                    match windows.ask(request) {
+                        Some(answer) => (answer, false),
+                        None => return,
+                    }
+                }
                 Ok(FromWindow::Hello(_)) => (Err(Refusal::NotUnderstood), false),
                 Err(why) => (Err(why), false),
             },
@@ -292,6 +326,23 @@ fn take_requests(lines: &mut Lines, out: &Out<'_>, windows: &Windows) {
 }
 
 impl Windows {
+    fn new(who: Who, board: Arc<Board>, tell: mpsc::Sender<Slot>, answer_within: Duration) -> Windows {
+        let (connected, next) = (AtomicUsize::new(0), Mutex::new(Instant::now()));
+        Windows { who, board, tell, answer_within, connected, next }
+    }
+
+    /// Waits until a request of the user's may go on, [`APART`] from the one before, whichever
+    /// window that came from. As each has one on its way, no more than all of them wait.
+    fn wait_its_turn(&self) {
+        let turn = {
+            let mut next = locked(&self.next);
+            let turn = (*next).max(Instant::now());
+            *next = turn + APART;
+            turn
+        };
+        thread::sleep(turn.saturating_duration_since(Instant::now()));
+    }
+
     /// Has the daemon do it. `None` when it took the request and what came of it is not known, or
     /// it ends: then the connection is closed, and the window sees how things stand once it is back.
     fn ask(&self, request: Request) -> Option<Answer> {
