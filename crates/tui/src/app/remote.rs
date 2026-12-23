@@ -48,6 +48,8 @@ pub const OFFER_ANEW: &str =
     "y replaces the older anemo daemon with this version (sudo asks your password) · other keys: no";
 /// What is said when the daemon's curves take the place of those just drawn.
 const DREW: &str = "these are the daemon's curves · what you drew is in your own file: anemo daemon apply brings it in";
+/// The same when it did not get there.
+const DREW_UNSAVED: &str = "these are the daemon's curves · what you drew could not be saved, and is gone";
 
 /// How the window stands with the daemon.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -105,8 +107,8 @@ pub struct Remote {
     greeted: bool,
     /// The daemon is another user's, as far as was heard last.
     barred: bool,
-    /// A curve was drawn while no daemon was there, which is in the user's own file.
-    pub drew: bool,
+    /// A curve was drawn while no daemon was there, and whether it is in the user's own file by now.
+    drew: Option<bool>,
 }
 
 impl Remote {
@@ -252,35 +254,40 @@ impl Remote {
     /// Takes in the answer to what was sent: what to say of it, and the fan whose curve another window
     /// changed meanwhile.
     fn answered(&mut self, answer: Answer) -> (Option<Refusal>, Option<u8>) {
-        let sent = self.sent.take();
-        let why = match done(answer) {
-            Ok(said) => return (said, None),
-            Err(why) => why,
-        };
-        let Some(Sent::Set { fan, want: Want { setting, edited: Some(edited) }, seen }) = sent else {
-            return (Some(why), None);
+        let Some(Sent::Set { fan, want: Want { setting, edited: Some(edited) }, seen }) = self.sent.take() else {
+            return (done(answer).unwrap_or_else(Some), None);
         };
         let its = self.last.iter().flat_map(|state| &state.fans).find(|its| its.index == fan);
-        let same = its.is_some_and(|its| its.curve == edited.from);
+        let (curve, set) = (its.map(|its| &its.curve), its.and_then(|its| its.setting));
         let newer = self.wants.entry(fan).or_default();
-        if why != Refusal::Changed {
-            // The daemon still has the curve this one was made from.
-            newer.edited.iter_mut().for_each(|newest| newest.from = edited.from.clone());
-            self.wants.retain(|_, want| *want != Want::default());
-            return (Some(why), None);
-        }
-        // Something else was changed, not this curve: that is asked again from there too.
-        let again = same && self.last.as_ref().is_some_and(|state| state.revision != seen);
-        // How the fan is to run is asked again whatever became of its curve, but where it is so already.
-        let set = its.and_then(|its| its.setting);
-        newer.setting = newer.setting.or(setting.filter(|setting| again || Some(*setting) != set));
-        newer.edited = match newer.edited.take() {
-            Some(newest) if again => Some(Edited { from: edited.from, ..newest }),
-            None if again => Some(edited),
-            _ => None,
+        let (said, mut lost) = match done(answer) {
+            Ok(said) => (said, false),
+            Err(why) => {
+                // What was drawn on from this one has the daemon's to go by again.
+                if curve == Some(&edited.from) {
+                    newer.edited.iter_mut().for_each(|newest| newest.from = edited.from.clone());
+                }
+                if why == Refusal::Changed {
+                    // Something else was changed, not this curve: it is asked again from there.
+                    let again =
+                        curve == Some(&edited.from) && self.last.as_ref().is_some_and(|state| state.revision != seen);
+                    // How the fan is to run is asked again whatever became of its curve, but where it is
+                    // so already.
+                    newer.setting = newer.setting.or(setting.filter(|setting| again || Some(*setting) != set));
+                    if again && newer.edited.is_none() {
+                        newer.edited = Some(edited);
+                    }
+                    (None, !again)
+                } else {
+                    (Some(why), false)
+                }
+            }
         };
+        // Whatever the answer: with nothing on its way, an edit that was not made from the curve the
+        // daemon has now would write over another window's.
+        lost |= newer.edited.take_if(|newest| curve != Some(&newest.from)).is_some();
         self.wants.retain(|_, want| *want != Want::default());
-        if again { (None, None) } else { (None, Some(fan)) }
+        (said, lost.then_some(fan))
     }
 }
 
@@ -295,6 +302,15 @@ impl App {
     /// The curves are the daemon's: what is done to them here does not go to the user's file.
     pub fn daemons_curves(&self) -> bool {
         self.remote.as_ref().is_some_and(|remote| remote.last.is_some())
+    }
+
+    /// A curve is drawn here, which the user's own file has once that is `saved`. Not where the curves
+    /// are the daemon's.
+    pub fn drawn(&mut self, saved: bool) {
+        let own = !self.daemons_curves();
+        if let Some(remote) = self.remote.as_mut().filter(|remote| own && (!saved || remote.drew.is_some())) {
+            remote.drew = Some(saved);
+        }
     }
 
     /// Whether who has the fans is known from the daemon itself.
@@ -316,8 +332,17 @@ impl App {
             }
             News::State(state) => self.on_state(state),
             News::Answer(answer) => {
+                let fan = match remote.sent {
+                    Some(Sent::Set { fan, .. }) => Some(fan),
+                    _ => None,
+                };
                 let (said, overtaken) = remote.answered(answer);
-                let said = said.map(|why| refused_words(why).to_owned());
+                let waiting = fan.and_then(|fan| remote.fan(fan)).filter(|fan| waits(fan));
+                let said = said.map(|why| match waiting {
+                    // With the time.
+                    Some(fan) if why == Refusal::NotYet => waits_words(fan),
+                    _ => refused_words(why).to_owned(),
+                });
                 self.notice = overtaken.map(overtaken_words).or(said).or(self.notice.take());
             }
             News::Apart(why) => {
@@ -361,12 +386,9 @@ impl App {
         }
         // They are the daemon's from now on, whatever was wrong with the user's.
         self.curves_problem = None;
-        let drew = std::mem::take(&mut remote.drew)
-            && remote
-                .last
-                .iter()
-                .flat_map(|state| &state.fans)
-                .any(|fan| self.curves.fan(fan.index).curve != fan.curve);
+        let other = |fan: &wire::Fan| self.curves.fan(fan.index).curve != fan.curve;
+        let differs = remote.last.iter().flat_map(|state| &state.fans).any(other);
+        let drew = remote.drew.take().filter(|_| differs);
         let overtaken = remote.overtaken();
         let Some(state) = remote.state().cloned() else { return };
         if let Some(fan) = overtaken.first() {
@@ -387,8 +409,8 @@ impl App {
             && let Some(why) = state.overruled.and_then(overruled_words)
         {
             self.notice = Some(why.into());
-        } else if drew {
-            self.notice = Some(DREW.into());
+        } else if let Some(saved) = drew {
+            self.notice = Some(if saved { DREW } else { DREW_UNSAVED }.into());
         } else if let Some(fan) = state.fans.iter().find(|fan| waits(fan) && !was_waiting(fan.index)) {
             self.notice = Some(waits_words(fan));
         } else if first {

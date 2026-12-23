@@ -278,10 +278,13 @@ impl Edits {
     /// Saves what was changed to the user's own file, leaving a notice when it cannot.
     pub fn save(&mut self, app: &mut App, files: CurveFiles<'_>) {
         self.look(app);
-        if app.daemons_curves() || self.to_own.is_empty() || !self.read_own(app, files) {
+        let Some(path) = files.own.filter(|_| !app.daemons_curves()) else { return };
+        if self.to_own.is_empty() {
+            return app.drawn(true);
+        }
+        if !self.read_own(app, files) {
             return;
         }
-        let Some(path) = files.own else { return };
         let mut curves = self.own.clone();
         put(&self.to_own, &app.curves, &mut curves);
         if curves != self.own
@@ -297,6 +300,7 @@ impl Edits {
         self.own = curves;
         self.failed = false;
         self.to_own.clear();
+        app.drawn(true);
     }
 
     /// Writes what was changed to the daemon's file, at once when there is anything new, else again

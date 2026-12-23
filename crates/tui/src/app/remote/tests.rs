@@ -628,6 +628,8 @@ fn a_drag_ends_with_the_connection_and_nothing_counts_before_the_state_is_there(
     let mut daemon = Daemon::start(&dir, with(0, fixed(2000.0)));
     let connected = |app: &App| app.remote.as_ref().unwrap().coming.is_some();
     pane.until(connected);
+    // A reading of the sensors comes in between.
+    pane.app.on_snapshot(Sampler::discover(FakeSmc::m3_pro()).unwrap().sample(Instant::now()), 0);
     assert_eq!(pane.app.read_only(), Some(ReadOnly::Connecting), "what was so before is no word of this one");
     pane.until(|app| app.control().is_some());
     pane.mouse(MouseEventKind::Drag(MouseButton::Left), at(9));
@@ -680,7 +682,7 @@ fn a_curve_is_not_edited_where_it_would_be_lost_and_a_drawn_one_is_told_of() {
     pane.app.curves_problem = Some("the user's file does not read".into());
     let mut daemon = Daemon::start(&dir, with(0, fixed(2000.0)));
     pane.until(|app| app.control().is_some());
-    assert_eq!((pane.says(), &pane.app.curves_problem), (DREW, &None));
+    assert_eq!((pane.says(), &pane.app.curves_problem), (DREW_UNSAVED, &None));
     // Fans the daemon has not read, or whose mode is of a later version.
     let state = pane.app.remote.as_ref().unwrap().last.clone().unwrap();
     for fans in [vec![], vec![wire::Fan { setting: None, ..state.fans[0].clone() }]] {
@@ -858,4 +860,95 @@ fn a_ctrl_c_meant_for_sudo_is_forgotten_and_an_end_is_not() {
         inbox.signals.forget_keys();
         assert_eq!(inbox.signals.next().await, crate::signals::Told::End);
     });
+}
+
+#[test]
+fn an_edit_never_takes_a_fan_that_another_window_gave_back() {
+    for curve in [None, Some(Preset::Cool.curve())] {
+        let dir = Folder::new();
+        let mut daemon = Daemon::start(&dir, with(0, Setting::Custom));
+        let mut pane = Pane::connected(&dir);
+        pane.press(KeyCode::Char('3'));
+        pane.press(KeyCode::Char('k'));
+        let mine = pane.app.curves.fan(0).curve;
+        let ask = daemon.asked();
+        daemon.change(0, Setting::Mac, curve.clone());
+        daemon.answer(ask);
+        while pane.app.remote.as_ref().unwrap().wishes() {
+            if let Some(ask) = daemon.asked_within(Duration::from_millis(20)) {
+                daemon.answer(ask);
+            }
+            pane.hears();
+        }
+        let fan = daemon.settings.fan(0);
+        assert_eq!((fan.setting, fan.curve), (Setting::Mac, curve.unwrap_or(mine)));
+    }
+}
+
+#[test]
+fn an_edit_between_a_conflict_and_any_answer_does_not_write_over_theirs() {
+    for answer in [Err(Refusal::Busy), Err(Refusal::NotSaved), Err(Refusal::Changed), Err(Refusal::NotYet), Ok(2)] {
+        let dir = Folder::new();
+        let mut daemon = Daemon::start(&dir, with(0, Setting::Custom));
+        let mut pane = Pane::connected(&dir);
+        pane.press(KeyCode::Char('3'));
+        pane.press(KeyCode::Char('k'));
+        let ask = daemon.asked();
+        daemon.change(0, Setting::Custom, Some(Preset::Cool.curve()));
+        pane.until(|app| app.remote.as_ref().unwrap().last.as_ref().unwrap().revision == 2);
+        pane.press(KeyCode::Char('k'));
+        ask.answer.send(answer).unwrap();
+        pane.until(|app| app.remote.as_ref().unwrap().sent.is_none());
+        assert!(daemon.quiet() && !pane.app.remote.as_ref().unwrap().wishes(), "{answer:?}");
+        assert_eq!(pane.app.curves.fan(0).curve, Preset::Cool.curve());
+        assert_eq!(pane.says(), overtaken_words(0), "{answer:?}");
+    }
+}
+
+#[test]
+fn a_drawn_curve_is_said_to_be_in_the_users_file_only_when_it_is() {
+    let dir = Folder::new();
+    let place = Place::below(&dir, me(&dir));
+    let folder = dir.join("taken");
+    fs::write(&folder, "a file, where the folder is to be").unwrap();
+    let broken = dir.join("broken.toml");
+    fs::write(&broken, "no curves").unwrap();
+    for (own, saved) in [(dir.join("curves.toml"), true), (broken, false), (folder.join("curves.toml"), false)] {
+        let mut app = App::new(Default::default(), Duration::from_secs(1), Theme::new(Depth::TrueColor));
+        app.set_control(Err(ReadOnly::Connecting), false);
+        app.follow_daemon();
+        app.on_snapshot(Sampler::discover(FakeSmc::m3_pro()).unwrap().sample(Instant::now()), 0);
+        let files = CurveFiles { own: Some(&own), daemon: &place };
+        let mut edits = Edits::open(&mut app, files);
+        for key in ['3', 'p'] {
+            app.on_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
+        }
+        edits.save(&mut app, files);
+        assert_eq!(config::load_saved(&own).is_ok_and(|curves| curves.is_some()), saved);
+        let curve = Preset::Balanced.curve();
+        let (index, setting, now) = (0, Some(Setting::Mac), Now::Mac);
+        let fan = wire::Fan { index, setting, curve, since: None, now, along: None, again: None };
+        app.on_news(News::Connected(Hello::own()), Instant::now());
+        app.on_news(News::State(State { revision: 0, fans: vec![fan], overruled: None, until: None }), Instant::now());
+        assert_eq!(app.notice.as_deref(), Some(if saved { DREW } else { DREW_UNSAVED }), "{}", own.display());
+    }
+}
+
+#[test]
+fn how_long_a_fan_waits_is_still_said_once_the_answer_is_there() {
+    let dir = Folder::new();
+    let mut daemon = Daemon::start(&dir, with(0, fixed(2000.0)));
+    let mut pane = Pane::connected(&dir);
+    daemon.now = Some(Now::TakenTooOften);
+    // The first time, and again while it waits already.
+    for _ in 0..2 {
+        pane.press(KeyCode::Char('+'));
+        let ask = daemon.asked();
+        daemon.settings = apply(&daemon.settings, &ask.request, 2, 7).unwrap();
+        daemon.publish();
+        ask.answer.send(Err(Refusal::NotYet)).unwrap();
+        pane.settled();
+        let its = pane.app.remote.as_ref().unwrap().fan(0).unwrap();
+        assert_eq!(pane.says(), waits_words(its));
+    }
 }
