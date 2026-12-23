@@ -28,11 +28,11 @@ fn longest() -> Curve {
 }
 
 fn fan(index: u8, setting: Option<Setting>) -> Fan {
-    Fan { index, setting, curve: Preset::Cool.curve(), since: Some(7), now: Now::Held, along: None }
+    Fan { index, setting, curve: Preset::Cool.curve(), since: Some(7), now: Now::Held, along: None, again: None }
 }
 
 fn state(fans: Vec<Fan>) -> State {
-    State { revision: 12, fans, overruled: None }
+    State { revision: 12, fans, overruled: None, until: None }
 }
 
 #[test]
@@ -60,9 +60,10 @@ fn what_the_daemon_sends_reads_back_the_same() {
         fans: vec![
             Fan { along: Some(1), since: None, now: Now::Taking, ..fan(0, Some(Setting::Mac)) },
             Fan { curve: longest(), ..fan(1, Some(fixed(1350.0))) },
-            fan(2, Some(Setting::Custom)),
+            Fan { now: Now::Refused, again: Some(1_800_000_000), ..fan(2, Some(Setting::Custom)) },
         ],
-        overruled: Some(Overruled::HotAgain),
+        overruled: Some(Overruled::NoSmc),
+        until: Some(1_800_000_000),
         ..state(vec![])
     };
     for message in [
@@ -92,11 +93,13 @@ fn the_most_there_can_be_to_say_fits_in_a_line() {
         since: Some(u64::MAX),
         now: Now::NoTemperature,
         along: Some(9),
+        again: Some(u64::MAX),
         ..fan(index, Some(fixed(20_000.0)))
     };
     let whole = State {
         revision: u64::MAX,
         overruled: Some(Overruled::TakenTooOften),
+        until: Some(u64::MAX),
         ..state((0..MAX_FANS).map(most).collect())
     };
     let line = FromDaemon::State(whole.clone()).to_line().expect("the state of every fan");

@@ -31,9 +31,9 @@ pub fn state(settings: &Settings) -> State {
     let fan = |index| {
         let fan = settings.fan(index);
         let now = if fan.setting == Setting::Mac { Now::Mac } else { Now::Held };
-        Fan { index, setting: Some(fan.setting), curve: fan.curve, since: fan.since, now, along: None }
+        Fan { index, setting: Some(fan.setting), curve: fan.curve, since: fan.since, now, along: None, again: None }
     };
-    State { revision: settings.revision(), fans: vec![fan(0), fan(1)], overruled: None }
+    State { revision: settings.revision(), fans: vec![fan(0), fan(1)], overruled: None, until: None }
 }
 
 /// Does what is asked, as the daemon will, until the server is gone.
