@@ -139,6 +139,33 @@ pub fn as_root(anemo: &Path, args: &[OsString], root: bool) -> Command {
     command
 }
 
+/// The terminal without a key that stops a program (Ctrl-Z), until this is dropped.
+pub struct NoSuspend {
+    tty: PathBuf,
+    /// How it was, in stty's own words.
+    before: String,
+}
+
+impl NoSuspend {
+    /// `None` when stty does not do it: the key is then as always.
+    pub fn on(tty: PathBuf) -> Option<NoSuspend> {
+        let before = String::from_utf8(stty(&tty, &["-g"])?).ok()?.trim().to_owned();
+        stty(&tty, &["susp", "undef"])?;
+        Some(NoSuspend { tty, before })
+    }
+}
+
+impl Drop for NoSuspend {
+    fn drop(&mut self) {
+        stty(&self.tty, &[&self.before]);
+    }
+}
+
+fn stty(tty: &Path, words: &[&str]) -> Option<Vec<u8>> {
+    let out = Command::new("/bin/stty").arg("-f").arg(tty).args(words).output().ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
 fn sudo(anemo: &Path, args: &[OsString]) -> Command {
     let home = std::env::var_os("HOME").unwrap_or_default();
     let mut command = Command::new(SUDO);

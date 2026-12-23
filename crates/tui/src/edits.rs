@@ -272,13 +272,13 @@ impl Edits {
     /// each may start a process, and less often once it failed.
     pub fn unsaved(&self, app: &App, since: Duration) -> bool {
         let wait = Duration::from_secs(if self.failed { 10 } else { 1 });
-        !self.to_own.is_empty() && app.curves_problem.is_none() && since >= wait
+        !app.daemons_curves() && !self.to_own.is_empty() && app.curves_problem.is_none() && since >= wait
     }
 
     /// Saves what was changed to the user's own file, leaving a notice when it cannot.
     pub fn save(&mut self, app: &mut App, files: CurveFiles<'_>) {
         self.look(app);
-        if self.to_own.is_empty() || !self.read_own(app, files) {
+        if app.daemons_curves() || self.to_own.is_empty() || !self.read_own(app, files) {
             return;
         }
         let Some(path) = files.own else { return };
