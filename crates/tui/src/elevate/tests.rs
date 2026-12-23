@@ -94,3 +94,14 @@ fn only_a_flag_in_front_says_that_sudo_was_asked() {
     let unknown = Asked { home: "".into(), screen: Screen::default() };
     assert_eq!(asked(os(&["--from-user", "", "indexed"])), (Some(unknown), vec![]));
 }
+
+#[test]
+fn root_runs_anemo_itself_so_the_user_who_asked_stays_known() {
+    let args = ["daemon", "install"].map(OsString::from);
+    let root = as_root(Path::new("/x/anemo"), &args, true);
+    assert_eq!(
+        (root.get_program(), root.get_args().collect::<Vec<_>>()),
+        (OsStr::new("/x/anemo"), args.iter().map(|a| a.as_os_str()).collect())
+    );
+    assert_eq!(as_root(Path::new("/x/anemo"), &args, false).get_program(), SUDO);
+}

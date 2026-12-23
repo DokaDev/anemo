@@ -11,15 +11,19 @@ usage: anemo [--view] [--interval SECONDS] [--no-icons]
        anemo --restore
        anemo daemon install|status|apply|uninstall
 
-Controlling the fans needs root: anemo runs itself through sudo, which asks for your
-password. sudo anemo does the same. A Mac without fans is not asked.
+The anemo daemon holds the fans, as set in any window of anemo, with or without one open.
+Installing it asks for your password; after that only you control the fans, without it.
+anemo offers the install when a key would set a fan.
+
+Without the daemon, sudo anemo holds the fans itself for as long as it is open. Over a
+daemon from before 0.5 anemo does so too, and asks for your password.
 
 To hold one fan some Macs must let go of all of them, an M3 Pro while its fans rest.
 Then the others follow their own curves, and go back to the Mac with that one.
 
-The daemon has fans follow their curves with no anemo open: anemo daemon --help.
+More about the daemon: anemo daemon --help.
 
-  --view         only read, with no password (not with --restore)
+  --view         only look: nothing is asked of the daemon (not with --restore)
   --interval S   seconds between reads (default 1, from 0.25 to 10)
   --no-icons     no Nerd Font icons, for a font without them
   --restore      hand every fan back to the system and exit, after anemo was killed
@@ -27,20 +31,22 @@ The daemon has fans follow their curves with no anemo open: anemo daemon --help.
   -h, --help     this text
   -V, --version  the version";
 
-pub const DAEMON_USAGE: &str = "anemo daemon: has fans follow their curves with no anemo open
+pub const DAEMON_USAGE: &str = "anemo daemon: holds the fans as they are set, with no anemo open
 
 usage: anemo daemon install
        anemo daemon status
        anemo daemon apply
        anemo daemon uninstall
 
-It follows the curves you have fans follow in anemo, from the start of the Mac on. While anemo is
-open it steps aside, and goes on when anemo ends. A fan set to Mac or to a speed there is the
-Mac's afterwards; but when the Mac must let go of all fans for one that follows, it goes along
-on its own curve. To pause it, set every fan to Mac (A).
+Each fan is the Mac's, held at a speed, or on its curve, as you set it in anemo, which is a remote
+control for it: that stays so with every window closed, after sleep and after a restart, until it
+is set to something else. When the Mac must let go of all fans for one that is held, the others go
+along on their own curves. To pause it, set every fan to Mac (A). For an
+anemo from before 0.5, which holds the fans itself, it steps aside until that ends.
 
   install    install it, or put this version in place of the one installed
-  status     whether it is installed and runs, and what it does; needs no password
+             asks for your password, and lets you alone control the fans without it
+  status     whether it is installed and runs, what it does, and how each fan is set
   apply      have it follow the curves in your file, all of them, as they are now
   uninstall  hand the fans back, and take away all of it; your own file stays as it is";
 

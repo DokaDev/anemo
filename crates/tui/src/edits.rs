@@ -130,6 +130,11 @@ impl Edits {
 
     /// Takes down what changed on the screen since it was last looked at.
     fn look(&mut self, app: &App) {
+        if app.daemons_curves() {
+            // They change as the daemon says, and what is done to them here goes to it.
+            self.seen = app.curves.clone();
+            return;
+        }
         let fans: BTreeSet<u8> = self.seen.fans.keys().chain(app.curves.fans.keys()).copied().collect();
         for index in fans {
             let (before, now) = (self.seen.fan(index), app.curves.fan(index));
@@ -199,7 +204,11 @@ impl Edits {
     ) -> Vec<Request> {
         let waited = app.control().is_none();
         messages.into_iter().for_each(|message| app.on_message(message));
-        if waited && app.control().is_some() { self.take_over(app, files, up) } else { Vec::new() }
+        if waited && app.control().is_some() && app.remote.is_none() {
+            self.take_over(app, files, up)
+        } else {
+            Vec::new()
+        }
     }
 
     /// anemo has just got the lease it waited for: the files are read anew, since the anemo that
@@ -316,9 +325,9 @@ impl Edits {
         self.tell_daemon(app, files)
     }
 
-    /// Only an anemo that controls the fans says what is followed.
+    /// Only an anemo that controls the fans itself says what is followed.
     fn tell_daemon(&mut self, app: &App, files: CurveFiles<'_>) -> Result<(), String> {
-        if self.to_daemon.is_empty() || app.control().is_none() {
+        if self.to_daemon.is_empty() || app.control().is_none() || app.remote.is_some() {
             return Ok(());
         }
         if let Some(theirs) = files.daemon.read()? {
@@ -337,6 +346,10 @@ impl Edits {
 /// The daemon's curves, when there is a file of them that can be used. The daemon does not use
 /// another either.
 fn daemons(app: &mut App, files: CurveFiles<'_>) -> Option<Curves> {
+    if app.read_only() == Some(ReadOnly::Connecting) {
+        // It goes by its settings, and says them itself.
+        return None;
+    }
     files.daemon.read().unwrap_or_else(|why| {
         app.notice = Some(format!("the daemon follows no curve: {why}"));
         None

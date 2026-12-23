@@ -23,7 +23,9 @@ use super::{
     App, DAEMON_EVERY, Found, Lease, MouseOff, MouseOn, OTHER_ANEMO_EVERY, Other, Others, Parsed, ReadOnly, Refused,
     allowed, config, give_back_mouse, in_the_way, lease, restore_whole, restore_with, signals, start, started,
 };
+use super::{There, before_windows, is_remote, listens};
 use super::{daemon, fans_for_a_daemon, other_version, who_else};
+use crate::daemon::remote::server::{Server as Windows, Who};
 pub(crate) use folder::Folder;
 
 fn ansi(command: impl Command) -> String {
@@ -249,7 +251,7 @@ fn daemon_has(follows: &[u8]) -> Option<Other> {
 }
 
 fn found(other: Option<Other>, alive: &[u32], asked: bool) -> Found {
-    Found { other, alive: Some(alive.into()), asked }
+    Found { other, alive: Some(alive.into()), asked, ..Found::default() }
 }
 
 /// Has `others` look at `now`. What it was given of the processes known, when it asks at all.
@@ -504,4 +506,62 @@ fn a_signal_that_comes_with_the_first_write_ends_it_with_every_fan_back() {
         let log = String::from_utf8_lossy(&child.stderr);
         assert_eq!(child.status.code(), Some(40), "{what}, SIG{signal}: {:?} {log}", child.status);
     }
+}
+
+#[test]
+fn anemo_is_a_remote_control_unless_it_has_to_hold_the_fans_itself() {
+    let Parsed::Run(plain) = started_with(&[]).parsed else { panic!("it runs") };
+    let Parsed::Run(view) = started_with(&["--view"]).parsed else { panic!("it runs") };
+    for (root, there, remote) in [
+        (false, There::New, true),
+        (false, There::None, true),
+        (false, There::Old, false),
+        // Nothing set by sudo anemo may be lost to a daemon that would go on as before.
+        (true, There::New, true),
+        (true, There::None, false),
+        (true, There::Old, false),
+    ] {
+        assert_eq!(is_remote(&plain, root, true, || there), remote, "{root} {there:?}");
+        assert!(!is_remote(&plain, root, false, || panic!("nothing to control")));
+        assert!(!is_remote(&view, root, true, || panic!("a view looks only")));
+    }
+    for (version, old) in [("0.4.1", true), ("0.4.9-test.1", true), ("0.5.0", false), ("0.5.0-test.1", false)] {
+        assert_eq!(before_windows(version, "0.6.0"), old, "{version}");
+    }
+    for version in ["1.0.0", "0.10.0", "", "x"] {
+        assert!(!before_windows(version, "0.6.0"), "{version}");
+    }
+    assert!(!before_windows("0.4.2", "0.4.2"), "this very one has the socket");
+
+    let dir = Folder::new();
+    assert!(!listens(&dir) && !listens(Path::new("/nonexistent")));
+    let owner = fs::metadata(&dir).unwrap().uid();
+    let server = Windows::start(&dir, Who { owner, user: None }).unwrap();
+    assert!(listens(&dir));
+    drop(server);
+    // One a killed daemon left.
+    drop(std::os::unix::net::UnixListener::bind(dir.join(daemon::remote::SOCKET)).unwrap());
+    assert!(!listens(&dir));
+}
+
+#[test]
+fn a_fan_the_daemon_holds_at_a_speed_is_not_shown_on_a_curve_where_only_its_file_tells() {
+    let fans = [("0", "held at its speed: 2000 rpm"), ("1", "following its curve")];
+    let told = daemon::Status {
+        version: "0.5.0".into(),
+        pid: 7,
+        state: "running".into(),
+        hot: false,
+        fans: fans.map(|(fan, how)| (fan.to_owned(), how.to_owned())).into(),
+    };
+    let mut app = App::new(Default::default(), DAEMON_EVERY, super::Theme::new(Screen::default().depth()));
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("F0Md", 1);
+    smc.set_u8("F1Md", 1);
+    app.on_snapshot(Sampler::discover(smc).unwrap().sample(Instant::now()), 0);
+    let fixed = super::fixed(&told);
+    let other = who_else(Some(told), Some(vec![7]));
+    Others::new().found(&mut app, Found { other, fixed, ..Found::default() }, Instant::now());
+    let modes: Vec<_> = app.snapshot().unwrap().fans.iter().map(|fan| app.shown(fan).mode()).collect();
+    assert_eq!(modes, [Some(super::mode::Mode::Fixed), Some(super::mode::Mode::Curve)]);
 }

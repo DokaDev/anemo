@@ -1,4 +1,4 @@
-//! Root for controlling the fans: anemo started as a user runs itself again through sudo, which
+//! Root for controlling the fans, or for installing the daemon that does: anemo started as a user runs itself again through sudo, which
 //! asks for the password. anemo never sees it.
 //!
 //! sudo is run by its full path, with this binary's, the arguments as they were given and no
@@ -125,8 +125,25 @@ pub fn asked(args: Vec<OsString>) -> (Option<Asked>, Vec<OsString>) {
 /// Becomes sudo running `anemo` with `args`. Returns only when that fails; otherwise the exit
 /// status is sudo's: anemo's own, or a failure when the password was wrong or not given.
 pub fn through_sudo(anemo: &Path, args: &[OsString]) -> io::Error {
+    sudo(anemo, args).exec()
+}
+
+/// `anemo` with `args` as root, to be waited for: through sudo, unless this is `root` already. sudo
+/// run by root would say that root asks, and an install then lets nobody else control the fans.
+pub fn as_root(anemo: &Path, args: &[OsString], root: bool) -> Command {
+    if !root {
+        return sudo(anemo, args);
+    }
+    let mut command = Command::new(anemo);
+    command.args(args);
+    command
+}
+
+fn sudo(anemo: &Path, args: &[OsString]) -> Command {
     let home = std::env::var_os("HOME").unwrap_or_default();
-    Command::new(SUDO).args(sudo_args(anemo, &home, Screen::detect(), args)).exec()
+    let mut command = Command::new(SUDO);
+    command.args(sudo_args(anemo, &home, Screen::detect(), args));
+    command
 }
 
 /// What sudo is run with. `--` ends its own options: nothing after is taken for one.
