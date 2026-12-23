@@ -66,6 +66,7 @@ impl Who {
 pub struct Server {
     path: PathBuf,
     owner: u32,
+    who: Arc<Mutex<Who>>,
     board: Arc<Board>,
 }
 
@@ -108,16 +109,23 @@ impl Server {
         let listener = UnixListener::bind(&path)?;
         let board = Arc::new(Board::default());
         // From here on the socket goes when this fails.
-        let server = Server { path, owner: who.owner, board: board.clone() };
+        let (tell, asks) = mpsc::channel(MAX_WINDOWS + ROOT_MORE);
+        let windows = Windows::new(who, board.clone(), tell, answer_within);
+        let server = Server { path, owner: who.owner, who: windows.who.clone(), board };
         // Until here others could have connected, had they got the right: they are turned away.
         fs::set_permissions(&server.path, Permissions::from_mode(0o600))?;
         if let Some(user) = who.user.filter(|user| *user != who.owner) {
             lchown(&server.path, Some(user), None)?;
         }
-        let (tell, asks) = mpsc::channel(MAX_WINDOWS + ROOT_MORE);
-        let windows = Windows::new(who, board, tell, answer_within);
         thread::Builder::new().name("remote".into()).spawn(move || accept(&listener, &Arc::new(windows)))?;
         Ok((server, Asks(asks)))
+    }
+
+    /// Lets this user control the fans too, where only root could. No window is cut off for it.
+    pub fn allow(&self, user: u32) -> io::Result<()> {
+        // First, so whoever the kernel lets connect is not turned away. Until then it lets only root.
+        locked(&self.who).user = Some(user);
+        if user == self.owner { Ok(()) } else { lchown(&self.path, Some(user), None) }
     }
 
     /// Has every window told how things stand, unless they were told just that. It does not wait
@@ -187,7 +195,7 @@ impl Board {
 
 /// What all connections share.
 struct Windows {
-    who: Who,
+    who: Arc<Mutex<Who>>,
     board: Arc<Board>,
     tell: mpsc::Sender<Slot>,
     answer_within: Duration,
@@ -224,13 +232,14 @@ fn accept(listener: &UnixListener, windows: &Arc<Windows>) {
             thread::sleep(Duration::from_millis(200));
             continue;
         };
+        let who = *locked(&windows.who);
         // Asked before anything else, so others cannot take the places either.
-        let Some(uid) = system::peer_uid(&stream).ok().filter(|uid| windows.who.may(*uid)) else {
+        let Some(uid) = system::peer_uid(&stream).ok().filter(|uid| who.may(*uid)) else {
             turn_away(&stream, Refusal::NotAllowed);
             thread::sleep(PACE);
             continue;
         };
-        let root = uid == windows.who.owner;
+        let root = uid == who.owner;
         let Some(seat) = Seat::take(windows, root) else {
             turn_away(&stream, Refusal::TooMany);
             thread::sleep(PACE);
@@ -328,7 +337,7 @@ fn take_requests(lines: &mut Lines, out: &Out<'_>, root: bool, windows: &Windows
 impl Windows {
     fn new(who: Who, board: Arc<Board>, tell: mpsc::Sender<Slot>, answer_within: Duration) -> Windows {
         let (connected, next) = (AtomicUsize::new(0), Mutex::new(Instant::now()));
-        Windows { who, board, tell, answer_within, connected, next }
+        Windows { who: Arc::new(Mutex::new(who)), board, tell, answer_within, connected, next }
     }
 
     /// Waits until a request of the user's may go on, [`APART`] from the one before, whichever
