@@ -2257,3 +2257,325 @@ fn at_a_short_interval_a_blink_of_the_sensors_is_let_pass() {
         assert_eq!(r.control.status().guard, None);
     }
 }
+
+/// A rig with no one there to lower a fan, every CPU and GPU sensor at 60 °C.
+fn rig_unattended() -> Rig {
+    unattended(smc_at(60.0))
+}
+
+fn unattended(smc: FakeSmc) -> Rig {
+    let mut r = rig(smc);
+    r.control = r.control.unattended();
+    r
+}
+
+/// The guard acts at second `s`, and lets go at the next, back at 60 °C.
+fn trip(r: &mut Rig, s: u64) {
+    // A sample just before, so the average only starts toward the heat.
+    heat(r, 60.0, s - 1, s);
+    heat(r, 101.0, s, s + 1);
+    assert!(matches!(r.control.status().guard, Some(Guard::Hot(_))), "at {s} s");
+    heat(r, 60.0, s + 1, s + 2);
+    assert_eq!(r.control.status().guard, None, "at {s} s");
+}
+
+/// The guard has acted three times, at 1, 201 and 401 s, on fan 0 held at 1,400.
+fn tripped_too_often() -> Rig {
+    let mut r = rig_unattended();
+    r.request(hold(0, 1400.0), 0);
+    for s in [1, 201, 401] {
+        assert!(!r.control.status().kept_at_max, "before {s} s");
+        trip(&mut r, s);
+        heat(&mut r, 60.0, s + 2, s + 200);
+    }
+    r
+}
+
+#[test]
+fn an_unattended_fan_eases_back_to_its_speed_once_the_guard_lets_go() {
+    let mut r = rig_unattended();
+    r.request(hold(0, 2030.0), 0);
+    heat(&mut r, 97.0, 1, 30);
+    assert_eq!((r.fan(0), r.control.status().fixed(0)), (held(5349.0), Some(2030.0)));
+    // Warm still: the guard holds until the average is below 90 °C.
+    heat(&mut r, 91.0, 30, 90);
+    assert_eq!(r.fan(0), held(5349.0));
+    for key in GUARDED_KEYS {
+        r.smc.set_flt(key, 80.0);
+    }
+    let start = tick_until_guard_lets_go(&mut r, 89_000);
+    let mut before = r.fan(0).target().unwrap();
+    assert_eq!(before, 5299.0, "a second's worth, not at once");
+    let mut took = 0;
+    while before > 2030.0 {
+        took += 1;
+        r.tick(start + took * 1000);
+        let target = r.fan(0).target().unwrap();
+        assert!(target < before && before - target <= 50.0 && target >= 2030.0, "{before} to {target}");
+        assert_eq!(r.smc.flt_of("F0Tg"), Some(target as f32));
+        assert_eq!(r.control.status().fixed(0), Some(2030.0));
+        before = target;
+    }
+    // The last step is less than is written else.
+    assert_eq!((took, r.fan(0)), (66, held(2030.0)));
+    let written = r.written().len();
+    heat(&mut r, 80.0, 300, 330);
+    assert_eq!(r.written().len(), written, "and stays there");
+}
+
+#[test]
+fn attended_a_fan_stays_at_its_max_and_no_speed_is_told_apart() {
+    let mut r = rig_at(60.0);
+    r.request(hold(0, 2000.0), 0);
+    for s in [1, 11, 21, 31] {
+        trip(&mut r, s);
+        assert_eq!(r.fan(0), held(5349.0));
+    }
+    heat(&mut r, 60.0, 33, 100);
+    let status = r.control.status();
+    assert_eq!((r.fan(0), status.fixed, status.kept_at_max), (held(5349.0), vec![], false));
+}
+
+#[test]
+fn a_speed_asked_for_while_the_guard_acts_is_the_one_a_fan_eases_back_to() {
+    let mut r = rig_unattended();
+    r.request(hold(0, 2000.0), 0);
+    heat(&mut r, 101.0, 1, 2);
+    r.request(hold(0, 3000.0), 1100);
+    assert_eq!((r.fan(0), r.control.status().fixed(0)), (held(5349.0), Some(3000.0)));
+    // A step goes from the speed asked for, not from the maximum the guard set.
+    r.request(Request::Step { fan: 0, by: 100.0 }, 1200);
+    assert_eq!((r.fan(0), r.control.status().fixed(0)), (held(5349.0), Some(3100.0)));
+    r.request(Request::FixAll, 1300);
+    assert_eq!(r.control.status().fixed(0), Some(3100.0));
+    r.request(Request::Release { fan: 1 }, 1400);
+    heat(&mut r, 60.0, 2, 60);
+    assert_eq!(r.fan(0), held(3100.0));
+    // Another speed counts at once, as ever.
+    trip(&mut r, 60);
+    r.request(hold(0, 1800.0), 61_500);
+    assert_eq!(r.fan(0), held(1800.0));
+}
+
+#[test]
+fn asked_for_the_same_speed_over_and_over_a_fan_eases_down_all_the_same() {
+    let mut r = rig_unattended();
+    r.request(hold(0, 2000.0), 0);
+    heat(&mut r, 101.0, 1, 2);
+    for key in GUARDED_KEYS {
+        r.smc.set_flt(key, 60.0);
+    }
+    // Every 200 ms, 10 rpm at a time: less than is worth a write.
+    for n in 1..=100 {
+        r.tick(1000 + n * 200);
+        r.request(hold(0, 2000.0), 1000 + n * 200 + 50);
+    }
+    let target = r.fan(0).target().unwrap();
+    assert!((4349.0..=4399.0).contains(&target), "20 s at 50 rpm/s: {target}");
+}
+
+#[test]
+fn the_fans_held_together_ease_back_together_under_the_unlock() {
+    let smc = smc_at(60.0);
+    smc.lock_manual(0);
+    let mut r = unattended(smc);
+    r.request(Request::HoldAll { rpm: 2000.0 }, 0);
+    r.step(100);
+    assert_eq!((r.fan(0), r.fan(1), modes(&r)), (held(2000.0), held(2000.0), [Some(1); 3]));
+    heat(&mut r, 101.0, 1, 2);
+    assert_eq!((r.fan(0), r.fan(1)), (held(5349.0), held(5777.0)));
+    r.request(Request::StepAll { by: -100.0 }, 1500);
+    assert_eq!(r.control.status().fixed, [(0, 1900.0), (1, 1900.0)]);
+    let before = r.written().len();
+    heat(&mut r, 60.0, 2, 90);
+    assert_eq!((r.fan(0), r.fan(1), modes(&r)), (held(1900.0), held(1900.0), [Some(1); 3]));
+    assert!(r.written()[before..].iter().all(|w| w.contains("Tg=")), "only targets are written");
+}
+
+#[test]
+fn a_fan_along_with_an_unattended_one_keeps_to_its_curve() {
+    let smc = smc_at(60.0);
+    smc.lock_manual(0);
+    let mut r = unattended(smc);
+    r.request(hold(0, 2000.0), 0);
+    r.step(100);
+    r.tick(200);
+    assert_eq!(r.control.status().along, [(1, 0)]);
+    let on_its_curve = r.fan(1);
+    for s in [1, 101, 201] {
+        trip(&mut r, s);
+        heat(&mut r, 60.0, s + 2, s + 100);
+    }
+    let status = r.control.status();
+    assert!(status.kept_at_max);
+    assert_eq!((r.fan(0), status.fixed), (held(5349.0), vec![(0, 2000.0)]));
+    assert_eq!(r.fan(1), on_its_curve, "it answers to heat by itself");
+}
+
+#[test]
+fn an_unattended_fan_given_back_while_the_other_is_held_has_no_speed_of_its_own_any_more() {
+    let smc = smc_at(60.0);
+    smc.lock_manual(0);
+    let mut r = unattended(smc);
+    r.request(Request::HoldAll { rpm: 2000.0 }, 0);
+    r.step(100);
+    r.request(Request::Release { fan: 1 }, 200);
+    let status = r.control.status();
+    assert!(matches!(r.fan(1), FanControl::Following { .. }), "{:?}", r.fan(1));
+    assert_eq!((status.along, status.fixed), (vec![(1, 0)], vec![(0, 2000.0)]));
+}
+
+#[test]
+fn a_fan_the_guard_had_to_speed_up_three_times_stays_at_its_max_until_it_is_cool_for_long() {
+    let mut r = tripped_too_often();
+    let status = r.control.status();
+    assert_eq!((r.fan(0), status.fixed(0), status.guard), (held(5349.0), Some(1400.0), None));
+    assert!(status.kept_at_max);
+    // Below 75 °C since 402 s: a warmer spell starts the five minutes anew.
+    heat(&mut r, 60.0, 601, 690);
+    heat(&mut r, 78.0, 690, 710);
+    heat(&mut r, 60.0, 710, 711);
+    assert!(r.control.status().kept_at_max);
+    // No request lowers it meanwhile.
+    r.request(hold(0, 1500.0), 710_500);
+    assert_eq!((r.fan(0), r.control.status().fixed(0)), (held(5349.0), Some(1500.0)));
+    let mut s = 711;
+    while r.control.status().kept_at_max {
+        assert!(s < 1100 && r.fan(0) == held(5349.0), "at {s} s: {:?}", r.fan(0));
+        r.tick(s * 1000);
+        s += 1;
+    }
+    assert!((1010..=1013).contains(&s), "five minutes from about 710 s: {s}");
+    assert!(r.fan(0).target().unwrap() >= 5299.0, "it eases down from then, not from before: {:?}", r.fan(0));
+    heat(&mut r, 60.0, s, s + 90);
+    assert_eq!(r.fan(0), held(1500.0));
+    // It counts from none again.
+    for at in [1200, 1300] {
+        trip(&mut r, at);
+        assert!(!r.control.status().kept_at_max);
+    }
+    trip(&mut r, 1400);
+    assert!(r.control.status().kept_at_max);
+}
+
+#[test]
+fn a_fan_kept_at_its_max_can_be_given_back_or_follow_a_curve_but_not_get_round_it() {
+    let mut r = tripped_too_often();
+    r.request(on_ramp(0), 601_000);
+    let status = r.control.status();
+    assert!(r.fan(0).target().unwrap() < 5349.0, "a curve answers to heat");
+    assert_eq!((status.fixed(0), status.kept_at_max), (None, false));
+    r.request(Request::Release { fan: 0 }, 602_000);
+    assert_eq!(r.fan(0), FanControl::System);
+    r.request(hold(0, 1400.0), 603_000);
+    assert_eq!(r.fan(0), held(5349.0), "taken anew it is no cooler");
+    assert!(r.control.status().kept_at_max);
+}
+
+#[test]
+fn the_guard_acting_now_and_then_or_on_a_curve_does_not_keep_a_fan_at_its_max() {
+    let mut r = rig_unattended();
+    r.request(hold(0, 1400.0), 0);
+    // Never three within half an hour.
+    for s in [1, 901, 1802, 2702, 3603] {
+        trip(&mut r, s);
+        assert!(!r.control.status().kept_at_max, "at {s} s");
+    }
+    let mut r = rig_unattended();
+    r.request(on_ramp(0), 0);
+    for s in [1, 101, 201, 301] {
+        trip(&mut r, s);
+    }
+    r.request(hold(0, 1400.0), 303_000);
+    assert_eq!(r.fan(0), held(1400.0));
+}
+
+#[test]
+fn one_long_heat_counts_once() {
+    let mut r = rig_unattended();
+    r.request(hold(0, 1400.0), 0);
+    heat(&mut r, 97.0, 1, 300);
+    assert!(!r.control.status().kept_at_max);
+}
+
+#[test]
+fn an_unattended_fan_goes_back_to_the_system_when_no_temperature_reads() {
+    let mut r = tripped_too_often();
+    blind(&r);
+    r.tick(601_000);
+    r.tick(602_000);
+    assert_eq!((r.fan(0), r.smc.u8_of("F0Md")), (BLIND, Some(0)));
+    let status = r.control.status();
+    assert_eq!((status.fixed, status.kept_at_max), (vec![], false), "no fan is held");
+    // How hot it was meanwhile nobody knows: the five minutes start anew.
+    for s in 603..1000 {
+        r.tick(s * 1000);
+    }
+    heat(&mut r, 60.0, 1000, 1001);
+    r.request(hold(0, 1400.0), 1_000_500);
+    assert_eq!(r.fan(0), held(5349.0));
+    heat(&mut r, 60.0, 1001, 1299);
+    assert!(r.control.status().kept_at_max);
+    heat(&mut r, 60.0, 1299, 1400);
+    assert_eq!((r.fan(0), r.control.status().kept_at_max), (held(1400.0), false));
+}
+
+#[test]
+fn a_blink_of_the_sensors_does_not_start_the_five_minutes_anew() {
+    let mut r = tripped_too_often();
+    for s in 601..720 {
+        if s % 2 == 0 {
+            blind(&r)
+        } else {
+            GUARDED_KEYS.iter().for_each(|key| r.smc.set_flt(key, 60.0))
+        }
+        r.tick(s * 1000);
+    }
+    assert!(!r.control.status().kept_at_max);
+    assert!(r.fan(0).owned());
+}
+
+#[test]
+fn a_fan_taken_back_on_its_way_down_goes_on_from_where_it_was() {
+    let mut r = rig_unattended();
+    r.request(hold(0, 2000.0), 0);
+    trip(&mut r, 1);
+    heat(&mut r, 60.0, 3, 12);
+    let before = r.fan(0).target().unwrap();
+    // The firmware takes it, and lets go only seconds later.
+    r.smc.lock_manual(40);
+    r.smc.set_u8("F0Md", 3);
+    let mut ms = 12_000;
+    r.tick(ms);
+    assert!(matches!(r.fan(0), FanControl::Taking { .. }), "{:?}", r.fan(0));
+    while matches!(r.fan(0), FanControl::Taking { .. }) {
+        ms += 100;
+        assert!(ms < 30_000, "never taken again");
+        if ms % 1000 == 0 { r.tick(ms) } else { r.step(ms) }
+    }
+    r.tick(ms + 100);
+    let after = r.fan(0).target().unwrap();
+    assert!(ms > 15_000 && before - after <= 100.0, "{before} to {after} at {ms} ms");
+    heat(&mut r, 60.0, 20, 90);
+    assert_eq!(r.fan(0), held(2000.0));
+}
+
+#[test]
+fn a_fan_lost_in_the_dark_while_the_guard_acts_is_asked_for_again_at_its_own_speed() {
+    let smc = smc_at(60.0);
+    smc.lock_manual(0);
+    let mut r = unattended(smc);
+    r.request(hold(0, 2500.0), 0);
+    r.step(100);
+    heat(&mut r, 101.0, 1, 2);
+    assert_eq!(r.fan(0), held(5349.0));
+    r.smc.set_u8("Ftst", 0);
+    ["F0Md", "F1Md"].iter().for_each(|key| r.smc.set_u8(key, 0));
+    r.smc.lock_manual(u32::MAX);
+    heat(&mut r, 60.0, 2, 40);
+    assert_eq!(r.fan(0), FanControl::Failed(ControlError::Timeout));
+    r.smc.lock_manual(0);
+    r.wakes_for_its_user(40);
+    assert_eq!(r.ticks(41, 80), [70]);
+    assert_eq!(r.fan(0), held(2500.0));
+}
