@@ -4,7 +4,7 @@
 //! A change of how a fan is run is written before the fans move, so that a daemon that is killed goes
 //! on as it was told. But handing fans back to the Mac never waits for the disk: that is written
 //! after, and again later when it fails. A speed that is dragged is followed at once, and written
-//! once it rests.
+//! once it rests, or now and then while it does not.
 //!
 //! Requests come from a user's process, so what they can cause is bounded: so many writes to the disk
 //! a second, and so many fans taken in ten minutes, after which the Mac has them for a while.
@@ -12,6 +12,7 @@
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 use std::{fs, io};
 
@@ -24,6 +25,8 @@ use crate::system_curves::{self, Place};
 
 /// How long a dragged speed must rest before it is written.
 const REST: Duration = Duration::from_secs(1);
+/// How long after it began to change it is written all the same.
+const AT_MOST: Duration = Duration::from_secs(5);
 /// How long before that is tried again when it failed.
 const REWRITE: Duration = Duration::from_secs(60);
 /// How far apart what is written at once is.
@@ -44,8 +47,10 @@ pub struct Keep {
     pub count: Option<u8>,
     /// When to write what changed since it was written.
     unsaved: Option<Instant>,
-    /// That a fan is the Mac's again is part of it.
-    owed: bool,
+    /// Since when a speed changes that was not written since.
+    changing: Option<Instant>,
+    /// The fans that are the Mac's again, which is part of it.
+    owed: BTreeSet<u8>,
     /// When the next request may be taken.
     next: Instant,
     takes: Takes,
@@ -75,7 +80,8 @@ impl Keep {
             broken: false,
             count: None,
             unsaved: None,
-            owed: false,
+            changing: None,
+            owed: BTreeSet::new(),
             next: Instant::now(),
             takes: Takes::default(),
         };
@@ -132,7 +138,11 @@ impl Keep {
         let now = Instant::now();
         if new.revision() == self.settings.revision() {
             // Asked for again, it is tried to be written again.
-            return Ok(if self.owed { self.hand_back(new, now) } else { Change::Nothing });
+            let owed = match request {
+                Request::Set { fan, .. } => self.owed.contains(fan),
+                Request::AllMac | Request::Import(_) => !self.owed.is_empty(),
+            };
+            return Ok(if owed { self.hand_back(new, now) } else { Change::Nothing });
         }
         let to_mac = |(index, fan): (u8, &FanState)| {
             fan.setting == Setting::Mac && self.settings.fan(index).setting != Setting::Mac
@@ -148,7 +158,7 @@ impl Keep {
         });
         if speeds {
             self.settings = new;
-            self.unsaved = Some(now + REST);
+            self.unsaved = Some((now + REST).min(*self.changing.get_or_insert(now) + AT_MOST));
             return Ok(Change::Speeds);
         }
         self.next = now + APART;
@@ -164,20 +174,29 @@ impl Keep {
             self.count_take(now);
         }
         self.settings = new;
-        (self.unsaved, self.owed) = (None, false);
+        self.saved();
         Ok(if taken { Change::Taken } else { Change::More })
     }
 
     fn hand_back(&mut self, new: Settings, now: Instant) -> Change {
+        let back = new
+            .fans()
+            .filter(|(index, fan)| fan.setting == Setting::Mac && self.settings.fan(*index).setting != Setting::Mac);
+        self.owed.extend(back.map(|(index, _)| index));
         self.settings = new;
-        (self.unsaved, self.owed, self.next) = (Some(now), true, now + APART);
+        (self.unsaved, self.next) = (Some(now), now + APART);
         Change::HandedBack
     }
 
     /// Writes that fans were handed back, once they were told. Whether it is written.
     pub fn handed_back(&mut self, log: &mut Log<'_>) -> bool {
         self.save(log);
-        !self.owed
+        self.owed.is_empty()
+    }
+
+    fn saved(&mut self) {
+        (self.unsaved, self.changing) = (None, None);
+        self.owed.clear();
     }
 
     fn count_take(&mut self, now: Instant) {
@@ -211,16 +230,15 @@ impl Keep {
         let aside = path.with_extension("toml.unreadable");
         let dir = path.parent().unwrap_or(&path);
         system_curves::check_folders(dir, dir, self.owner).map_err(|e| e.to_string())?;
-        match fs::rename(&path, &aside) {
-            // Somebody took it away since.
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(format!("{}: {e}", path.display())),
-            _ => {}
+        // Under both names until the new one takes its place: a daemon that starts and finds none
+        // would go by the curves of 0.4 again. One of these missing is fine.
+        for done in [fs::remove_file(&aside), fs::hard_link(&path, &aside)] {
+            match done {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(format!("{}: {e}", aside.display())),
+                _ => {}
+            }
         }
-        if let Err(e) = self.file.write(settings) {
-            // Else the next start would find none, and go by the curves of 0.4 again.
-            let _ = fs::rename(&aside, &path);
-            return Err(e.to_string());
-        }
+        self.file.write(settings).map_err(|e| e.to_string())?;
         self.broken = false;
         log.say(format!("what could not be read is now {}", aside.display()));
         Ok(())
@@ -233,10 +251,10 @@ impl Keep {
         }
         if let Err(why) = self.write(&self.settings.clone(), log) {
             log.say(format!("the fans run as they are set, but that could not be written, and is tried again: {why}"));
-            self.unsaved = Some(Instant::now() + REWRITE);
+            (self.unsaved, self.changing) = (Some(Instant::now() + REWRITE), None);
             return;
         }
-        self.owed = false;
+        self.saved();
     }
 
     /// When [`save`](Self::save) is due, when it is.

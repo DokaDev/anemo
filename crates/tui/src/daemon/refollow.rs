@@ -94,6 +94,21 @@ impl Refollow {
         self.fans.last_mut().filter(|_| !self.was_blind).map(|fan| fan.ask(now))
     }
 
+    /// Whether a fan that is to be held failed, and waits.
+    pub fn lost(&self, index: u8) -> bool {
+        self.fans.iter().any(|fan| fan.index == index && fan.failed)
+    }
+
+    /// Asks for such a fan before it is due, unless no temperature reads. When that fails it is due
+    /// when it was before.
+    pub fn try_now(&mut self, index: u8, now: Instant) -> Option<Request> {
+        let fan = self.fans.iter_mut().find(|fan| fan.index == index && fan.failed).filter(|_| !self.was_blind)?;
+        let next = fan.next;
+        let request = fan.ask(now);
+        fan.next = next;
+        Some(request)
+    }
+
     /// When a fan that is to be held and is not is asked for again.
     pub fn again(&self, index: u8, now: Instant) -> Option<Instant> {
         self.fans.iter().find(|fan| fan.index == index)?.next.filter(|next| *next > now)
