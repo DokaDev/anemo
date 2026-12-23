@@ -2522,3 +2522,28 @@ fn a_user_who_no_longer_may_has_the_windows_closed_but_not_for_a_moment_of_doubt
     );
     assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
 }
+
+#[test]
+fn windows_see_what_becomes_of_a_request_before_the_next_reading() {
+    let s = Scratch::following(&[0]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let interval = Duration::from_secs(4);
+    let setup = Setup { interval, ..setup(&s.0) };
+    let (code, log) = s.scripted(
+        setup,
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            let window = Window::open(&s);
+            let held = |fan: usize| window.sees(|state| state.fans[fan].now == wire::Now::Held);
+            // Just after a reading, so the next is far.
+            remote.says("fan 0: with the Mac", 1).await;
+            remote.until("held", || held(0)).await;
+            let asked = Instant::now();
+            remote.asks(set(1, fixed(2500.0))).await.unwrap();
+            remote.until("held", || held(1)).await;
+            assert!(asked.elapsed() < interval / 2, "{:?}", asked.elapsed());
+        },
+    );
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+}
