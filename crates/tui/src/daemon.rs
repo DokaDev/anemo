@@ -325,8 +325,19 @@ enum Woken {
     Alone,
     /// A request, to be answered.
     Asked(wire::Ask),
-    /// One was carried out, and there is a fan to be held.
+    /// One was carried out, after which it is not to wait any longer.
     Set,
+}
+
+/// Which requests end a wait. Every one is carried out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Until {
+    /// None: how the fans are set is looked at after it.
+    Over,
+    /// One that changes something, after which a fan is to be held.
+    Set,
+    /// One for a fan to be held, for one try at once.
+    Retry,
 }
 
 impl<F: Future<Output = &'static str>> Wake<'_, F> {
@@ -363,16 +374,20 @@ impl<F: Future<Output = &'static str>> Wake<'_, F> {
     }
 
     /// The same, when it comes within `wait`. That an anemo is gone again is no news here: it was
-    /// not stepped aside for. Nor is a request, which is carried out: how the fans are set is looked at
-    /// after the wait. But when `idle`, one after which a fan is to be held is.
-    async fn within(&mut self, wait: Duration, idle: bool, log: &mut Log<'_>) -> Option<Woken> {
+    /// not stepped aside for. Nor is a request, which is carried out, but for those of `until`.
+    async fn within(&mut self, wait: Duration, end: Until, log: &mut Log<'_>) -> Option<Woken> {
         let until = tokio::time::Instant::now() + wait;
         loop {
             match tokio::time::timeout_at(until, self.next(log)).await {
                 Ok(Woken::Alone) => {}
                 Ok(Woken::Asked(ask)) => {
-                    let changed = self.answer(&ask, log);
-                    if idle && changed && self.keep.wants_any() {
+                    let Some(change) = self.answer(&ask, log) else { continue };
+                    let ends = match end {
+                        Until::Over => false,
+                        Until::Set => change != Change::Nothing && self.keep.wants_any(),
+                        Until::Retry => self.keep.try_now(&ask.request, change),
+                    };
+                    if ends {
                         return Some(Woken::Set);
                     }
                 }
@@ -381,14 +396,19 @@ impl<F: Future<Output = &'static str>> Wake<'_, F> {
         }
     }
 
-    /// Carries out a request while no fan is held, and answers it. Whether anything changed.
-    fn answer(&mut self, ask: &wire::Ask, log: &mut Log<'_>) -> bool {
+    /// Carries out a request while no fan is held, and answers it. What it did, unless it was refused.
+    fn answer(&mut self, ask: &wire::Ask, log: &mut Log<'_>) -> Option<Change> {
         let change = self.keep.change(&ask.request, log);
-        self.reply(ask, change);
-        change.is_ok_and(|change| change != Change::Nothing)
+        self.reply(ask, change, log);
+        change.ok()
     }
 
-    fn reply(&self, ask: &wire::Ask, change: Result<Change, wire::Refusal>) {
+    /// Answers a request, once the fans were told.
+    fn reply(&mut self, ask: &wire::Ask, change: Result<Change, wire::Refusal>, log: &mut Log<'_>) {
+        let change = match change {
+            Ok(Change::HandedBack) if !self.keep.handed_back(log) => Err(wire::Refusal::HandedBackNotSaved),
+            change => change,
+        };
         // It may be too late for anyone to hear.
         let _ = ask.answer.send(change.map(|_| self.keep.settings().revision()));
     }
@@ -456,7 +476,7 @@ async fn run<S: SmcIo + Send + 'static>(
     if hangs > 0 && !left_behind(setup) {
         let pause = (FIRST * 2u32.saturating_pow(hangs - 1)).min(LONGEST);
         log.say(format!("it hung {hangs} times in a row with no fan held: waiting {} s first", pause.as_secs()));
-        end = watch(setup, log, &mut wake, Some(pause), false).await;
+        end = watch(setup, log, &mut wake, Some(pause), Until::Over).await;
     }
     let end = loop {
         let ended = match end.take() {
@@ -493,7 +513,7 @@ async fn run<S: SmcIo + Send + 'static>(
                     wait = (wait * 2).min(LONGEST);
                     pause
                 };
-                end = watch(setup, log, &mut wake, Some(pause), false).await;
+                end = watch(setup, log, &mut wake, Some(pause), Until::Retry).await;
             }
             ended => break ended,
         }
@@ -540,7 +560,7 @@ async fn go<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
         log.say(format!("a killed anemo left {key} held, and it did not come back at once: {e}"));
     }
     // Handing back takes seconds in which a signal may have come: it is seen once this waits.
-    if let Some(woken) = wake.within(Duration::from_millis(10), false, log).await {
+    if let Some(woken) = wake.within(Duration::from_millis(10), Until::Over, log).await {
         return End::woken(woken, log, || taken.stuck.is_empty());
     }
     // The SMC answered all along: whatever hung before is over.
@@ -657,7 +677,7 @@ async fn lease<S: SmcIo, F: Future<Output = &'static str>>(
             }
             Err(Refused::Busy) => {}
         }
-        if let Some(woken) = wake.within(setup.lock_every, false, log).await {
+        if let Some(woken) = wake.within(setup.lock_every, Until::Over, log).await {
             return Err(End::woken(woken, log, || none_left(setup)));
         }
     }
@@ -688,23 +708,27 @@ async fn idle<F: Future<Output = &'static str>>(
 ) -> End {
     log.say("idle");
     let left = wake.keep.left_to_mac();
-    let idle = left.is_none() && !files.crashed();
-    watch(setup, log, wake, left, idle).await.unwrap_or(End::Again)
+    let end = if left.is_none() && !files.crashed() { Until::Set } else { Until::Over };
+    watch(setup, log, wake, left, end).await.unwrap_or(End::Again)
 }
 
 /// Waits for the signal, whose end this is then, for as long as `pause` when there is one; or
-/// until a killed anemo's mark is found, which cuts that short. When `idle`, a request does too.
+/// until a killed anemo's mark is found, which cuts that short, or a request as `end` says.
 async fn watch<F: Future<Output = &'static str>>(
     setup: &Setup,
     log: &mut Log<'_>,
     wake: &mut Wake<'_, F>,
     pause: Option<Duration>,
-    idle: bool,
+    end: Until,
 ) -> Option<End> {
     let began = tokio::time::Instant::now();
     loop {
         let left = pause.map_or(setup.soon, |pause| pause.saturating_sub(began.elapsed()));
-        if let Some(woken) = wake.within(left.min(setup.soon), idle, log).await {
+        if let Some(woken) = wake.within(left.min(setup.soon), end, log).await {
+            // A try before its time: when that fails too, the next wait is no shorter.
+            if matches!(woken, Woken::Set) && end == Until::Retry {
+                return None;
+            }
             return Some(End::woken(woken, log, || none_left(setup)));
         }
         if pause.is_some_and(|pause| began.elapsed() >= pause) || left_behind(setup) {
@@ -855,7 +879,7 @@ async fn follow<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
                     let change = wake.keep.change(&ask.request, log);
                     if wake.keep.left_to_mac().is_some() {
                         // Handing back can take longer than the answer may.
-                        wake.reply(&ask, change);
+                        wake.reply(&ask, change, log);
                         session.end(files, log);
                         return Some(End::Again);
                     }
@@ -863,13 +887,13 @@ async fn follow<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
                     let next = session.told_at.map_or(now, |then| then + DRAG_EVERY);
                     match change {
                         Ok(Change::Speeds) if now < next => tell_at = Some(next),
-                        Ok(Change::Speeds | Change::More) => {
+                        Ok(Change::Speeds | Change::HandedBack | Change::Taken | Change::More) => {
                             session.tell(wake.keep.settings());
                             (session.told_at, tell_at) = (Some(now), None);
                         }
                         Ok(Change::Nothing) | Err(_) => {}
                     }
-                    wake.reply(&ask, change);
+                    wake.reply(&ask, change, log);
                     continue;
                 }
                 Woken::Alone | Woken::Set => continue,

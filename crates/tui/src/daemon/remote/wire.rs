@@ -106,6 +106,9 @@ pub enum Refusal {
     Changed,
     /// The settings could not be written, so the fans were left as they were.
     NotSaved,
+    /// The fans are handed back as asked, but that could not be written yet: a daemon that starts
+    /// anew before it is would run them as they were set before.
+    HandedBackNotSaved,
     /// The daemon could not take the request in time.
     Busy,
     /// One that this version does not know. Only received.
