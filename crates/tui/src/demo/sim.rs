@@ -16,15 +16,18 @@
 //! - [`SETTLE`] after `Ftst` is cleared the system takes the fans back, and a mode write made in
 //!   between succeeds and is undone.
 //!
-//! Every write goes to `smc.log` in the folder, and the state of the fans to `smc.state`, so that
-//! an anemo started after one that was killed finds them as they were left. A file `sag` there
-//! does what is feared and was not seen: each held fan keeps mode 1 and its target goes to 0.
+//! The Mac is in its folder, not in a process, as the SMC is: `smc.state` has all of it as of the
+//! last write, and whoever reads works out from there how it stands by now, all to the same end. So
+//! every anemo with the same folder has the same fans, and one started after another was killed
+//! finds them as they were left. Every write goes to `smc.log` too, with the pid that made it. A
+//! file `sag` there does what is feared and was not seen: each held fan keeps mode 1 and its target
+//! goes to 0.
 
 #[cfg(test)]
 mod tests;
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -32,6 +35,7 @@ use std::time::Duration;
 
 use anemo_core::smc::fake::FakeSmc;
 use anemo_core::smc::{Key, KeyInfo, SmcError, SmcIo};
+use serde::{Deserialize, Serialize};
 
 const SETTLE: Duration = Duration::from_millis(2100);
 const UNLOCK: Duration = Duration::from_secs(8);
@@ -50,6 +54,10 @@ const RANGES: [(f32, f32); 2] = [(1350.0, 5349.0), (1458.0, 5777.0)];
 const SLEW: f32 = 600.0;
 /// The step the simulation moves in.
 const STEP: Duration = Duration::from_millis(100);
+/// The load starts over this often.
+const ROUND: u64 = 60;
+/// How much of a time nobody looked is worked out: by then nothing is left of what was before.
+const SETTLED: Duration = Duration::from_secs(10 * ROUND);
 const AMBIENT: f32 = 35.0;
 
 /// A sensor: its key, its own offset, how much the load heats it, how much the fans cool it, and
@@ -123,7 +131,7 @@ fn fill(keys: &FakeSmc) -> BTreeMap<Key, Extra> {
     extras
 }
 
-/// The time since the simulation began.
+/// The time, the same for every process.
 pub type Clock = Box<dyn Fn() -> Duration + Send + Sync>;
 
 pub struct Sim {
@@ -134,18 +142,31 @@ pub struct Sim {
     clock: Clock,
     log: PathBuf,
     state: PathBuf,
+    /// Locked for as long as the Mac is changed.
+    lock: PathBuf,
     sag: PathBuf,
-    mac: Mutex<Mac>,
+    seen: Mutex<Seen>,
 }
 
-#[derive(Clone, Copy)]
+/// The Mac as this process knows it.
+struct Seen {
+    /// What `smc.state` held when it was read last.
+    text: String,
+    /// That, brought up to the clock.
+    mac: Mac,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct Fan {
     mode: u8,
     target: f32,
     rpm: f32,
 }
 
+#[derive(Serialize, Deserialize)]
 struct Mac {
+    /// The time by the clock when the simulation began.
+    began: Duration,
     fans: [Fan; 2],
     ftst: u8,
     /// The system runs its fans.
@@ -159,72 +180,80 @@ struct Mac {
     /// When the system has its fans again, after `Ftst` was cleared or a fan handed back.
     reclaim_at: Option<Duration>,
     temperatures: [f32; SENSORS.len()],
-    /// What `smc.state` holds.
-    saved: String,
 }
 
 impl Sim {
-    /// The Mac of the folder `dir`: as `smc.state` there left it, else at rest.
+    /// The Mac of the folder `dir`: the one that is there, else a new one, at rest.
     pub fn open(dir: &Path, clock: Clock) -> io::Result<Sim> {
-        let rest = Fan { mode: 3, target: 0.0, rpm: 0.0 };
-        let mut mac = Mac {
-            fans: [rest; 2],
-            ftst: 0,
-            running: false,
-            resting_at: None,
-            now: clock(),
-            unlock: None,
-            reclaim_at: None,
-            temperatures: SENSORS.map(|Sensor(_, offset, heat, ..)| AMBIENT + offset + heat * 0.4),
-            saved: String::new(),
-        };
-        let state = dir.join("smc.state");
-        match fs::read_to_string(&state) {
-            Ok(text) => mac.restore(&text),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        let (state, lock) = (dir.join("smc.state"), dir.join("smc.lock"));
+        let _lock = locked(&lock)?;
+        let seen = match fs::read_to_string(&state) {
+            Ok(text) => Seen { mac: Mac::from_text(&text)?, text },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let mac = Mac::new(clock());
+                Seen { text: save(&state, &mac)?, mac }
+            }
             Err(e) => return Err(e),
-        }
+        };
         let keys = FakeSmc::m3_pro();
         // A sentinel of the fake's, which would show as a sensor that does not read.
         keys.remove("TaXX");
         let extras = fill(&keys);
-        let sim =
-            Sim { keys, extras, clock, log: dir.join("smc.log"), state, sag: dir.join("sag"), mac: Mutex::new(mac) };
-        sim.note(&format!("pid {}", std::process::id()));
-        sim.show(&mut sim.lock());
+        let (log, sag, seen) = (dir.join("smc.log"), dir.join("sag"), Mutex::new(seen));
+        let sim = Sim { keys, extras, clock, log, state, lock, sag, seen };
+        sim.note("open");
         Ok(sim)
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Mac> {
-        self.mac.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn note(&self, line: &str) {
         if let Ok(mut log) = OpenOptions::new().create(true).append(true).open(&self.log) {
-            let _ = writeln!(log, "{line}");
+            // In one write: lines of other processes may come at any time.
+            let _ = log.write_all(format!("{} {line}\n", std::process::id()).as_bytes());
         }
     }
 
-    /// The Mac brought up to the clock.
-    fn run(&self) -> MutexGuard<'_, Mac> {
-        let mut mac = self.lock();
-        let until = (self.clock)();
-        if fs::remove_file(&self.sag).is_ok() {
-            for fan in mac.fans.iter_mut().filter(|f| f.mode == 1) {
+    /// The Mac brought up to the clock, whoever changed it last.
+    fn run(&self) -> MutexGuard<'_, Seen> {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if self.sag.exists()
+            && let Ok(_lock) = locked(&self.lock)
+            && fs::remove_file(&self.sag).is_ok()
+        {
+            self.reload(&mut seen);
+            for fan in seen.mac.fans.iter_mut().filter(|f| f.mode == 1) {
                 fan.target = 0.0;
             }
             self.note("sag");
+            self.save(&mut seen);
         }
-        while mac.now < until {
-            let step = STEP.min(until - mac.now);
-            mac.advance(step);
-        }
-        self.show(&mut mac);
-        mac
+        self.catch_up(&mut seen);
+        self.show(&seen.mac);
+        seen
     }
 
-    /// Writes the keys, and `smc.state` when it changes.
-    fn show(&self, mac: &mut Mac) {
+    /// Takes in what another process changed.
+    fn reload(&self, seen: &mut Seen) {
+        if let Ok(text) = fs::read_to_string(&self.state)
+            && text != seen.text
+            && let Ok(mac) = Mac::from_text(&text)
+        {
+            *seen = Seen { text, mac };
+        }
+    }
+
+    fn catch_up(&self, seen: &mut Seen) {
+        self.reload(seen);
+        seen.mac.run_until((self.clock)().saturating_sub(seen.mac.began));
+    }
+
+    fn save(&self, seen: &mut Seen) {
+        if let Ok(text) = save(&self.state, &seen.mac) {
+            seen.text = text;
+        }
+    }
+
+    /// Writes the keys.
+    fn show(&self, mac: &Mac) {
         for (n, fan) in mac.fans.iter().enumerate() {
             self.keys.set_u8(&format!("F{n}Md"), fan.mode);
             self.keys.set_flt(&format!("F{n}Tg"), fan.target);
@@ -233,16 +262,6 @@ impl Sim {
         self.keys.set_u8("Ftst", mac.ftst);
         for (Sensor(key, ..), celsius) in SENSORS.iter().zip(mac.temperatures) {
             self.keys.set_flt(key, celsius);
-        }
-        // The system's own targets come and go; what matters after a kill is who holds a fan.
-        let held = |f: &Fan| if f.mode == 1 { f.target } else { 0.0 };
-        let [a, b] = mac.fans;
-        let state = format!("{} {} {} {} {}\n", mac.ftst, a.mode, held(&a), b.mode, held(&b));
-        if state != mac.saved {
-            let partial = self.state.with_extension("partial");
-            if fs::write(&partial, &state).and_then(|()| fs::rename(&partial, &self.state)).is_ok() {
-                mac.saved = state;
-            }
         }
     }
 
@@ -290,24 +309,59 @@ impl Sim {
     }
 }
 
+/// Has the file `path` to itself until it is dropped, or the process is gone.
+fn locked(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Puts the Mac in place of the file, and gives what that holds now. Only for who has the lock.
+fn save(path: &Path, mac: &Mac) -> io::Result<String> {
+    let text = mac.to_text()?;
+    let partial = path.with_extension("partial");
+    fs::write(&partial, &text)?;
+    fs::rename(&partial, path)?;
+    Ok(text)
+}
+
 impl Mac {
-    /// `smc.state`: `Ftst`, then mode and held target of each fan. An unlock found on is old: a
-    /// mode write is taken at once.
-    fn restore(&mut self, text: &str) {
-        let mut words = text.split_whitespace().map(|w| w.parse::<f32>().unwrap_or(0.0));
-        let mut next = || words.next().unwrap_or(0.0);
-        self.ftst = next() as u8;
-        for (fan, (min, _)) in self.fans.iter_mut().zip(RANGES) {
-            (fan.mode, fan.target) = (next() as u8, next());
-            fan.rpm = match fan.mode {
-                1 => fan.target,
-                0 => min,
-                _ => 0.0,
-            };
+    fn new(began: Duration) -> Mac {
+        let rest = Fan { mode: 3, target: 0.0, rpm: 0.0 };
+        Mac {
+            began,
+            fans: [rest; 2],
+            ftst: 0,
+            running: false,
+            resting_at: None,
+            now: Duration::ZERO,
+            unlock: None,
+            reclaim_at: None,
+            temperatures: SENSORS.map(|Sensor(_, offset, heat, ..)| AMBIENT + offset + heat * 0.4),
         }
-        self.unlock = (self.ftst == 1).then_some((self.now, self.now));
-        // A fan reading 0 with no unlock: the system was running them.
-        self.running = self.ftst == 0 && self.fans.iter().any(|f| f.mode == 0);
+    }
+
+    /// `smc.state`: a line to read at a glance, `Ftst`, then mode and held target of each fan; and
+    /// one with all of it.
+    fn to_text(&self) -> io::Result<String> {
+        // The system's own targets come and go; what matters after a kill is who holds a fan.
+        let held = |f: &Fan| if f.mode == 1 { f.target } else { 0.0 };
+        let [a, b] = &self.fans;
+        let all = serde_json::to_string(self)?;
+        Ok(format!("{} {} {} {} {}\n{all}\n", self.ftst, a.mode, held(a), b.mode, held(b)))
+    }
+
+    fn from_text(text: &str) -> io::Result<Mac> {
+        Ok(serde_json::from_str(text.lines().nth(1).unwrap_or_default())?)
+    }
+
+    /// In whole steps, so that everyone comes to the same.
+    fn run_until(&mut self, until: Duration) {
+        let rounds = until.saturating_sub(self.now + SETTLED).as_secs() / ROUND;
+        self.now += Duration::from_secs(rounds * ROUND);
+        while self.now + STEP <= until {
+            self.advance(STEP);
+        }
     }
 
     fn advance(&mut self, step: Duration) {
@@ -367,9 +421,9 @@ impl Mac {
     }
 }
 
-/// The load at a time, from 0 to 1: a build that starts, runs and ends, every minute.
+/// The load at a time, from 0 to 1: a build that starts, runs and ends, every round.
 fn load(now: Duration) -> f32 {
-    match now.as_secs() % 60 {
+    match now.as_secs() % ROUND {
         0..10 => 0.3,
         10..30 => 0.95,
         30..45 => 0.75,
@@ -391,7 +445,7 @@ impl SmcIo for Sim {
     }
 
     fn read_with(&self, key: Key, info: KeyInfo) -> Result<Vec<u8>, SmcError> {
-        let mac = self.run();
+        let mac = &self.run().mac;
         if let Some(Extra { by, below, phase }) = self.extras.get(&key) {
             let wobble = (mac.now.as_secs_f32() * 1.7 + phase).sin() * 0.4;
             return Ok((mac.temperatures[*by] - below + wobble).to_le_bytes().to_vec());
@@ -404,8 +458,12 @@ impl SmcIo for Sim {
             return Err(SmcError::Size { key, want: info.size, got: bytes.len() });
         }
         let name = key.to_string();
-        let mut mac = self.run();
-        let result = self.set(&mut mac, &name, bytes);
+        let mut seen = self.run();
+        let _lock = locked(&self.lock).map_err(|_| SmcError::NoService)?;
+        // It may have been changed just before.
+        self.catch_up(&mut seen);
+        let result = self.set(&mut seen.mac, &name, bytes);
+        self.save(&mut seen);
         let value = match *bytes {
             [b] => b.to_string(),
             [a, b, c, d] => f32::from_le_bytes([a, b, c, d]).to_string(),
@@ -413,7 +471,6 @@ impl SmcIo for Sim {
         };
         let said = result.map_or_else(|r| format!("{r:#04x}"), |()| "ok".into());
         self.note(&format!("{name} {value} {said}"));
-        self.show(&mut mac);
         result.map_err(SmcError::Result)
     }
 }

@@ -1,23 +1,34 @@
-//! The demo build of anemo in a terminal of its own, as a user runs it: every plain way of leaving
-//! hands the simulated fans back and puts the terminal right. Run with
+//! The demo build of anemo in a terminal of its own, as a user runs it. With a daemon, windows are a
+//! remote control: what one changes the others show, and the fans stay as set whatever becomes of a
+//! window or of the daemon. Holding the fans itself, as `sudo anemo` does without one, every plain
+//! way of leaving hands them back and puts the terminal right. Run with
 //! `cargo test -p anemo-tui --features demo --test terminal`. The unlock takes as long as on the
 //! machine it copies, so each of these takes some seconds; nothing here sleeps for a fixed time.
 
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{self, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use portable_pty::{Child, CommandBuilder, ExitStatus, MasterPty, PtySize, native_pty_system};
 
 const ANEMO: &str = env!("CARGO_BIN_EXE_anemo");
-/// How long anything may take: far longer than an unlock and the controller's own limits, however slow
-/// the machine.
-const WAIT: Duration = Duration::from_secs(90);
+/// How often anything is looked for, and how long between: far longer than an unlock and the
+/// controller's own limits. Looks are counted, not seconds: a slow machine is slow at both.
+const LOOKS: u32 = 1800;
+const BETWEEN: Duration = Duration::from_millis(50);
+
+/// The highest speed of fan 0, and 500 rpm less, as the SMC is told and as a window shows it.
+const MAX: u16 = 5349;
+const AT_MAX: &str = "→ 5,349";
+const LESS: u16 = 4849;
+const AT_LESS: &str = "→ 4,849";
+const PAGE_DOWN: &str = "\x1b[6~";
 
 /// The folder of one demo Mac, gone when the test is.
 struct Folder(PathBuf);
@@ -34,17 +45,21 @@ impl Folder {
         fs::read_to_string(self.0.join(name)).unwrap_or_default()
     }
 
-    /// The log of the anemo started last: what follows its `pid` line.
+    /// What the anemo started last wrote to the SMC.
     fn log(&self) -> Vec<String> {
+        self.log_of(&self.pid())
+    }
+
+    /// What the process `pid` wrote to the SMC.
+    fn log_of(&self, pid: &str) -> Vec<String> {
+        let its = format!("{pid} ");
         let log = self.read("smc.log");
-        let lines: Vec<&str> = log.lines().collect();
-        let from = lines.iter().rposition(|l| l.starts_with("pid ")).map_or(0, |at| at + 1);
-        lines[from..].iter().map(|l| (*l).to_owned()).collect()
+        log.lines().filter_map(|l| l.strip_prefix(&its)).filter(|l| *l != "open").map(str::to_owned).collect()
     }
 
     fn pid(&self) -> String {
         let log = self.read("smc.log");
-        log.lines().rev().find_map(|l| l.strip_prefix("pid ")).expect("no anemo has started").to_owned()
+        log.lines().rev().find_map(|l| l.strip_suffix(" open")).expect("no anemo has started").to_owned()
     }
 
     fn marked(&self) -> bool {
@@ -53,11 +68,46 @@ impl Folder {
 
     /// `smc.state`: `Ftst`, then the mode of each fan.
     fn state(&self) -> (u8, u8, u8) {
+        let ([ftst, first, second], _) = self.fans();
+        (ftst, first, second)
+    }
+
+    /// The same, and the speed each fan is held at, 0 for one that is not.
+    fn fans(&self) -> ([u8; 3], [u16; 2]) {
         let state = self.read("smc.state");
-        let words: Vec<u8> = state.split_whitespace().map(|w| w.parse().unwrap_or(0)).collect();
+        let words: Vec<u16> = state.lines().next().unwrap_or_default().split(' ').flat_map(str::parse).collect();
         match words[..] {
-            [ftst, first, _, second, _] => (ftst, first, second),
+            [ftst, first, a, second, b] => ([ftst, first, second].map(|w| w as u8), [a, b]),
             _ => panic!("smc.state says {state:?}"),
+        }
+    }
+
+    /// Starts a daemon for this Mac, and waits until windows can reach it.
+    #[track_caller]
+    fn daemon(&self) -> Daemon {
+        let mut command = Command::new(ANEMO);
+        command.args(["daemon", "run"]).env("ANEMO_DEMO_DIR", &self.0);
+        let daemon = Daemon(command.stdin(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+        let socket = self.0.join("lease/anemo.sock");
+        wait_for("daemon", || UnixStream::connect(&socket).is_ok(), String::new);
+        daemon
+    }
+
+    /// Fan 0 is held at this speed, and the other goes along.
+    #[track_caller]
+    fn holds_first_at(&self, rpm: u16) {
+        let holds = || matches!(self.fans(), ([1, 1, 1], [first, _]) if first == rpm);
+        wait_for(&format!("fan 0 at {rpm} rpm"), holds, || self.read("smc.log"));
+    }
+
+    /// The process `pid` handed back all that was held before it took a fan.
+    #[track_caller]
+    fn assert_back_before_taken(&self, pid: &str) {
+        let log = self.log_of(pid);
+        let taken = log.iter().position(|l| l.ends_with("Md 1 ok")).unwrap();
+        for back in ["F0Md 0 ok", "F1Md 0 ok", "Ftst 0 ok"] {
+            let at = log.iter().position(|l| l == back);
+            assert!(at.is_some_and(|at| at < taken), "{back} does not come before a fan is taken:\n{log:#?}");
         }
     }
 
@@ -83,14 +133,38 @@ impl Drop for Folder {
 
 #[track_caller]
 fn wait_for(what: &str, mut done: impl FnMut() -> bool, say: impl Fn() -> String) {
-    let until = Instant::now() + WAIT;
-    while !done() {
-        assert!(Instant::now() < until, "no {what} within {WAIT:?}\n{}", say());
-        thread::sleep(Duration::from_millis(50));
+    for _ in 0..LOOKS {
+        if done() {
+            return;
+        }
+        thread::sleep(BETWEEN);
+    }
+    panic!("no {what} in {LOOKS} looks\n{}", say());
+}
+
+/// The daemon of a demo Mac, as launchd would run it. It ends with the test.
+struct Daemon(process::Child);
+
+impl Daemon {
+    fn pid(&self) -> String {
+        self.0.id().to_string()
+    }
+
+    fn kill(mut self) {
+        self.0.kill().unwrap();
+        self.0.wait().unwrap();
     }
 }
 
-/// anemo in a pseudo-terminal it is the session of.
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        // Nothing once it was waited for.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// anemo in a pseudo-terminal it is the session of. But for a `window` it holds the fans itself.
 struct Demo {
     child: Box<dyn Child + Send + Sync>,
     master: Option<Box<dyn MasterPty + Send>>,
@@ -118,9 +192,22 @@ impl Demo {
         Demo::spawn(folder, CommandBuilder::new(ANEMO), &[], (40, 140))
     }
 
-    fn spawn(folder: &Folder, mut command: CommandBuilder, args: &[&str], (rows, cols): (u16, u16)) -> Demo {
+    fn spawn(folder: &Folder, mut command: CommandBuilder, args: &[&str], size: (u16, u16)) -> Demo {
         command.args(args);
         command.env("ANEMO_DEMO_DIR", &folder.0);
+        command.env("ANEMO_DEMO_SUDO", "1");
+        Demo::open(command, size)
+    }
+
+    /// A remote control for the daemon of that Mac.
+    fn window(folder: &Folder, args: &[&str]) -> Demo {
+        let mut command = CommandBuilder::new(ANEMO);
+        command.args(args);
+        command.env("ANEMO_DEMO_DIR", &folder.0);
+        Demo::open(command, (40, 140))
+    }
+
+    fn open(mut command: CommandBuilder, (rows, cols): (u16, u16)) -> Demo {
         command.env("TERM", "xterm-256color");
         command.env_remove("NO_COLOR");
         let size = PtySize { rows, cols, pixel_width: 0, pixel_height: 0 };
@@ -158,6 +245,36 @@ impl Demo {
     fn press(&mut self, keys: &str) {
         let out = self.keys.as_mut().unwrap();
         out.write_all(keys.as_bytes()).and_then(|()| out.flush()).unwrap();
+    }
+
+    /// Has fan 0 held at its maximum by the daemon.
+    #[track_caller]
+    fn sets_maximum(&mut self, folder: &Folder) {
+        // The keys of a window that has reached the daemon.
+        self.shows("x max");
+        self.press("x");
+        folder.holds_first_at(MAX);
+        self.shows(AT_MAX);
+    }
+
+    fn pid(&self) -> String {
+        self.child.process_id().unwrap().to_string()
+    }
+
+    /// Leaves by `q`, and waits for the end.
+    #[track_caller]
+    fn quits(&mut self) {
+        self.press("q");
+        let mut status = None;
+        wait_for(
+            "end of the window",
+            || {
+                status = self.child.try_wait().unwrap();
+                status.is_some()
+            },
+            String::new,
+        );
+        assert!(status.is_some_and(|status| status.success()), "{}", self.screen());
     }
 
     /// Follows the curve of a fan, and with it anemo holds both.
@@ -300,12 +417,7 @@ fn the_next_anemo_hands_back_what_a_killed_one_held() {
     wait_for("a second anemo", || folder.pid() != killed, || folder.read("smc.log"));
     // It follows the saved curve again, so what counts is that the fans went back first.
     second.holds_both(&folder);
-    let log = folder.log();
-    let taken = log.iter().position(|l| l.ends_with("Md 1 ok")).unwrap();
-    for back in ["F0Md 0 ok", "F1Md 0 ok", "Ftst 0 ok"] {
-        let at = log.iter().position(|l| l == back);
-        assert!(at.is_some_and(|at| at < taken), "{back} does not come before a fan is taken:\n{log:#?}");
-    }
+    folder.assert_back_before_taken(&folder.pid());
     second.press("q");
     second.ended_well();
     folder.assert_handed_back();
@@ -337,4 +449,135 @@ fn demo_shows_in_a_wide_and_low_pane() {
     demo.press("q");
     // Six rows: what the shell says after it scrolls the status away.
     wait_for("exit=0", || String::from_utf8_lossy(&demo.bytes.lock().unwrap()).contains("exit=0"), || demo.screen());
+}
+
+#[test]
+fn what_one_window_changes_the_other_shows_and_it_stays_with_none_open() {
+    let folder = Folder::new("two");
+    let daemon = folder.daemon();
+    let (mut one, mut other) = (Demo::window(&folder, &[]), Demo::window(&folder, &[]));
+    other.shows("x max");
+    one.sets_maximum(&folder);
+    other.shows(AT_MAX);
+    other.press(PAGE_DOWN);
+    folder.holds_first_at(LESS);
+    one.shows(AT_LESS);
+
+    one.quits();
+    other.quits();
+    // Whoever comes later finds it so, and the fan turning at that speed.
+    let mut later = Demo::window(&folder, &[]);
+    later.shows(AT_LESS);
+    later.shows("4,849 rpm");
+    folder.holds_first_at(LESS);
+    assert!(folder.marked(), "a fan is held with no marker");
+    let log = folder.log_of(&daemon.pid());
+    assert!(!log.iter().any(|l| l.ends_with("Md 0 ok") || l == "Ftst 0 ok"), "a fan was let go of:\n{log:#?}");
+    for window in [&one, &other, &later] {
+        assert_eq!(folder.log_of(&window.pid()), Vec::<String>::new(), "a window wrote to the SMC");
+    }
+
+    // The Mac has them again once a window says so.
+    later.press("A");
+    wait_for("fans handed back", || !folder.marked(), || folder.read("smc.log"));
+    assert_eq!(folder.state().0, 0);
+    assert_eq!(folder.fans().1, [0, 0]);
+}
+
+#[test]
+fn a_window_that_is_killed_leaves_the_fans_as_set() {
+    let folder = Folder::new("window");
+    let daemon = folder.daemon();
+    let (mut killed, mut other) = (Demo::window(&folder, &[]), Demo::window(&folder, &[]));
+    killed.sets_maximum(&folder);
+    send("-KILL", &killed.pid());
+    wait_for("end of the window", || matches!(killed.child.try_wait(), Ok(Some(_))), String::new);
+    // The daemon goes on, and does what another window asks.
+    other.shows(AT_MAX);
+    folder.holds_first_at(MAX);
+    other.press(PAGE_DOWN);
+    folder.holds_first_at(LESS);
+    let log = folder.log_of(&daemon.pid());
+    assert!(!log.iter().any(|l| l.ends_with("Md 0 ok") || l == "Ftst 0 ok"), "a fan was let go of:\n{log:#?}");
+}
+
+#[test]
+fn the_next_daemon_hands_back_what_a_killed_one_held_and_holds_it_again() {
+    let folder = Folder::new("daemon");
+    let daemon = folder.daemon();
+    let mut window = Demo::window(&folder, &[]);
+    window.sets_maximum(&folder);
+    let killed = daemon.pid();
+    daemon.kill();
+    // Nobody has the fans, and they are as they were.
+    assert_eq!(folder.state(), (1, 1, 1));
+    assert!(folder.marked(), "the marker went with the daemon that was killed");
+
+    let next = folder.daemon();
+    assert_ne!(next.pid(), killed);
+    let taken = || folder.log_of(&next.pid()).iter().any(|l| l == "F0Md 1 ok");
+    wait_for("fan taken again", taken, || folder.read("smc.log"));
+    folder.assert_back_before_taken(&next.pid());
+    folder.holds_first_at(MAX);
+    // The window has found it by itself: its keys count again.
+    let set = || {
+        window.press(PAGE_DOWN);
+        folder.fans().1[0] < MAX
+    };
+    wait_for("window that controls the fans again", set, || folder.read("smc.log"));
+}
+
+#[test]
+fn a_view_changes_nothing_the_daemon_does() {
+    let folder = Folder::new("looks");
+    let _daemon = folder.daemon();
+    let mut window = Demo::window(&folder, &[]);
+    window.sets_maximum(&folder);
+    let settings = || folder.read("Support/anemo/settings.toml");
+    let before = settings();
+    assert!(before.contains("5349"), "{before}");
+
+    let mut view = Demo::window(&folder, &["--view"]);
+    view.shows(AT_MAX);
+    // Every key that sets a fan, on both pages that have some.
+    view.press(&format!("{PAGE_DOWN}-+ a"));
+    view.press("j xA3");
+    view.shows("Balanced");
+    view.press("\ra1");
+    view.shows("Fan 1");
+    view.quits();
+    assert_eq!(settings(), before);
+    // What the window asks after all that is the first change the daemon hears of.
+    window.press(PAGE_DOWN);
+    folder.holds_first_at(LESS);
+    window.shows(AT_LESS);
+    assert_eq!(folder.log_of(&view.pid()), Vec::<String>::new());
+}
+
+#[test]
+fn a_mac_of_its_own_goes_with_the_window_however_that_ends() {
+    let folder = Folder::new("own");
+    let mut command = CommandBuilder::new(ANEMO);
+    command.env("TMPDIR", &folder.0);
+    command.env_remove("ANEMO_DEMO_DIR");
+    let mut window = Demo::open(command, (40, 140));
+    window.shows("x max");
+    let its = folder.0.join(format!("anemo-demo-{}", window.pid()));
+    assert!(its.join("lease/anemo.sock").exists());
+    send("-KILL", &window.pid());
+    wait_for("end of the window", || matches!(window.child.try_wait(), Ok(Some(_))), String::new);
+    wait_for("end of its Mac", || !its.exists(), String::new);
+}
+
+#[test]
+fn what_would_need_root_is_not_done() {
+    let folder = Folder::new("root");
+    for args in [&["daemon", "install"][..], &["daemon", "uninstall"], &["daemon", "apply"], &["--restore"]] {
+        let mut command = Command::new(ANEMO);
+        let out = command.args(args).env("ANEMO_DEMO_DIR", &folder.0).stdin(Stdio::null()).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {said}");
+        assert!(said.contains("the demo only opens the screen"), "{args:?}: {said}");
+    }
+    assert_eq!(folder.read("smc.log"), "");
 }

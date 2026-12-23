@@ -1,8 +1,13 @@
-//! anemo on a simulated Mac (feature `demo`): the same screen, device thread, signals and
+//! anemo on a simulated Mac (feature `demo`): the same screen, daemon, device thread, signals and
 //! hand-back as the real one, over [`Sim`] in place of the SMC. It is for recordings and tests and
 //! is never shipped. It cannot open the real SMC (a demo build of `anemo-core` has no code that
-//! could), it refuses to run as root, and what it keeps (the lease, the curves) is in a folder of
-//! its own: `ANEMO_DEMO_DIR`, else a temporary one that goes with it.
+//! could), it refuses to run as root, and what it keeps (the socket, the lease, the settings, the
+//! curves) is in a folder of its own.
+//!
+//! That folder is the Mac. `ANEMO_DEMO_DIR` names it, and it stays: `anemo daemon run` is its
+//! daemon, which launchd would start on a real one, and every `anemo` a window on it. Without that
+//! name a window makes a temporary one, with a daemon, and both go with the window.
+//! `ANEMO_DEMO_SUDO=1` has it hold the fans itself, as `sudo anemo` does without a daemon.
 
 mod sim;
 #[cfg(test)]
@@ -11,12 +16,13 @@ mod tests;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anemo_core::sample::Sampler;
+use anemo_core::smc::SmcError;
 use anemo_core::system::{self, Machine};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Position;
@@ -25,12 +31,21 @@ use ratatui::style::Style;
 use self::sim::Sim;
 use crate::app::ReadOnly;
 use crate::cli::{self, Parsed};
+use crate::daemon::{self, Setup};
 use crate::elevate::Screen;
+use crate::settings::SettingsFile;
 use crate::system_curves::Place;
 use crate::{Mac, on_screen, say};
 
 /// Names the folder of the demo, which then stays.
 const DIR: &str = "ANEMO_DEMO_DIR";
+/// Set, it holds the fans itself.
+const SUDO: &str = "ANEMO_DEMO_SUDO";
+/// Set for the daemon of a window with a temporary folder: it goes when its input closes, as that
+/// does however the window ends, and the folder with it.
+const TEMPORARY: &str = "ANEMO_DEMO_TEMPORARY";
+/// Where in that folder the lease and the socket are.
+const LEASE: &str = "lease";
 /// Where the header says which Mac this is.
 const CHIP: &str = "simulated, not this Mac";
 
@@ -41,7 +56,8 @@ pub fn main() -> ExitCode {
     }
     let words = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned());
     match cli::parse(words.collect::<Vec<_>>()) {
-        Parsed::Run(opts) => run(opts),
+        Parsed::Run(opts) => window(opts),
+        Parsed::Daemon(cli::Daemon::Run { .. }) => run_daemon(),
         Parsed::Exit(text) => {
             let _ = writeln!(io::stdout(), "{text}");
             ExitCode::SUCCESS
@@ -51,32 +67,101 @@ pub fn main() -> ExitCode {
             ExitCode::from(2)
         }
         _ => {
-            say("the demo only opens the screen: it takes --view, --interval and --no-icons");
+            say(
+                "the demo only opens the screen (--view, --interval, --no-icons), and runs its daemon: anemo daemon run",
+            );
             ExitCode::from(2)
         }
     }
 }
 
-fn run(opts: cli::Opts) -> ExitCode {
+/// The folder of a Mac, made when it is missing, and whose it is.
+fn folder(dir: &Path) -> io::Result<u32> {
+    // What the daemon keeps is in a folder in this one, and it makes only the last.
+    fs::create_dir_all(dir.join("Support"))?;
+    Ok(fs::metadata(dir)?.uid())
+}
+
+/// The simulated Mac of that folder.
+fn open(dir: &Path) -> io::Result<Sim> {
+    Sim::open(dir, Box::new(|| SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()))
+}
+
+fn unusable(dir: &Path, e: impl std::fmt::Display) -> ExitCode {
+    say(format!("the demo cannot use {}: {e}", dir.display()));
+    ExitCode::FAILURE
+}
+
+/// The real daemon, with nothing of the real Mac.
+fn run_daemon() -> ExitCode {
+    let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) else {
+        say(format!("{DIR} says which simulated Mac the daemon is for: any folder"));
+        return ExitCode::from(2);
+    };
+    let owner = match folder(&dir) {
+        Ok(owner) => owner,
+        Err(e) => return unusable(&dir, e),
+    };
+    // Its output is a log, not a screen to put right.
+    let _ = std::panic::take_hook();
+    let temporary = std::env::var_os(TEMPORARY).map(|_| dir.clone());
+    if temporary.is_some() {
+        std::thread::spawn(|| {
+            let _ = io::copy(&mut io::stdin(), &mut io::sink());
+            // It ends as it does when launchd says so.
+            let _ = Command::new("/bin/kill").arg(std::process::id().to_string()).status();
+        });
+    }
+    let mut setup = Setup::system(None);
+    setup.lease_dir = dir.join(LEASE);
+    setup.owner = owner;
+    setup.settings = SettingsFile::below(&dir, owner);
+    setup.curves = Place::below(&dir, owner);
+    setup.user = Arc::new(move || Some(owner));
+    let smc = move || {
+        open(&dir).map_err(|e| {
+            say(e);
+            SmcError::NoService
+        })
+    };
+    let code = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(runtime) => ExitCode::from(runtime.block_on(daemon::serve(setup, smc))),
+        Err(e) => {
+            say(e);
+            ExitCode::FAILURE
+        }
+    };
+    // Only now that nothing is written there any more.
+    if let Some(dir) = temporary {
+        let _ = fs::remove_dir_all(dir);
+    }
+    code
+}
+
+/// Starts the daemon of a temporary folder.
+fn start_daemon(dir: &Path) -> io::Result<Child> {
+    let mut daemon = Command::new(std::env::current_exe()?);
+    daemon.args(["daemon", "run"]).env(DIR, dir).env(TEMPORARY, "1");
+    daemon.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+}
+
+fn window(opts: cli::Opts) -> ExitCode {
     if !io::stdout().is_terminal() {
         say("it draws a full-screen view, and its output is not a terminal");
         return ExitCode::from(2);
     }
     let given = std::env::var_os(DIR).map(PathBuf::from);
+    let itself = std::env::var_os(SUDO).is_some();
     let temporary = given.is_none();
     let dir = given.unwrap_or_else(|| std::env::temp_dir().join(format!("anemo-demo-{}", std::process::id())));
-    let opened = fs::create_dir_all(&dir).and_then(|()| {
-        let owner = fs::metadata(&dir)?.uid();
-        let began = Instant::now();
-        let smc = Sim::open(&dir, Box::new(move || began.elapsed()))?;
-        Ok((owner, smc))
+    let opened = folder(&dir).and_then(|owner| {
+        let smc = open(&dir)?;
+        let daemon = if temporary && !itself { Some(start_daemon(&dir)?) } else { None };
+        Ok((owner, smc, daemon))
     });
-    let (owner, smc) = match opened {
+    let (owner, smc, daemon) = match opened {
         Ok(opened) => opened,
-        Err(e) => {
-            say(format!("the demo cannot use {}: {e}", dir.display()));
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return unusable(&dir, e),
     };
     let sampler = match Sampler::discover(Arc::new(smc)) {
         Ok(sampler) => sampler,
@@ -86,7 +171,7 @@ fn run(opts: cli::Opts) -> ExitCode {
         }
     };
     let mac = Mac {
-        lease_dir: dir.join("lease"),
+        lease_dir: dir.join(LEASE),
         lease_owner: owner,
         boot: None,
         place: Place::below(&dir, owner),
@@ -95,11 +180,20 @@ fn run(opts: cli::Opts) -> ExitCode {
         other_app: || false,
         installed: || None,
     };
-    let allowed = if opts.view { Err(ReadOnly::View) } else { Ok(()) };
+    let allowed = match opts.view {
+        true => Err(ReadOnly::View),
+        false if itself => Ok(()),
+        false => Err(ReadOnly::Connecting),
+    };
     let screen = Screen::detect();
     let code = on_screen(sampler, allowed, opts, screen, mac);
-    if temporary {
-        let _ = fs::remove_dir_all(&dir);
+    match daemon {
+        Some(mut daemon) => {
+            // Its input closes, and it takes the folder with it.
+            let _ = daemon.wait();
+        }
+        None if temporary => _ = fs::remove_dir_all(&dir),
+        None => {}
     }
     code
 }

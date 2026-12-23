@@ -4,8 +4,8 @@
 #   docs/demo/render.sh <out-dir>
 # Needs vhs, ttyd, ffmpeg and JetBrainsMono Nerd Font. It records the demo build of anemo (a
 # simulated Mac, never shipped), which it builds itself; ANEMO_DEMO_BIN names one built already.
-# The demo keeps its lease and curves in a scratch folder. A tape whose Wait does not match the
-# screen fails the run: the recordings never show a screen anemo no longer has.
+# Each tape has a simulated Mac of its own, in a scratch folder, with its daemon. A tape whose Wait
+# does not match the screen fails the run: the recordings never show a screen anemo no longer has.
 set -euo pipefail
 
 if [ $# -ne 1 ]; then
@@ -35,7 +35,15 @@ fi
 echo "$version"
 
 scratch=$(mktemp -d)
-trap 'rm -rf "$scratch"' EXIT
+daemon=
+end_mac() {
+  if [ -n "$daemon" ]; then
+    kill "$daemon" 2>/dev/null || true
+    wait "$daemon" 2>/dev/null || true
+    daemon=
+  fi
+}
+trap 'end_mac; rm -rf "$scratch"' EXIT
 
 failed=()
 for tape in "$demo"/tapes/*.tape; do
@@ -52,6 +60,9 @@ unset NO_COLOR
 exec '$bin' "\$@"
 WRAPPER
   chmod +x "$run/bin/anemo"
+  # The Mac begins here, and its load with it.
+  ANEMO_DEMO_DIR=$run/mac "$bin" daemon run 2>"$run/daemon.log" &
+  daemon=$!
   if (cd "$run/work" && PATH="$run/bin:$PATH" vhs "$name.tape" -o "$out/$name.gif") && [ -s "$out/$name.gif" ]; then
     # Every still the tape says it takes.
     while read -r _ png; do
@@ -64,7 +75,9 @@ WRAPPER
     done < <(grep '^Screenshot ' "$tape")
   else
     failed+=("$name")
+    cat "$run/daemon.log" >&2
   fi
+  end_mac
 done
 
 ls -l "$out"

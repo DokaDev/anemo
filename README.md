@@ -13,11 +13,10 @@ time-series charts follow the fans and the hottest sensor of each group over the
 10 minutes, and when the terminal has room, each fan is drawn turning, faster as it speeds up
 (a pace of its own: a real fan turns far faster than a terminal can show).
 
-It also holds a fan at a speed you pick, or has it follow a
-temperature curve you draw, and hands it back to the system when you say so or when anemo
-ends. That needs root, so it asks for your password as it starts (through `sudo`); `anemo --view`
-only reads, and asks for nothing. A small root daemon can keep your curves running [with no anemo
-open](#with-no-anemo-open-the-daemon).
+It also holds a fan at a speed you pick, or has it follow a temperature curve you draw, and hands
+it back to the system when you say so. A small root daemon does that: you install it once, with your
+password, and from then on every anemo you open is a remote control for it, without one. What you set
+stays with no anemo open, and after a restart, until you set something else.
 
 ## Requirements
 
@@ -33,6 +32,18 @@ brew install dokadev/tap/anemo
 ```
 
 Or build it (below), or unpack the archive of a [release](https://github.com/DokaDev/anemo/releases).
+
+```sh
+anemo daemon install     # once, with your password: now you can control the fans
+anemo                    # from here on, no password
+```
+
+anemo opens without the daemon too, and then only reads. Press a key that sets a fan, and it offers to
+install it. A Mac without fans is only read.
+
+**From 0.4:** run `anemo daemon install` once more after `brew upgrade`. A fan that followed a curve goes
+on with the same one, the others are the Mac's, and the old file stays in case you go back. Until then the
+old daemon works as before, and so does anemo with it, password included.
 
 ## The pages
 
@@ -61,26 +72,28 @@ else a line each. The keys that set a fan work only while `▸` shows which (`Al
 ## Run
 
 ```sh
-anemo                    # asks for your password, to control the fans
-anemo --view             # only read, no password
+anemo                    # see the fans, and control them
+anemo --view             # only look: it changes nothing, whatever you press
 anemo --interval 0.5     # read every half second
 anemo --no-icons         # for a font without Nerd Font icons
+anemo --restore          # every fan back to the Mac
 ```
 
 From a checkout, `cargo build --release -p anemo-tui` makes it as `./target/release/anemo`.
 
-Started as you, anemo runs itself again through `/usr/bin/sudo`, which asks for the password (or
-does not, as your sudo is set up); anemo never sees it. Without the right one it does not open.
-`sudo anemo` does the same. A Mac without fans is not asked, and only read. As it starts, a fan
-whose curve was being followed when you last left it is followed again.
+Open as many as you like: what you change in one, the others show at once. Closing one changes nothing.
 
 Each fan runs one of three ways, shown under its bar with the one it runs in lit:
 
 - **Mac**: the Mac runs it, as without anemo (automatic, or held by the system: on battery the
   fans may stop).
-- **Fixed**: anemo holds it at a speed you set: drag its bar, or `+` `-`.
-- **Curve**: anemo has it follow the curve you draw on the curve page, and does so again as it
-  starts.
+- **Fixed**: it is held at a speed you set: drag its bar, or `+` `-`. It gets no faster as the Mac gets
+  warmer, until the guard below steps in at 95 °C.
+- **Curve**: it follows the curve you draw on the curve page.
+
+All three stay as you set them: with every window closed, after sleep and after a restart. A low Fixed speed
+is easily forgotten, so anemo shows since when it is set, and says so as it opens. To undo it, set the fan
+to Mac (`a`), or every fan (`A`, or `anemo --restore`).
 
 While the firmware holds the fans itself, as on an M3 Pro when it is cool and they rest, the Mac must
 let go of all of them for anemo to hold one. Then the other fans go along with the one you set to
@@ -92,8 +105,8 @@ until then, setting one of them to Mac changes nothing. None of this is saved: s
 or Curve to have it so for itself.
 
 Click a word with the mouse (pressed and let go on it), or press space to go round them
-(not with `--view`). A fan another app holds, or
-another anemo, says `held elsewhere` instead. The line below the fans, All, does the same for every fan at once.
+(not with `--view`). A fan another app holds says `held elsewhere` instead. The line below the fans,
+All, does the same for every fan at once.
 
 | Key | |
 |---|---|
@@ -111,7 +124,7 @@ another anemo, says `held elsewhere` instead. The line below the fans, All, does
 | curve: `n` `d`, `p`, `[` `]` | add, delete a point; next preset; the other fan |
 | curve: `Enter`, `a` | Curve; Mac |
 | `?` | help |
-| `q` | quit, handing every fan back |
+| `q` | quit; the fans stay as they are set |
 
 ## Fan control and its safety
 
@@ -129,32 +142,39 @@ The SMC enforces nothing, so anemo does:
 - macOS needs a few seconds to have a fan again after it was handed back, and refuses it until
   then. A fan asked for meanwhile is waited for (`taking…`), for 10 seconds at most.
 - When the hottest CPU or GPU sensor, averaged over a few seconds, reaches 95 °C, or one
-  reading reaches 100 °C, or there is no temperature, every fan anemo holds goes to its
-  maximum, and no lower target is taken until the average is below 90 °C. Cooling only goes up;
-  held fans stay at max after that for you to lower, and followed curves ease back down. When
-  none of the Mac's CPU sensors reads, anemo counts that as no temperature, even if the GPU's
-  do. While there is no temperature, no fan is newly taken.
+  reading reaches 100 °C, every fan anemo holds goes to its maximum until the average is below 90 °C.
+  Then it eases back down to its speed or its curve. If that happens three times within half an hour, a
+  Fixed fan stays at its maximum until the Mac was below 75 °C for five minutes.
+- When there is no temperature, the fans go back to the Mac, and are taken again once there is one.
+  None of the Mac's CPU sensors reading counts as that, even if the GPU's do.
 - Where the firmware holds the fans itself (see above), holding one means unlocking them all, and
   macOS then runs none: a fan nobody holds stays at its minimum. So anemo holds the others
   along with it, and hands them all back together. One it cannot get says `at its minimum`; it is
   tried again, later each time, and at once when it gets as hot as above. Another app's is left
   alone until that lets go of it.
-- While anemo holds a fan, the guard looks every second, whatever `--interval` is.
+- While a fan is held, the guard looks every second, whatever `--interval` is, with or without a window.
 - A held fan the system took back (after sleep) is taken again 5 seconds later, at most three
-  times in two minutes; then the system keeps it. If that fails, it is asked for once more 30
-  seconds after the Mac wakes for you.
-- Every fan anemo holds goes back to the system when anemo ends: `q`, Ctrl-C, SIGTERM, SIGHUP,
-  SIGQUIT, a closed terminal, a panic. anemo says when one did not come back, and a fan that
-  will not go back stays on screen as `NOT BACK` while anemo keeps trying. Nothing can hand a
-  fan back at `kill -9` itself: the next `anemo` does as it starts, or run
-  `anemo --restore` (a restart does too), also with an `anemo --view` open. One that will not go back then is set to its
-  maximum, and anemo keeps trying while it is open.
-- One anemo at a time controls the fans: a second one only reads, says so, and can
-  control them once the first ends, however it ends. The one in control locks
-  `/var/run/anemo/control.lock`, and marks the fans as its own in `/var/run/anemo/owned` from
-  before it takes one until a few seconds after all are back. Without that mark a fan in manual
-  mode is another app's and left alone; with it the next anemo hands every fan back, also one
-  another app holds. With `--view` nothing is locked or written.
+  times in two minutes. If that fails, it is asked for once more 30 seconds after the Mac wakes for
+  you, and after that again, later each time.
+- A window holds no fan, so nothing happens to them when it is closed, crashes or is killed. When the
+  daemon ends, it hands every fan back first. Nothing can do that at `kill -9` itself: the fans stay at
+  their last speed for some seconds, until launchd has started the next one, which hands them back and
+  then holds them as they are set. If the daemon hangs, a watchdog hands them back, and after five bad
+  starts within ten minutes it leaves them to the Mac. A restart of the Mac resets the fans too.
+- `anemo --restore` has the daemon set every fan to Mac, and reads whether they are back. When the daemon
+  does not do it, or there is none, it does so itself, with your password. A fan that will not go back
+  says `NOT BACK`, is set to its maximum, and is tried again.
+
+## Who may control the fans
+
+The user who installed the daemon, and root. Everyone else on the Mac can open anemo and look. To change who
+that is, run `anemo daemon install` as the other user.
+
+No password also means that any program you run can do what you can in anemo. At worst it holds your fans at
+their minimum, and the Mac is hot and slow, or at their maximum, and it is loud, and that stays after a
+restart. It cannot go below a fan's minimum, change the guard at 95 °C, have the daemon run a command or
+open a file, or replace or remove it. Fans that are taken more than six times in ten minutes are left to the
+Mac for ten. You see what is set in every window and in `anemo daemon status`.
 
 ## Curves
 
@@ -166,10 +186,9 @@ under everyday load. A followed fan speeds up with it and slows down by at most 
 second; changes under 25 rpm are not written. The guard comes first. Presets: Quiet (minimum
 until 80 °C), Balanced (65-102 °C), Cool (50-95 °C).
 
-Curves live in `~/.config/anemo/curves.toml`, with whether each is followed as anemo starts
-(`follow = true`, set by `Enter` on the curve page and cleared by `a` or by setting the fan by
-hand). That file is yours even though anemo runs as root: it runs itself as that user to read and
-write it, never as root. A file that cannot be read is left as it is and not saved over.
+The daemon keeps the curves with everything else you set. `~/.config/anemo/curves.toml` is your own copy:
+the first install takes the curves from it, and `anemo daemon apply` does so again. With a daemon, anemo
+does not write to it.
 
 "Back to the system" means anemo writes the fan's mode to automatic and steps aside: the SMC
 firmware and macOS (`thermalmonitord`) drive it as they do with no fan app installed.
@@ -178,56 +197,51 @@ A value marked `~` on the sensors page has held exactly for 30 seconds: core and
 park at a fixed value while their cluster idles, so such a sensor is left out of its group's
 figures. The SSD and the battery move slowly and are never marked.
 
-## With no anemo open: the daemon
+## The daemon
 
-anemo follows your curves while it is open. The daemon goes on with them when it is not, from the
-start of the Mac on: launchd runs a copy of anemo, as root.
+launchd runs it from the start of the Mac on: a copy of anemo, as root.
 
 ```sh
 anemo daemon install     # install it, or put this version in place of the one installed
-anemo daemon status      # whether it runs and what it does; needs no password
-anemo daemon apply       # have it follow the curves in your file, all of them, as they are now
+anemo daemon status      # whether it runs, what it does, and how each fan is set
+anemo daemon apply       # have it follow the curves in your own file, as they are now
 anemo daemon uninstall   # hand the fans back, and take all of it away
 ```
 
-`install`, `apply` and `uninstall` ask for your password, through `sudo`.
+`install` and `uninstall` ask for your password, through `sudo`; anemo never sees it.
 
-- It follows the fans you have on **Curve**. A fan you set to Mac or Fixed is the Mac's after you
-  quit, except that when the Mac must let go of all fans for one that follows, it goes along on its
-  own curve. To pause the daemon, set every fan to Mac (`A`).
-- While anemo is open the daemon steps aside, and it goes on when anemo ends. `anemo --view`
-  leaves it at work, and shows the fans it has as `by the daemon`.
-- It goes by its own file, `/Library/Application Support/anemo/curves.toml`, which anemo writes as
-  you change curves. What you change in `anemo --view` or by hand in your own file reaches it with
-  `anemo daemon apply`.
-- The guard is the same, with one difference: with no temperature to read, the daemon hands the
-  fans back to the Mac instead of taking them to their maximum, and follows again later.
-- A watchdog hands the fans back if it hangs, and after too many starts that did not end well it
-  leaves them to the Mac. It logs to `/var/log/anemo.log`.
-- `anemo --restore` is refused while it runs: it hands back by itself what a killed anemo held. To
-  have a fan it follows back, set it to Mac in anemo.
+- It keeps what you set in `/Library/Application Support/anemo/settings.toml`, and logs to
+  `/var/log/anemo.log`. To pause it, set every fan to Mac (`A`).
 - `brew upgrade` replaces only the anemo you run. The daemon keeps its copy until you run
   `anemo daemon install` again, and anemo tells you so as it opens.
-- anemo 0.3 only reads while the daemon follows. Quit any anemo older than 0.3 first: it knows
-  nothing of the daemon, and can take a fan that the daemon does not hold.
+- Without a daemon, `sudo anemo` still holds the fans itself for as long as it is open, and hands them back
+  as it ends. That goes away in 0.8.0: from then on controlling the fans needs the daemon. In this mode a
+  fan that got too hot stays at its maximum until you lower it, one without a temperature goes there too, and
+  after a `kill -9` the next `sudo anemo`, or `anemo --restore`, hands the fans back.
+- An anemo from 0.3 or 0.4 that you start with `sudo` has the daemon step aside until it ends; curves you
+  change there are not kept. Quit any older one first: it knows nothing of the daemon.
 
 To undo everything, in this order:
 
 ```sh
-anemo daemon uninstall    # the daemon, its copy, its curves and its log
+anemo daemon uninstall    # the daemon, its copy, what you set and its log
 brew uninstall anemo
 rm -r ~/.config/anemo     # your own curves
 ```
 
-What stays is `/var/run/anemo/control.lock`, which anemo itself uses too and a restart clears.
+What stays are two empty lock files in `/var/run/anemo`, which a restart clears.
 
 If anemo is gone already, the daemon's copy takes itself away:
 `sudo "/Library/Application Support/anemo/anemo" daemon uninstall`.
 
 ## What has been tried on a real Mac
 
-anemo is developed against one Mac, a 16-inch M3 Pro MacBook Pro, on macOS 27.2 and 27.3. Seen
-there: a resting fan taken and handed back; on a warm Mac a fan taken at once while the other
+**0.5.0: not tried on a real Mac yet.** <!-- TRIAL OF 0.5.0: put its results here, in place of this paragraph. -->
+What is new in it has been run against a simulated Mac only: control without a password from several windows,
+Fixed kept with no window open and after a restart, and the update from 0.4.
+
+What follows was seen with 0.4 and before. anemo is developed against one Mac, a 16-inch M3 Pro MacBook
+Pro, on macOS 27.2 and 27.3. Seen there: a resting fan taken and handed back; on a warm Mac a fan taken at once while the other
 stayed the Mac's, and one held at a fixed speed for a long while without macOS taking it away; a
 second anemo only reading; the next anemo handing back after `kill -9`; the daemon installed,
 going on with a curve once anemo quit, and back by itself after a restart; and the daemon killed
@@ -267,8 +281,16 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-The pictures above are made again from each release, from the demo build (feature `demo`: a simulated Mac, never
-shipped) with [VHS](https://github.com/charmbracelet/vhs). With `vhs`, `ttyd`, `ffmpeg` and
+The demo build (feature `demo`, never shipped) runs on a simulated Mac, and needs no root. A folder is the Mac:
+
+```sh
+cargo build -p anemo-tui --features demo --target-dir target/demo
+export ANEMO_DEMO_DIR=/tmp/anemo-mac     # in every terminal
+target/demo/debug/anemo daemon run       # its daemon, until Ctrl-C
+target/demo/debug/anemo                  # a window on it, in as many other terminals as you like
+```
+
+The pictures above are made again from each release, from that build, with [VHS](https://github.com/charmbracelet/vhs). With `vhs`, `ttyd`, `ffmpeg` and
 JetBrainsMono Nerd Font installed, `bash docs/demo/render.sh <out-dir>` makes them again, and
 fails when a screen no longer matches its tape.
 

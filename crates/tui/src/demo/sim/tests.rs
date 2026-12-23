@@ -206,3 +206,36 @@ fn it_has_as_many_sensors_of_each_group_as_an_m3_pro() {
     // The hottest is one of those the simulation heats.
     assert_eq!(snapshot.hottest(), Some(f64::from(rig.flt_of("Tp0c"))));
 }
+
+#[test]
+fn two_that_have_the_folder_have_the_same_mac() {
+    let rig = Rig::new("two");
+    let other = Rig::open(&rig.dir, &rig.now);
+    let read = |key| other.read(Key::from_static(key)).unwrap().1;
+    // One looks often, the other hardly ever: they come to the same.
+    for second in 0..80 {
+        rig.at(f64::from(second));
+        rig.flt_of("Tp0c");
+    }
+    assert_eq!(read("Tp0c"), rig.flt_of("Tp0c").to_le_bytes());
+    rig.at(86.0);
+    rig.write("F0Md", &[1]).unwrap();
+    rig.write("F0Tg", &4000.0f32.to_le_bytes()).unwrap();
+    assert_eq!((read("F0Md"), read("F0Tg")), (vec![1], 4000.0f32.to_le_bytes().to_vec()));
+    // Nor is what the other writes lost on the first.
+    let key = Key::from_static("F1Md");
+    other.write_with(key, other.key_info(key).unwrap(), &[1]).unwrap();
+    assert_eq!(rig.modes(), (1, 1));
+}
+
+#[test]
+fn a_mac_nobody_looked_at_for_days_is_there_at_once() {
+    let mut rig = Rig::new("days");
+    rig.take_both();
+    let began = Instant::now();
+    // Three weeks: worked out step by step it would take minutes.
+    rig.at(f64::from(21 * 86_400));
+    rig.reopen();
+    assert_eq!((rig.modes(), rig.flt_of("F0Ac")), ((1, 1), 2000.0));
+    assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+}
