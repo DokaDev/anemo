@@ -500,3 +500,30 @@ fn before_the_daemons_first_word_nothing_looks_wrong() {
         assert_shows(&draw(&app, 80, 24), &[if why == ReadOnly::View { "elsewhere" } else { "still held" }]);
     }
 }
+
+#[test]
+fn the_help_names_the_key_for_the_install_only_where_that_is_offered() {
+    let note = "a key for a fan offers to install the daemon";
+    let mut barred = unserved(Apart::NotAllowed);
+    barred.on_news(News::Apart(Apart::Lost), Instant::now());
+    barred.watch_remote(Instant::now() + Duration::from_secs(5), || false);
+    assert_eq!(barred.read_only(), Some(ReadOnly::NoDaemon), "its daemon is gone");
+    let mut no_terminal = unserved(Apart::NoDaemon);
+    no_terminal.can_install = false;
+    let cases = [
+        (unserved(Apart::NoDaemon), true),
+        (barred, false),
+        (no_terminal, false),
+        (unserved(Apart::TooMany), false),
+        (window(mac(60.0), both_fixed()), false),
+    ];
+    for (mut app, offers) in cases {
+        app.help = true;
+        assert_eq!(draw(&app, 80, 40).contains(note), offers);
+        // As the key itself has it.
+        app.help = false;
+        draw(&app, 80, 40);
+        press(&mut app, KeyCode::Char('x'));
+        assert_eq!(app.offer, offers);
+    }
+}

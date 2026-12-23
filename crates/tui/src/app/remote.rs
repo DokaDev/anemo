@@ -683,6 +683,11 @@ impl App {
         self.notice = Some(offer.map_or_else(|| self.read_only_words(why), str::to_owned));
     }
 
+    /// Whether a key for a fan brings the offer to install the daemon, as things stand.
+    pub fn would_offer(&self) -> bool {
+        self.read_only().is_some_and(|why| self.offers(why).is_some())
+    }
+
     /// The offer to install the daemon, where that helps against this reason.
     fn offers(&self, why: ReadOnly) -> Option<&'static str> {
         let barred = self.remote.as_ref().is_none_or(|remote| remote.barred);
