@@ -2026,7 +2026,7 @@ fn a_request_while_it_waits_to_try_again_has_it_try_once_at_once_but_only_so_oft
         }
         assert_eq!(opens.get(), 1 + keep::MAX_TAKES);
     });
-    assert!(log.contains("trying again in 1200 s"), "the waits go on getting longer: {log}");
+    assert!(!log.contains("trying again in 1200 s"), "the next try is due when it was: {log}");
 }
 
 /// An answer, and the revision of the state that was seen by then.
@@ -2385,4 +2385,91 @@ fn out_of_files_it_hands_the_fans_back_still() {
     let (code, log) = child.end();
     assert_eq!(code, Some(40), "every fan is back: {log}");
     assert!(!s.run_dir("owned").exists(), "{log}");
+}
+
+#[test]
+fn an_import_that_takes_one_fan_and_hands_back_another_moves_none_when_it_cannot_be_written() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let s = Scratch::following(&[0]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let (code, log) = s.scripted(
+        setup(&s.0),
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            remote.says("fan 0: following", 1).await;
+            let dir = setup(&s.0).settings.path().parent().unwrap().to_path_buf();
+            let mode = |mode| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            let mut curves = Curves::default();
+            curves.fan_mut(0).follow = false;
+            curves.fan_mut(1).follow = true;
+            mode(0o555);
+            let answer = remote.asks(wire::Request::Import(curves.clone())).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let there = modes(&smc);
+            mode(0o755);
+            assert_eq!((answer, there), (Err(wire::Refusal::NotSaved), [Some(1), Some(0), Some(0)]));
+            remote.asks(wire::Request::Import(curves)).await.unwrap();
+            remote.says("fan 1: following", 1).await;
+            assert_eq!(modes(&smc), [Some(0), Some(1), Some(0)]);
+        },
+    );
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+}
+
+#[test]
+fn what_the_device_said_last_counts_as_a_session_ends() {
+    let s = Scratch::new();
+    fs::create_dir(s.0.join("run")).unwrap();
+    let (out, messages) = mpsc::channel(8);
+    let (commands, _inbox) = std_mpsc::channel();
+    let kept = ControlStatus { kept_at_max: true, fixed: vec![(0, 1400.0)], ..ControlStatus::default() };
+    out.try_send(Message::Control(kept)).unwrap();
+    out.try_send(Message::Control(ControlStatus::default())).unwrap();
+    let running = Running { commands, thread: Some(thread::spawn(|| true)), pulse: Arc::default() };
+    let refollow = Refollow::new(Vec::<(u8, Want)>::new(), Instant::now());
+    let mut session = Session { running, messages, refollow, told: Settings::default(), told_at: None };
+    let mut files = Files::new(&s.0.join("run"));
+    assert!(session.end(&mut files, &mut Log::new(|_| {})));
+    assert!(files.at_max && s.run_dir("at-max").exists());
+}
+
+#[test]
+fn that_a_fan_stays_at_its_maximum_is_noted_again_when_it_could_not_be() {
+    let s = Scratch::new();
+    let run = s.0.join("run");
+    let mut files = Files::new(&run);
+    let mut log = Log::new(|_| {});
+    // Something is in its way.
+    fs::create_dir_all(run.join("at-max/in the way")).unwrap();
+    files.keep_at_max(&ControlStatus { kept_at_max: true, fixed: vec![(0, 1400.0)], ..Default::default() }, &mut log);
+    assert!(files.at_max && !run.join("at-max").is_file());
+    fs::remove_dir_all(run.join("at-max")).unwrap();
+    files.keep_at_max(&ControlStatus::default(), &mut log);
+    assert!(run.join("at-max").is_file());
+}
+
+#[test]
+fn a_fan_that_failed_while_another_is_held_is_tried_once_when_its_mode_is_set() {
+    let s = Scratch::following(&[0]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    smc.refuse("F1Md", 0x86);
+    let (code, log) = s.scripted(
+        setup(&s.0),
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            remote.says("fan 0: following", 1).await;
+            remote.asks(set(1, fixed(2500.0))).await.unwrap();
+            remote.says("fan 1: with the Mac: the SMC refused", 1).await;
+            smc.allow("F1Md");
+            // A drag is no reason to, a mode is, the same one too.
+            remote.asks(set(1, fixed(2600.0))).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(modes(&smc), [Some(1), Some(0), Some(0)]);
+            remote.asks(set(1, fixed(2600.0))).await.unwrap();
+            remote.until("held", || smc.flt_of("F1Tg") == Some(2600.0) && smc.u8_of("F1Md") == Some(1)).await;
+        },
+    );
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
 }

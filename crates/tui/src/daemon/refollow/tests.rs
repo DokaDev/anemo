@@ -485,3 +485,23 @@ fn another_apps_fan_is_not_written_for_a_fixed_speed_either() {
     w.seconds(3600);
     assert!(w.smc.writes().iter().all(|(key, _)| !key.starts_with("F0")), "{:?}", w.smc.writes());
 }
+
+#[test]
+fn a_try_that_was_asked_for_leaves_the_waits_as_they_were() {
+    for tries in [false, true] {
+        let mut r = Rig::new();
+        let refused = FanControl::Failed(ControlError::Timeout);
+        r.asks(refused, 70);
+        for _ in 0..4 {
+            r.asks(refused, 10);
+            let now = r.start + Duration::from_secs(r.at);
+            assert!(!tries || r.refollow.try_now(0, now).is_some());
+        }
+        // The second wait is of 120 s, from when the first is known to have failed.
+        assert_eq!(r.asks(refused, 200)[0], 190, "{tries}");
+    }
+    let mut r = Rig::new();
+    let blind = r.blind.clone();
+    r.asks_seeing(BLIND, 10, &blind);
+    assert_eq!(r.refollow.try_now(0, r.start + Duration::from_secs(r.at)), None);
+}
