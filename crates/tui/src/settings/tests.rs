@@ -217,11 +217,28 @@ fn a_file_of_0_4_moves_over() {
 }
 
 #[test]
-fn curves_brought_in_take_the_place_of_every_setting() {
-    let followed = FanCurve { follow: true, curve: Preset::Quiet.curve() };
-    let new = settings().with_curves(&Curves { fans: [(1, followed)].into() }, NOW + 9);
-    assert_eq!(new.revision(), settings().revision() + 1);
-    assert_eq!(new.fan(0), FanState { since: Some(NOW + 9), ..FanState::default() }, "Fixed before, not in the file");
-    assert_eq!(new.fan(1).curve, Preset::Quiet.curve());
-    assert_eq!(new.fan(1).since, settings().fan(1).since, "Custom before too");
+fn curves_brought_in_leave_a_fixed_fan_fixed() {
+    let its = |follow| FanCurve { follow, curve: Preset::Quiet.curve() };
+    let with = |fans: &[(u8, bool)]| {
+        let curves = Curves { fans: fans.iter().map(|(index, follow)| (*index, its(*follow))).collect() };
+        settings().with_curves(&curves, NOW + 9)
+    };
+    let old = settings();
+
+    let new = with(&[(0, false), (1, false), (9, false)]);
+    assert_eq!(new.revision(), old.revision() + 1, "one change for all");
+    assert_eq!(new.fan(0), FanState { curve: Preset::Quiet.curve(), ..old.fan(0) }, "Fixed, with another curve kept");
+    let left = FanState { setting: Setting::Mac, curve: Preset::Quiet.curve(), since: Some(NOW + 9) };
+    assert_eq!(new.fan(1), left, "Custom before, not followed any more");
+    assert_eq!(new.fan(9), old.fan(9));
+
+    let new = with(&[(0, true), (1, true), (9, true)]);
+    let followed = FanState { setting: Setting::Custom, curve: Preset::Quiet.curve(), since: Some(NOW + 9) };
+    assert_eq!((new.fan(0), new.fan(9)), (followed.clone(), followed.clone()));
+    assert_eq!(new.fan(1), FanState { since: old.fan(1).since, ..followed }, "Custom before too");
+
+    // Not in the file at all: what is kept of a curve stays.
+    let new = with(&[]);
+    assert_eq!((new.fan(0), new.fan(9)), (old.fan(0), old.fan(9)));
+    assert_eq!(new.fan(1), FanState { setting: Setting::Mac, since: Some(NOW + 9), ..old.fan(1) });
 }

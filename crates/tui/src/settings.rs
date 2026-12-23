@@ -166,16 +166,22 @@ impl Settings {
         self.changed(self.fans.keys().map(|index| (*index, Setting::Mac, None)), now)
     }
 
-    /// With the curves of a file of 0.4, or of the user's, in place of every setting: a fan whose
-    /// curve was followed is Custom with that curve, any other is left to the Mac, with its curve
-    /// kept. A fan not in the file is as [`Curves::fan`] says, and one there cannot be is left out.
+    /// With the curves of a file of 0.4, or of the user's. A fan whose curve is followed there is
+    /// Custom with that curve. Of any other only the kept curve is replaced, when the file has one
+    /// for it: Fixed stays Fixed, and Custom, which the file does not have it follow, goes to the
+    /// Mac. A fan there cannot be is left out.
     ///
     /// On the default it is how a Mac moves over from 0.4.
     pub fn with_curves(&self, curves: &Curves, now: u64) -> Settings {
         let all: BTreeSet<u8> = self.fans.keys().chain(curves.fans.keys()).copied().collect();
         let fans = all.into_iter().filter(|index| *index < MAX_FANS).map(|index| {
-            let fan = curves.fan(index);
-            (index, if fan.follow { Setting::Custom } else { Setting::Mac }, Some(fan.curve))
+            let new = curves.fans.get(&index);
+            let setting = match self.fan(index).setting {
+                _ if new.is_some_and(|fan| fan.follow) => Setting::Custom,
+                Setting::Custom => Setting::Mac,
+                other => other,
+            };
+            (index, setting, new.map(|fan| fan.curve.clone()))
         });
         self.changed(fans, now)
     }
