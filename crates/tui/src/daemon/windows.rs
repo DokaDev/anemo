@@ -259,7 +259,7 @@ impl Windows {
         State {
             revision: settings.revision(),
             fans: indexes.into_iter().map(fan).collect(),
-            overruled: self.seen.overruled.or(keep.broken().then_some(Overruled::BadSettings)),
+            overruled: self.seen.overruled.or(keep.unknown().then_some(Overruled::BadSettings)),
             until: self.seen.until,
         }
     }

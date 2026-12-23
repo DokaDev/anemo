@@ -276,7 +276,7 @@ impl End {
                 End::Over { back: back() }
             }
             Woken::Aside => End::Aside,
-            Woken::Alone | Woken::Set | Woken::Asked(_) => End::Again,
+            Woken::Alone | Woken::Set | Woken::Reread | Woken::Asked(_) => End::Again,
         }
     }
 
@@ -336,6 +336,8 @@ enum Woken {
     Asked(wire::Ask),
     /// One was carried out, after which it is not to wait any longer.
     Set,
+    /// Settings that did not read were tried again.
+    Reread,
 }
 
 /// Which requests end a wait. Every one is carried out.
@@ -358,6 +360,11 @@ impl<F: Future<Output = &'static str>> Wake<'_, F> {
                 signal = self.signal.as_mut() => return Woken::Signal(signal),
                 Some(ask) = self.asks.recv() => ask,
                 ask = self.windows.next(next_at, &self.keep, log) => return Woken::Asked(ask),
+                () = at(self.keep.reread_at()) => {
+                    self.keep.reread(log);
+                    self.windows.show(&self.keep);
+                    return Woken::Reread;
+                }
                 () = at(save_at) => {
                     self.keep.save(log);
                     continue;
@@ -385,8 +392,18 @@ impl<F: Future<Output = &'static str>> Wake<'_, F> {
         loop {
             match tokio::time::timeout_at(until, self.next(log)).await {
                 Ok(Woken::Alone) => {}
+                Ok(Woken::Reread) => {
+                    if end == Until::Set && self.keep.read_since() && self.keep.wants_any() {
+                        return Some(Woken::Set);
+                    }
+                }
                 Ok(Woken::Asked(ask)) => {
-                    let Some(change) = self.answer(&ask, log) else { continue };
+                    let change = self.answer(&ask, log);
+                    let read = self.keep.read_since();
+                    if end == Until::Set && read && self.keep.wants_any() {
+                        return Some(Woken::Set);
+                    }
+                    let Some(change) = change else { continue };
                     let ends = match end {
                         Until::Over => false,
                         Until::Set => change != Change::Nothing && self.keep.wants_any(),
@@ -411,6 +428,7 @@ impl<F: Future<Output = &'static str>> Wake<'_, F> {
     /// Answers a request, once the fans were told.
     fn reply(&mut self, ask: &wire::Ask, change: Result<Change, wire::Refusal>, log: &mut Log<'_>) {
         let change = match change {
+            Ok(_) if self.keep.replaced() => Err(wire::Refusal::OthersUnread),
             Ok(Change::HandedBack) if !self.keep.handed_back(log) => Err(wire::Refusal::HandedBackNotSaved),
             change => change,
         };
@@ -974,7 +992,7 @@ async fn follow<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
                     wake.reply(&ask, change, log);
                     continue;
                 }
-                Woken::Alone | Woken::Set => continue,
+                Woken::Alone | Woken::Set | Woken::Reread => continue,
             },
             () = at(tell_at) => {
                 session.tell(wake.keep.settings());
