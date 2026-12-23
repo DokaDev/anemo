@@ -1,0 +1,218 @@
+//! How each fan is to run, as the daemon keeps it: read once as it starts, changed by requests, and
+//! written to root's file (`settings`).
+//!
+//! A change of how a fan is run is written before the fans move, so that a daemon that is killed goes
+//! on as it was told. A speed that is dragged is followed at once, and written once it rests.
+//!
+//! Requests come from a user's process, so what they can cause is bounded: so many writes to the disk
+//! a second, and so many fans taken in ten minutes, after which the Mac has them for a while.
+
+#[cfg(test)]
+mod tests;
+
+use std::time::Duration;
+use std::{fs, io};
+
+use tokio::time::Instant;
+
+use super::remote::wire::{Refusal, Request};
+use super::{Log, remote, unix_now};
+use crate::settings::{FanState, MAX_FANS, Setting, Settings, SettingsFile};
+use crate::system_curves::{self, Place};
+
+/// How long a dragged speed must rest before it is written.
+const REST: Duration = Duration::from_secs(1);
+/// How long before that is tried again when it failed.
+const REWRITE: Duration = Duration::from_secs(60);
+/// How far apart what is written at once is.
+const APART: Duration = Duration::from_millis(200);
+/// More fans taken anew than this, within [`TAKES_WITHIN`], and the Mac has them all for as long.
+pub const MAX_TAKES: usize = 6;
+pub const TAKES_WITHIN: Duration = Duration::from_secs(10 * 60);
+
+pub struct Keep {
+    file: SettingsFile,
+    /// Who must own its folder.
+    owner: u32,
+    settings: Settings,
+    /// The file could not be read: every fan is the Mac's, and it is put aside before another is
+    /// written.
+    broken: bool,
+    /// How many fans the Mac has: until that is known, as many as there can be.
+    pub count: u8,
+    /// When to write what changed since it was written.
+    unsaved: Option<Instant>,
+    /// When the next request may be taken.
+    next: Instant,
+    takes: Takes,
+}
+
+/// What a request did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Nothing,
+    /// Only speeds of fans that are held at one.
+    Speeds,
+    More,
+}
+
+impl Keep {
+    /// The settings in the file; when there is none those made from the curves of 0.4, which stay.
+    /// When either cannot be used every fan is the Mac's.
+    pub fn load(file: &SettingsFile, curves: &Place, owner: u32, log: &mut Log<'_>) -> Keep {
+        let mut keep = Keep {
+            file: file.clone(),
+            owner,
+            settings: Settings::default(),
+            broken: false,
+            count: MAX_FANS,
+            unsaved: None,
+            next: Instant::now(),
+            takes: Takes::default(),
+        };
+        match file.read() {
+            Ok(Some(settings)) => keep.settings = settings,
+            Ok(None) => keep.move_over(curves, log),
+            Err(why) => {
+                keep.broken = true;
+                log.say(format!("the settings are not used, and the fans stay with the Mac: {why}"));
+            }
+        }
+        keep
+    }
+
+    fn move_over(&mut self, curves: &Place, log: &mut Log<'_>) {
+        let (old, new) = (curves.file(), self.file.path());
+        let curves = match curves.read() {
+            Ok(Some(curves)) => curves,
+            Ok(None) => return log.say(format!("there is no {}: the fans stay with the Mac", new.display())),
+            Err(why) => {
+                return log.say(format!("the curves are not used, and the fans stay with the Mac: {why}"));
+            }
+        };
+        self.settings = self.settings.with_curves(&curves, unix_now());
+        // They are followed all the same: the next start finds the same curves.
+        match self.file.write(&self.settings) {
+            Ok(()) => log.say(format!("the curves in {} are now in {}", old.display(), new.display())),
+            Err(e) => log.say(format!("the curves in {} could not be moved over: {e}", old.display())),
+        }
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// Whether a fan is to be held.
+    pub fn wants_any(&self) -> bool {
+        self.settings.fans().any(|(_, fan)| fan.setting != Setting::Mac)
+    }
+
+    /// Does what is asked for, but for the fans: those are to follow the settings after this. An
+    /// error, and nothing changed, when it is refused or could not be written.
+    ///
+    /// Each time a fan is no more to be the Mac's counts as a take, whatever the daemon is at: it is
+    /// taken now or soon. Not while the Mac has them because of too many.
+    pub fn change(&mut self, request: &Request, log: &mut Log<'_>) -> Result<Change, Refusal> {
+        let new = remote::apply(&self.settings, request, self.count, unix_now())?;
+        if new.revision() == self.settings.revision() {
+            return Ok(Change::Nothing);
+        }
+        let now = Instant::now();
+        let speeds = new.fans().all(|(index, fan)| {
+            let old = self.settings.fan(index);
+            let both_fixed = matches!((old.setting, fan.setting), (Setting::Fixed(_), Setting::Fixed(_)));
+            fan.curve == old.curve && (both_fixed || fan.setting == old.setting)
+        });
+        if speeds {
+            self.settings = new;
+            self.unsaved = Some(now + REST);
+            return Ok(Change::Speeds);
+        }
+        self.next = now + APART;
+        if let Err(why) = self.write(&new, log) {
+            log.say(format!("the settings stay as they were: {why}"));
+            return Err(Refusal::NotSaved);
+        }
+        let taken = |(index, fan): (u8, &FanState)| {
+            fan.setting != Setting::Mac && self.settings.fan(index).setting == Setting::Mac
+        };
+        if self.takes.left(now).is_none() && new.fans().any(taken) {
+            self.takes.count(now);
+        }
+        self.settings = new;
+        self.unsaved = None;
+        Ok(Change::More)
+    }
+
+    fn write(&mut self, settings: &Settings, log: &mut Log<'_>) -> Result<(), String> {
+        if !self.broken {
+            return self.file.write(settings).map_err(|e| e.to_string());
+        }
+        let path = self.file.path();
+        let aside = path.with_extension("toml.unreadable");
+        let dir = path.parent().unwrap_or(&path);
+        system_curves::check_folders(dir, dir, self.owner).map_err(|e| e.to_string())?;
+        match fs::rename(&path, &aside) {
+            // Somebody took it away since.
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(format!("{}: {e}", path.display())),
+            _ => {}
+        }
+        if let Err(e) = self.file.write(settings) {
+            // Else the next start would find none, and go by the curves of 0.4 again.
+            let _ = fs::rename(&aside, &path);
+            return Err(e.to_string());
+        }
+        self.broken = false;
+        log.say(format!("what could not be read is now {}", aside.display()));
+        Ok(())
+    }
+
+    /// Writes what is not written yet.
+    pub fn save(&mut self, log: &mut Log<'_>) {
+        if self.unsaved.take().is_none() {
+            return;
+        }
+        if let Err(why) = self.write(&self.settings.clone(), log) {
+            log.say(format!("a speed is held but could not be written, and is tried again: {why}"));
+            self.unsaved = Some(Instant::now() + REWRITE);
+        }
+    }
+
+    /// When [`save`](Self::save) is due, when it is.
+    pub fn save_at(&self) -> Option<Instant> {
+        self.unsaved
+    }
+
+    /// When the next request may be taken.
+    pub fn next_at(&self) -> Instant {
+        self.next
+    }
+
+    /// For how long the Mac still has the fans because they were taken too often.
+    pub fn left_to_mac(&mut self) -> Option<Duration> {
+        self.takes.left(Instant::now())
+    }
+}
+
+/// How often fans were taken anew.
+#[derive(Default)]
+struct Takes {
+    times: Vec<Instant>,
+    until: Option<Instant>,
+}
+
+impl Takes {
+    fn count(&mut self, now: Instant) {
+        self.times.retain(|then| now.saturating_duration_since(*then) < TAKES_WITHIN);
+        self.times.push(now);
+        if self.times.len() > MAX_TAKES {
+            self.times.clear();
+            self.until = Some(now + TAKES_WITHIN);
+        }
+    }
+
+    fn left(&mut self, now: Instant) -> Option<Duration> {
+        self.until = self.until.filter(|until| *until > now);
+        self.until.map(|until| until - now)
+    }
+}

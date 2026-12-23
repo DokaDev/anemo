@@ -368,3 +368,120 @@ fn it_can_be_told_to_wait_before_it_first_asks() {
     r.refollow = Refollow::new(vec![(0, Preset::Balanced.curve())], r.start + FIRST);
     assert_eq!(r.asks(FanControl::System, 61), [60]);
 }
+
+impl World {
+    /// Unattended, as in the daemon, with these fans to be run so.
+    fn wanting(smc: FakeSmc, wants: Vec<(u8, Want)>) -> World {
+        let mut w = World::new(smc);
+        let snapshot = w.sampler.sample(w.now);
+        w.control = Controller::new(&w.smc, &snapshot, w.now).unwrap().unattended();
+        w.refollow = Refollow::new(wants, w.now);
+        w.temperatures(60.0);
+        w
+    }
+
+    fn set(&mut self, fan: u8, want: Option<Want>) {
+        if let Some(request) = self.refollow.set(fan, want, self.now) {
+            self.asked += 1;
+            self.control.request(&self.smc, request, self.now);
+        }
+    }
+
+    fn fixed(&self) -> Option<f64> {
+        self.control.status().fixed(0)
+    }
+}
+
+const SLOW: Want = Want::Speed(2000.0);
+
+#[test]
+fn a_fixed_fan_goes_back_when_no_temperature_reads_and_is_held_again_a_minute_after() {
+    let mut w = World::wanting(FakeSmc::m3_pro(), vec![(0, SLOW)]);
+    w.seconds(5);
+    assert_eq!((w.fixed(), w.modes(), w.asked), (Some(2000.0), [Some(1), Some(0)], 1));
+    w.temperatures(-3.1);
+    w.seconds(600);
+    assert_eq!((w.modes(), w.asked), ([Some(0); 2], 1));
+    // Asked for while blind, one is not taken before either.
+    w.set(1, Some(SLOW));
+    w.temperatures(60.0);
+    w.seconds(59);
+    assert_eq!((w.modes(), w.asked), ([Some(0); 2], 1));
+    w.seconds(4);
+    assert_eq!((w.fixed(), w.modes()), (Some(2000.0), [Some(1); 2]));
+}
+
+#[test]
+fn a_fan_lost_in_sleep_comes_back_as_it_was_set_since() {
+    let curve = || Want::Curve(Preset::Balanced.curve());
+    for (before, after) in
+        [(SLOW, Some(Want::Speed(3000.0))), (SLOW, Some(curve())), (curve(), Some(SLOW)), (SLOW, None)]
+    {
+        let smc = FakeSmc::m3_pro();
+        smc.lock_manual(3);
+        let mut w = World::wanting(smc, vec![(0, before)]);
+        w.seconds(20);
+        w.smc.lock_manual(u32::MAX);
+        w.sleeps();
+        w.seconds(45);
+        assert_eq!(w.control.status().fan(0), Some(FanControl::Failed(ControlError::Timeout)));
+        let asked = w.asked;
+        w.set(0, after.clone());
+        // Lost, it is not taken any sooner for that.
+        assert_eq!(w.asked - asked, usize::from(after.is_none()));
+        w.sleeps();
+        w.smc.lock_manual(3);
+        w.control.awake(w.now);
+        w.seconds(90);
+        let state = w.control.status().fan(0).unwrap();
+        match &after {
+            Some(Want::Speed(rpm)) => assert_eq!(w.fixed(), Some(*rpm)),
+            Some(Want::Curve(_)) => assert!(matches!(state, FanControl::Following { .. }), "{state:?}"),
+            None => assert_eq!((state, w.modes()), (FanControl::System, [Some(3); 2])),
+        }
+    }
+}
+
+#[test]
+fn a_speed_changed_again_and_again_does_not_take_a_fan_that_was_refused_any_sooner() {
+    let smc = FakeSmc::m3_pro();
+    smc.refuse("F0Md", 0x86);
+    let mut w = World::wanting(smc, vec![(0, SLOW)]);
+    for rpm in 0..3600 {
+        w.second();
+        w.set(0, Some(Want::Speed(2000.0 + f64::from(rpm))));
+    }
+    // Once more each time, before it is known to have failed.
+    assert!(w.asked <= 2 * 8, "{} times in an hour", w.asked);
+}
+
+#[test]
+fn a_speed_out_of_the_fans_range_is_held_at_its_end_and_asked_for_once() {
+    let mut w = World::wanting(FakeSmc::m3_pro(), vec![(0, Want::Speed(0.0)), (1, Want::Speed(20_000.0))]);
+    w.seconds(100);
+    let status = w.control.status();
+    assert_eq!((status.fixed(0), status.fixed(1), w.asked), (Some(1350.0), Some(5777.0), 2));
+}
+
+#[test]
+fn a_fan_set_back_to_the_mac_and_away_from_it_again_is_asked_for_at_once() {
+    let mut w = World::wanting(FakeSmc::m3_pro(), vec![(0, SLOW)]);
+    w.seconds(10);
+    w.set(0, None);
+    assert_eq!(w.modes(), [Some(0); 2]);
+    w.set(0, Some(Want::Speed(3000.0)));
+    assert_eq!((w.fixed(), w.modes()), (Some(3000.0), [Some(1), Some(0)]));
+    w.seconds(100);
+    assert_eq!(w.fixed(), Some(3000.0));
+}
+
+#[test]
+fn another_apps_fan_is_not_written_for_a_fixed_speed_either() {
+    let smc = FakeSmc::m3_pro();
+    smc.set_u8("F0Md", 1);
+    smc.set_flt("F0Tg", 2500.0);
+    let mut w = World::wanting(smc, vec![(1, SLOW)]);
+    w.set(0, Some(SLOW));
+    w.seconds(3600);
+    assert!(w.smc.writes().iter().all(|(key, _)| !key.starts_with("F0")), "{:?}", w.smc.writes());
+}
