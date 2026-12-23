@@ -5,6 +5,7 @@
 
 use anemo_core::control::FanControl;
 use anemo_core::curve::{HIGHEST, LOWEST, MAX_POINTS};
+use anemo_core::fan::FanReading;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -12,10 +13,10 @@ use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Axis, Chart, Dataset, GraphType, Paragraph};
 
-use super::{panel, panel_titled};
+use super::{fans, panel, panel_titled};
 use crate::app::{App, control_error, preset_of};
 use crate::format;
-use crate::mode::Shown;
+use crate::mode::{Mode, Shown};
 use crate::theme::{PINK, PURPLE, YELLOW};
 
 /// The side panel's width.
@@ -115,7 +116,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         lines.push(Line::styled(" curves file not used: see below", theme.manual()));
     }
     let along = app.along_with(index).map(|other| format!(" along with fan {other}"));
+    let kept = fans::kept_fixed(fan, app);
     let state = match (app.read_only(), app.fan_control(index)) {
+        _ if kept => kept_line(fan, app),
         (Some(_), _) if app.is_the_daemons(index) => Line::styled(" the anemo daemon has it follow", theme.dim()),
         (Some(_), _) => Line::styled(" read-only: nothing follows it here", theme.dim()),
         (None, Some(FanControl::Following { target })) => Line::from(vec![
@@ -136,11 +139,17 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         (None, Some(FanControl::System)) if app.shown(fan) == Shown::Parked => {
             Line::styled(" at its minimum · Enter follows it", theme.manual())
         }
-        (None, Some(FanControl::System)) => Line::styled(" not following · Enter follows it", theme.dim()),
+        (None, Some(FanControl::System)) => match fans::set_to(fan, app) {
+            Some(mode) => Line::styled(format!(" set to {}, with the Mac for now", mode.label()), theme.manual()),
+            None => Line::styled(" not following · Enter follows it", theme.dim()),
+        },
         (None, None) => Line::styled(" anemo cannot control this fan", theme.dim()),
     };
     lines.push(state);
-    if fan_curve.follow {
+    let daemons = app.remote.as_ref().is_some_and(|remote| remote.fan(index).is_some());
+    if kept || daemons && fan_curve.follow {
+        lines.push(Line::styled(" stays with no window open", theme.dim()));
+    } else if fan_curve.follow {
         lines.push(Line::styled(" followed as anemo starts", theme.dim()));
     }
     if let Some((c, f, r)) = now {
@@ -169,4 +178,15 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     }
     let block = panel(theme, format!("{}Fan {index}", app.icons.fans()));
     frame.render_widget(Paragraph::new(lines).block(block), side);
+}
+
+/// ` Fixed at 2,000 rpm · 3 days`: the daemon keeps the fan so.
+fn kept_line(fan: &FanReading, app: &App) -> Line<'static> {
+    let at = match app.shown(fan) {
+        Shown::In(Mode::Fixed, Some(rpm)) => format!(" at {} rpm", format::rpm(rpm)),
+        _ => String::new(),
+    };
+    let since = app.remote.as_ref().and_then(|remote| remote.fan(fan.index)?.since);
+    let since = since.map(|since| format!(" · {}", fans::ago_long(since))).unwrap_or_default();
+    Line::styled(format!(" Fixed{at}{since}"), fans::fixed_style(fan, app).unwrap_or_default())
 }

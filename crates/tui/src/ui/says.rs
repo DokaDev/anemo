@@ -1,0 +1,214 @@
+//! What a window says of the daemon that has the fans: that one is Fixed low while the Mac is hot, why
+//! the fans are with the Mac or at their maximum, why it only looks, and the offer to install one.
+//!
+//! Each is said in full where there is room, and else in fewer words that are whole all the same.
+//! Without a daemon that windows control, all but the last two are silent.
+
+#[cfg(test)]
+mod tests;
+
+use anemo_core::control::{COOL_CELSIUS, COOL_FOR, ControlError, FanControl};
+
+use super::{Said, fans, fans_named};
+use crate::app::remote::{Remote, overruled_words};
+use crate::app::{App, Other, ReadOnly, control_error};
+use crate::daemon::remote::wire::{Now, Overruled};
+
+fn note(app: &App, long: String, short: Vec<String>) -> Said {
+    Said { long, short, wrong: None, style: app.theme.manual() }
+}
+
+/// Whether the install helps against this.
+pub(super) fn installs(why: ReadOnly) -> bool {
+    matches!(why, ReadOnly::NoDaemon | ReadOnly::DaemonDown | ReadOnly::OtherProtocol)
+}
+
+/// The offer to install the daemon, with the key that takes it. Any other key is a no.
+pub(super) fn offered(app: &App) -> Option<Said> {
+    let (what, again) = match app.read_only().filter(|_| app.offer)? {
+        ReadOnly::OtherProtocol => ("update", ""),
+        ReadOnly::DaemonDown => ("install", " again"),
+        _ => ("install", ""),
+    };
+    let long = format!("{what} the anemo daemon{again} to control the fans? y yes, with your password · n no");
+    let short = vec![
+        format!("{what} the daemon{again}? y yes · n no"),
+        format!("{what} daemon? y/n"),
+        format!("{what}? y/n"),
+        "y/n?".into(),
+    ];
+    Some(note(app, long, short))
+}
+
+/// A fan that the daemon keeps slow while the Mac is hot: it does not speed up by itself, and whoever
+/// set it may have done so days ago.
+pub(super) fn low_and_hot(app: &App) -> Option<Said> {
+    // What is wrong with a fan is said first, a notice or not.
+    if super::elsewhere(app).or_else(|| super::of_fans(app)).is_some() {
+        return None;
+    }
+    let low = app.snapshot()?.fans.iter().filter(|fan| fans::low_while_hot(fan, app));
+    let fans: Vec<u8> = low.map(|fan| fan.index).collect();
+    let (are, it) = match fans.len() {
+        0 => return None,
+        1 => ("is", "it"),
+        _ => ("are", "them"),
+    };
+    let (named, hot) = (fans_named(&fans), format!("{:.0}°", fans::HOT));
+    let plain = format!("{named} {are} Fixed low while the Mac is over {hot}");
+    let long = match app.read_only() {
+        None => format!("{plain} · raise {it} or give {it} back"),
+        Some(_) => plain.clone(),
+    };
+    let short = vec![
+        plain,
+        format!("{named} Fixed low, Mac over {hot}"),
+        format!("{named} Fixed low"),
+        "Fixed low".into(),
+        "low!".into(),
+    ];
+    Some(Said { style: app.theme.error(), ..note(app, long, short) })
+}
+
+/// The fans stay at their maximum, for the Mac got too hot again and again.
+pub(super) fn kept_at_max(app: &App) -> Option<Said> {
+    let state = app.remote.as_ref()?.state()?;
+    if state.overruled != Some(Overruled::HotAgain) {
+        return None;
+    }
+    let cool = format!("under {COOL_CELSIUS:.0}° for {} min", COOL_FOR.as_secs() / 60);
+    let plain = format!("{}too hot again and again: fans at max until {cool}", app.icons.hot());
+    let long = if app.read_only().is_none() { format!("{plain} · a/A give them back") } else { plain.clone() };
+    let short = vec![plain, format!("fans at max until {cool}"), "too hot: kept at max".into()];
+    Some(Said { short, ..super::wrong(app, long, None, "too hot") })
+}
+
+/// `in about 8 min`, or `soon`: when something is tried again.
+fn until(at: u64, about: &str) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    match at.saturating_sub(now) {
+        0..60 => "soon".into(),
+        left @ 60..3600 => format!("in {about}{} min", left.div_ceil(60)),
+        left => format!("in {about}{} h", left.div_ceil(3600)),
+    }
+}
+
+/// Fans that were to be held and are not: which, why, and when they are tried again.
+pub(super) fn refused(app: &App) -> Option<Said> {
+    let failed: Vec<(u8, ControlError)> = match (app.control(), &app.remote) {
+        (Some(control), _) => {
+            let error = |(fan, state): &(u8, FanControl)| match state {
+                FanControl::Failed(e) => Some((*fan, *e)),
+                _ => None,
+            };
+            control.fans.iter().filter_map(error).collect()
+        }
+        // A view knows it from the daemon alone.
+        (None, Some(remote)) => told(remote),
+        (None, None) => Vec::new(),
+    };
+    let (fans, errors): (Vec<u8>, Vec<_>) = failed.into_iter().unzip();
+    let e = errors.first()?;
+    let why = if errors.iter().all(|other| other == e) { format!(": {}", control_error(*e)) } else { String::new() };
+    let named = fans_named(&fans);
+    let mut long = format!("{named} not held{why}");
+    let mut short = Vec::new();
+    let again = |fan: &u8| app.remote.as_ref().and_then(|remote| remote.fan(*fan)?.again);
+    if let Some(at) = fans.iter().filter_map(again).min() {
+        short = vec![long.clone(), format!("{named} not held · again {}", until(at, ""))];
+        long = format!("{long} · tried again {}", until(at, "about "));
+        // Why goes before when, where there is room for one.
+        short.swap(0, 1);
+    }
+    Some(Said { long, short, wrong: Some((fans, "not held")), style: app.theme.error() })
+}
+
+fn told(remote: &Remote) -> Vec<(u8, ControlError)> {
+    let fans = remote.state().map_or(&[][..], |state| &state.fans);
+    let error = |now| match now {
+        Now::NotLetGo => Some(ControlError::Timeout),
+        Now::TakenBack => Some(ControlError::TakenBack),
+        Now::NoTemperature => Some(ControlError::Blind),
+        Now::Refused => Some(ControlError::Refused(anemo_core::smc::SmcError::Result(0))),
+        _ => None,
+    };
+    fans.iter().filter_map(|fan| Some((fan.index, error(fan.now)?))).collect()
+}
+
+/// Why the fans are with the Mac though something else is set, and about when that is tried again.
+pub(super) fn waits(app: &App) -> Option<Said> {
+    let state = app.remote.as_ref()?.state()?;
+    let (long, short) = match state.overruled? {
+        Overruled::Hot | Overruled::HotAgain | Overruled::Aside => return None,
+        Overruled::NoTemperature => ("no CPU temperature reads", "no CPU °C"),
+        Overruled::TakenTooOften => ("switched too often", "switched too often"),
+        Overruled::Crashed => ("the daemon failed too often, install it again", "daemon failed"),
+        Overruled::BadSettings => ("the daemon cannot read its settings", "settings unreadable"),
+        Overruled::NoSmc => ("the SMC does not answer", "fans not reached"),
+        Overruled::FanUnread => ("a fan does not read", "a fan does not read"),
+        Overruled::Hung => ("the daemon hung a while ago", "daemon hung"),
+        Overruled::Trouble | Overruled::Unknown => {
+            ("the daemon does not hold the fans, its log says why", "see daemon log")
+        }
+    };
+    let plain = format!("{long}: the Mac runs them");
+    let plain = if long.contains("fans") { plain } else { plain.replace("runs them", "runs the fans") };
+    let (long, mut shorter) = match state.until {
+        Some(at) => {
+            let again = until(at, "");
+            let tried = format!("{plain} · tried again {}", until(at, "about "));
+            (tried, vec![format!("{short} · again {again}"), format!("again {again}")])
+        }
+        None => (plain, vec![format!("{short} · Mac runs the fans"), format!("{short} · Mac")]),
+    };
+    shorter.push(short.into());
+    Some(note(app, long, shorter))
+}
+
+/// Why this window only looks.
+pub(super) fn read_only(app: &App, why: ReadOnly) -> Said {
+    let long = format!("{}{}", app.icons.read_only(), why.words());
+    let short: &[&str] = match why {
+        ReadOnly::Connecting => &["view only: no answer from the daemon"],
+        ReadOnly::NoDaemon => &["view only: install the daemon to control", "view only: no daemon"],
+        ReadOnly::DaemonDown => &[
+            "read-only: the anemo daemon does not answer · anemo daemon install",
+            "view only: the daemon does not answer",
+            "view only: daemon down",
+        ],
+        ReadOnly::LeftHeld => &["a fan may be held: run anemo --restore", "run anemo --restore"],
+        ReadOnly::NotAllowed => &["view only: the daemon is another user's", "view only: other user"],
+        ReadOnly::OtherProtocol => &["view only: daemon of another version", "view only: other version"],
+        ReadOnly::TooMany => &["view only: too many windows are open", "view only: many windows"],
+        ReadOnly::Unusable => &["view only: the daemon is not trusted"],
+        ReadOnly::OtherAnemo if app.remote.is_some() => &["view only: another anemo has the fans"],
+        _ => return note(app, long, Vec::new()),
+    };
+    let last = if why == ReadOnly::LeftHeld { "--restore" } else { "view only" };
+    note(app, long, short.iter().chain([&last]).map(|words| (*words).to_owned()).collect())
+}
+
+/// A fan reads held, and by whom is not known, for the daemon that would tell does not answer.
+pub(super) fn whose_is_unknown(app: &App) -> bool {
+    app.remote.is_some()
+        && matches!(app.read_only(), Some(ReadOnly::Connecting | ReadOnly::DaemonDown | ReadOnly::LeftHeld))
+        && !matches!(app.other_anemo, Some(Other::Anemo))
+}
+
+/// Whether this notice only tells of something that is said for as long as it lasts, with more to it.
+pub(super) fn stands(app: &App, notice: &str) -> bool {
+    let Some(remote) = &app.remote else { return false };
+    let overruled = remote.state().and_then(|state| overruled_words(state.overruled?));
+    let why = app.read_only().filter(|why| *why != ReadOnly::View).map(|why| read_only(app, why).long);
+    overruled == Some(notice)
+        || why.as_deref() == Some(notice)
+        || refused(app).is_some_and(|said| said.long.starts_with(notice))
+}
+
+/// A notice in fewer words, longest first: up to the end of a part of it, else of a word, never within
+/// a number.
+pub(super) fn shortened(notice: &str) -> Vec<String> {
+    let parts = notice.rmatch_indices([':', '·']).map(|(at, _)| notice[..at].trim_end().to_owned());
+    let ends = notice.rmatch_indices(' ').map(|(at, _)| notice[..at].trim_end_matches([' ', ',', ':', '·']));
+    parts.chain(ends.map(|words| format!("{words}…"))).collect()
+}

@@ -14,7 +14,8 @@
 //! ```
 //!
 //! A fan held only along with another says so (`Curve · with fan 0`), and one that nobody runs,
-//! that it is at its minimum: neither is the Mac's.
+//! that it is at its minimum: neither is the Mac's. One that the daemon keeps at a speed says since
+//! when, in a colour of its own: it stays so for days, whatever the heat, and is easily forgotten.
 
 use anemo_core::control::FanControl;
 use anemo_core::fan::FanReading;
@@ -25,23 +26,30 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::{fan_art, panel};
-use crate::app::App;
+use super::{fan_art, panel, says};
+use crate::app::{App, remote};
 use crate::format;
 use crate::icons::Icons;
 use crate::mode::{Choice, Mode, Shown};
+use crate::settings::Setting;
 use crate::slider::{Slider, Slides};
 use crate::theme::Theme;
 
 /// `▸Fan 0 ` before the gauge, ` 5,777 rpm` after it.
 const NAME_W: usize = 7;
 const SPEED_W: usize = 11;
+/// Below this part of its range a fan is slow, and from this many °C on the Mac is too hot for that.
+const LOW: f64 = 0.25;
+pub(super) const HOT: f64 = 85.0;
 /// A cell partly filled, by eighths.
 const PARTIAL: [&str; 8] = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
     let theme = &app.theme;
-    let block = panel(theme, format!("{}Fans", app.icons.fans()));
+    let mut block = panel(theme, format!("{}Fans", app.icons.fans()));
+    if snapshot.fans.iter().any(|fan| kept_fixed(fan, app)) {
+        block = block.title_bottom(Line::styled(" Fixed stays with no window open ", theme.manual()));
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if snapshot.fans.is_empty() {
@@ -125,7 +133,7 @@ fn fan_lines(
     width: usize,
     app: &App,
 ) -> ([Line<'static>; 2], Vec<Word>) {
-    let (theme, icons) = (&app.theme, app.icons);
+    let theme = &app.theme;
     let speed = fan.actual.map_or_else(|| "—".to_owned(), format::rpm);
     let spinning = fan.actual.is_some_and(|a| a > 0.0);
     let (marker, name_style) = if selected { ("▸", theme.heading()) } else { (" ", theme.text()) };
@@ -141,7 +149,7 @@ fn fan_lines(
     // picking (it is held elsewhere, or it did not go back).
     let shown = app.shown(fan);
     let mut second = vec![Span::raw(" ".repeat(NAME_W))];
-    let words = mode_words(&mut second, Some(shown), icons, theme);
+    let words = mode_words(&mut second, Some(shown), lit(Some(fan), app), app);
     // At the fewest columns of the page there is room for this without its dot.
     let used: usize = second.iter().map(Span::width).sum();
     let failure = failure(control, shown, theme).map(|(words, style)| {
@@ -155,11 +163,19 @@ fn fan_lines(
     let range = fan.min.zip(fan.max).map(|(min, max)| format!(" · {}–{}", format::rpm(min), format::rpm(max)));
     let going = matches!(shown, Shown::Going(_)).then(|| taking(theme).0.chars().count());
     let room = width.saturating_sub(second.iter().map(Span::width).sum::<usize>() + going.unwrap_or_default());
-    if let Some((words, style)) = beside(fan, shown, app)
-        && let Some(words) = words.into_iter().find(|w| w.chars().count() <= room)
-    {
-        second.push(Span::styled(words, style));
+    let since = since(fan, app).is_some();
+    if let Some((words, style)) = beside(fan, shown, app) {
+        let fitting = |room: usize| words.iter().find(|w| w.chars().count() <= room).cloned();
+        // Since when it is Fixed comes after the speed, or alone where only that fits.
+        let after = target.iter().filter(|_| since).flat_map(|t| [t.clone(), t.replace("→ ", "→")]);
+        let both =
+            after.filter_map(|t| Some((fitting(room.checked_sub(t.chars().count())?)?, t))).map(|(w, t)| (t, w)).next();
+        match both {
+            Some((target, words)) => second.push(Span::styled(format!("{target}{words}"), style)),
+            None => second.extend(fitting(room).map(|words| Span::styled(words, style))),
+        }
     }
+    let target = target.filter(|_| !since);
     after_words(&mut second, width, going.is_some(), failure, target, range, theme);
     ([Line::from(first), Line::from(second)], words)
 }
@@ -173,19 +189,92 @@ fn failure(control: Option<FanControl>, shown: Shown, theme: &Theme) -> Option<(
     }
 }
 
+/// Whether the daemon keeps this fan at a speed: it does so with no window open too.
+pub(super) fn kept_fixed(fan: &FanReading, app: &App) -> bool {
+    let daemons = app.remote.as_ref().is_some_and(|remote| remote.fan(fan.index).is_some());
+    app.shown(fan).mode() == Some(Mode::Fixed) && (daemons || app.is_the_daemons(fan.index))
+}
+
+/// Since when it does, when that is known.
+fn since(fan: &FanReading, app: &App) -> Option<u64> {
+    app.remote.as_ref()?.fan(fan.index)?.since.filter(|_| kept_fixed(fan, app))
+}
+
+/// Whether it keeps it slow while the Mac is hot.
+pub(super) fn low_while_hot(fan: &FanReading, app: &App) -> bool {
+    let place = match (app.shown(fan), fan.min, fan.max) {
+        (Shown::In(Mode::Fixed, Some(rpm)), Some(min), Some(max)) if max > min => (rpm - min) / (max - min),
+        _ => return false,
+    };
+    // As the curves read it, so that a moment's heat is none.
+    kept_fixed(fan, app) && place < LOW && app.curve_now().is_some_and(|(celsius, ..)| celsius > HOT)
+}
+
+/// The colour that a fan the daemon keeps at a speed is marked with.
+pub(super) fn fixed_style(fan: &FanReading, app: &App) -> Option<Style> {
+    let style = if low_while_hot(fan, app) { app.theme.error() } else { app.theme.manual() };
+    kept_fixed(fan, app).then_some(style)
+}
+
+/// The style of the lit mode, of a fan or of all of them.
+fn lit(fan: Option<&FanReading>, app: &App) -> Style {
+    let fans = app.snapshot().map_or(&[][..], |s| &s.fans);
+    let marked = match fan {
+        Some(fan) => fixed_style(fan, app),
+        None => fans.iter().find_map(|fan| fixed_style(fan, app)),
+    };
+    let badge = app.theme.badge();
+    marked.and_then(|style| style.fg).map_or(badge, |colour| badge.bg(colour))
+}
+
+/// How long since then, in short: `3d`.
+pub(super) fn ago_short(since: u64) -> String {
+    let ago = remote::ago(since);
+    match ago.split_once(' ') {
+        Some((many, unit)) if many.parse::<u64>().is_ok() => format!("{many}{}", &unit[..1]),
+        _ => "now".into(),
+    }
+}
+
+/// The same in full, `just now` for the first minute.
+pub(super) fn ago_long(since: u64) -> String {
+    Some(remote::ago(since)).filter(|ago| ago.starts_with(|c: char| c.is_ascii_digit())).unwrap_or("just now".into())
+}
+
+/// The mode a fan is set to, while the Mac has it all the same.
+pub(super) fn set_to(fan: &FanReading, app: &App) -> Option<Mode> {
+    let set = app.remote.as_ref()?.fan(fan.index)?.setting?;
+    let mode = match set {
+        Setting::Mac => return None,
+        Setting::Fixed(_) => Mode::Fixed,
+        Setting::Custom => Mode::Curve,
+    };
+    (app.shown(fan) == Shown::In(Mode::Mac, None)).then_some(mode)
+}
+
 /// What goes right after the modes of a fan that is not the Mac's though nobody asked for it here:
-/// that it goes along with another, that the daemon has it, or that nobody runs it. In shorter and
-/// shorter words, for the width.
+/// that it goes along with another, that the daemon has it, or that nobody runs it; since when it is
+/// Fixed; and what it is set to when it is the Mac's all the same. In shorter and shorter words, for
+/// the width.
 fn beside(fan: &FanReading, shown: Shown, app: &App) -> Option<([String; 3], Style)> {
     let theme = &app.theme;
     if let Some(other) = app.along_with(fan.index) {
         let words = [format!(" · with fan {other}"), format!(" with fan {other}"), format!(" w/ fan {other}")];
         return Some((words, theme.manual()));
     }
+    if let Some(since) = since(fan, app) {
+        let (long, short) = (ago_long(since), ago_short(since));
+        return Some(([format!(" · {long}"), format!(" · {short}"), format!(" {short}")], theme.manual()));
+    }
     if app.is_the_daemons(fan.index) && shown != Shown::NotBack {
         return Some(([" · by the daemon", " by the daemon", " daemon"].map(str::to_owned), theme.dim()));
     }
     let failed = matches!(app.fan_control(fan.index), Some(FanControl::Failed(_)));
+    if let Some(mode) = set_to(fan, app).filter(|_| !failed) {
+        let mode = mode.label();
+        let words = [format!(" · set to {mode}"), format!(" set to {mode}"), format!(" set {mode}")];
+        return Some((words, theme.manual()));
+    }
     let words = [" · at its minimum", " · at minimum", " at minimum"].map(str::to_owned);
     (shown == Shown::Parked).then(|| (words, if failed { theme.error() } else { theme.manual() }))
 }
@@ -200,7 +289,9 @@ pub(super) fn mode_now(fan: &FanReading, company: bool, app: &App) -> Vec<Span<'
     let beside = beside(fan, shown, app);
     let state = match (&beside, shown) {
         (Some((_, style)), Shown::Parked) => Some(Span::styled("at its minimum", *style)),
-        _ => no_mode(shown, icons, theme).or_else(|| shown.mode().map(|m| lit_word(m, going, icons, theme))),
+        _ => {
+            no_mode(shown, app).or_else(|| shown.mode().map(|m| lit_word(m, going, icons, lit(Some(fan), app), theme)))
+        }
     };
     let beside = beside.filter(|_| company && shown != Shown::Parked).map(|([words, ..], style)| (words, style));
     let note = failure(app.fan_control(fan.index), shown, theme).or_else(|| going.then(|| taking(theme)));
@@ -213,7 +304,7 @@ pub(super) fn mode_word(fan: &FanReading, app: &App) -> Option<Span<'static>> {
     let shown = app.shown(fan);
     shown.mode().map(|mode| match shown {
         Shown::Going(_) => Span::styled(format!(" {}…", mode.label()), app.theme.manual()),
-        _ => lit_word(mode, false, Icons::NONE, &app.theme),
+        _ => lit_word(mode, false, Icons::NONE, lit(Some(fan), app), &app.theme),
     })
 }
 
@@ -242,7 +333,7 @@ fn together_lines(
     let shown = app.shown_together();
     let mut second = vec![Span::raw(" ".repeat(NAME_W))];
     // `None`: the fans run in different ways, and no mode is lit.
-    let words = mode_words(&mut second, shown, app.icons, theme);
+    let words = mode_words(&mut second, shown, lit(None, app), app);
     let target = match shown {
         Some(Shown::In(_, Some(t))) => Some(format!(" → {}", format::rpm(t))),
         _ => None,
@@ -259,8 +350,9 @@ pub(crate) type Word = (Mode, usize, usize);
 /// Pushes the three mode words, `Mac  Fixed  Curve`, the one the fan runs in lit (with its icon)
 /// and the one it is on its way to in the manual colour, none when `shown` is `None`; for a fan
 /// held elsewhere, or one that did not go back, that instead. Says where each word went.
-fn mode_words(line: &mut Vec<Span<'static>>, shown: Option<Shown>, icons: Icons, theme: &Theme) -> Vec<Word> {
-    if let Some(instead) = shown.and_then(|s| no_mode(s, icons, theme)) {
+fn mode_words(line: &mut Vec<Span<'static>>, shown: Option<Shown>, style: Style, app: &App) -> Vec<Word> {
+    let (theme, icons) = (&app.theme, app.icons);
+    if let Some(instead) = shown.and_then(|s| no_mode(s, app)) {
         line.push(instead);
         return Vec::new();
     }
@@ -270,7 +362,7 @@ fn mode_words(line: &mut Vec<Span<'static>>, shown: Option<Shown>, icons: Icons,
     let mut words = Vec::new();
     for mode in Mode::ALL {
         let word = if lit == Some(mode) {
-            lit_word(mode, going, icons, theme)
+            lit_word(mode, going, icons, style, theme)
         } else {
             Span::styled(format!(" {} ", mode.label()), theme.dim())
         };
@@ -282,9 +374,14 @@ fn mode_words(line: &mut Vec<Span<'static>>, shown: Option<Shown>, icons: Icons,
     words
 }
 
+/// Said of a fan that reads held while the daemon, which may have it, does not answer.
+pub(super) const STILL_HELD: &str = "still held";
+
 /// What stands in place of the modes: the fan is held elsewhere, or it did not go back.
-fn no_mode(shown: Shown, icons: Icons, theme: &Theme) -> Option<Span<'static>> {
+fn no_mode(shown: Shown, app: &App) -> Option<Span<'static>> {
+    let (theme, icons) = (&app.theme, app.icons);
     match shown {
+        Shown::Elsewhere if says::whose_is_unknown(app) => Some(Span::styled(STILL_HELD, theme.manual())),
         Shown::Elsewhere => Some(Span::styled("held elsewhere", theme.manual())),
         Shown::NotBack => Some(Span::styled(format!("{}NOT BACK", icons.alert()), theme.error())),
         Shown::In(..) | Shown::Going(_) | Shown::Parked => None,
@@ -292,13 +389,13 @@ fn no_mode(shown: Shown, icons: Icons, theme: &Theme) -> Option<Span<'static>> {
 }
 
 /// The word of the mode a fan runs in, or is on its way to, with its icon.
-fn lit_word(mode: Mode, going: bool, icons: Icons, theme: &Theme) -> Span<'static> {
+fn lit_word(mode: Mode, going: bool, icons: Icons, lit: Style, theme: &Theme) -> Span<'static> {
     let icon = match mode {
         Mode::Mac => icons.machine(),
         Mode::Fixed => icons.held(),
         Mode::Curve => icons.curve(),
     };
-    Span::styled(format!(" {icon}{} ", mode.label()), if going { theme.manual() } else { theme.badge() })
+    Span::styled(format!(" {icon}{} ", mode.label()), if going { theme.manual() } else { lit })
 }
 
 /// Said of a fan on its way to a mode.

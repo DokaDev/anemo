@@ -10,7 +10,8 @@
 //!
 //! Space runs out in this order: the graph, the temperatures, how a fan runs, its name. Its speed
 //! stays to the last, and so does a sign of what is wrong: said in words where there is room, else
-//! a red `!` in place of the fan's small drawing. Nothing here is for the mouse, and the fan keys
+//! a red `!` in place of the fan's small drawing. A fan the daemon keeps at a speed says so wherever its
+//! speed is: `Fixed`, else an `F`, else by the colour of the speed. Nothing here is for the mouse, and the fan keys
 //! work where it shows which fan they act on (`▸`, or `All▸` before each). A row to spare says what
 //! the keys are, or that this anemo only looks.
 
@@ -27,8 +28,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::{
-    Said, aside, chart, elsewhere, fan_art, fans, fans_named, group_short, noticed, numbers, of_fans, pressing,
-    said_alone, strip, temps, wrong,
+    Said, aside, chart, elsewhere, fan_art, fans, fans_named, group_short, low_and_hot, noticed, numbers, of_fans,
+    offered, pressing, said_alone, says, strip, temps, waits, wrong,
 };
 use crate::app::{App, ReadOnly, charted};
 use crate::format;
@@ -70,9 +71,11 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapsh
     }
     let said = pressing(app)
         .or_else(|| no_cpu(app, snapshot))
+        .or_else(|| low_and_hot(app))
         .or_else(|| noticed(app))
         .or_else(|| elsewhere(app))
         .or_else(|| of_fans(app))
+        .or_else(|| waits(app))
         .or_else(|| aside(app));
     let (cols, rows) = (area.width, area.height);
     let fans = u16::try_from(snapshot.fans.len()).unwrap_or(u16::MAX);
@@ -84,6 +87,8 @@ pub(super) fn render(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapsh
     } else if rows < fans.max(2)
         // Wrong with no one fan, it has no fan's line to be marked in.
         || rows <= fans && said.as_ref().is_some_and(|s| s.wrong.as_ref().is_some_and(|(fans, _)| fans.is_empty()))
+        // Nor would the offer be seen.
+        || rows <= fans && offered(app).is_some()
         || rows == 2 && row_of_fans(app, &snapshot.fans, 0).width() <= usize::from(cols)
     {
         line(frame, area, app, snapshot, said);
@@ -130,6 +135,7 @@ fn mark(app: &App) -> Span<'static> {
 fn briefly(fan: &FanReading, app: &App) -> Vec<Span<'static>> {
     let words = match app.shown(fan) {
         Shown::NotBack => "NOT BACK",
+        Shown::Elsewhere if says::whose_is_unknown(app) => fans::STILL_HELD,
         Shown::Elsewhere => "elsewhere",
         Shown::Parked => "at minimum",
         _ if is_wrong(fan, app) => "not held",
@@ -164,6 +170,11 @@ fn width(spans: &[Span]) -> usize {
     spans.iter().map(Span::width).sum()
 }
 
+/// `F` after `gap`: the daemon keeps this fan at a speed, where there is no room for the word.
+fn sign(fan: &FanReading, gap: &str, app: &App) -> Option<Span<'static>> {
+    fans::fixed_style(fan, app).map(|style| Span::styled(format!("{gap}F"), style))
+}
+
 /// A line for each fan, the longest there is room for that suits them all.
 fn lines(frame: &mut Frame, area: Rect, app: &App, fans: &[FanReading]) {
     let theme = &app.theme;
@@ -184,7 +195,7 @@ fn lines(frame: &mut Frame, area: Rect, app: &App, fans: &[FanReading]) {
         spans.extend(match form {
             0 | 1 => [vec![Span::raw(" ")], fans::mode_now(fan, form == 0, app)].concat(),
             2 => [vec![Span::raw(" ")], briefly(fan, app)].concat(),
-            _ => Vec::new(),
+            _ => sign(fan, if form < 5 { " " } else { "" }, app).into_iter().collect(),
         });
         Line::from(spans)
     };
@@ -258,9 +269,10 @@ fn card_lines(position: usize, fan: &FanReading, app: &App) -> Vec<Line<'static>
     let name = Span::styled(format!("Fan {}", fan.index), theme.heading());
     let more = match shown {
         _ if app.along_with(fan.index).is_some() => app.along_with(fan.index).map(|other| format!("with fan {other}")),
+        _ if fans::kept_fixed(fan, app) => kept_card(fan, app),
         _ if app.is_the_daemons(fan.index) => Some("by the daemon".into()),
         Shown::In(_, Some(target)) => Some(format!("→ {}", format::rpm(target))),
-        _ => None,
+        _ => fans::set_to(fan, app).map(|mode| format!("set to {}", mode.label())),
     };
     let mut state = fans::mode_now(fan, false, app);
     if width(&state) > usize::from(CARD_W) {
@@ -276,6 +288,23 @@ fn card_lines(position: usize, fan: &FanReading, app: &App) -> Vec<Line<'static>
         Line::from(state),
         Line::styled(more.unwrap_or_default(), theme.dim()),
     ]
+}
+
+/// `→ 2,000 · 3d` beside the drawing of a fan that the daemon keeps at a speed.
+fn kept_card(fan: &FanReading, app: &App) -> Option<String> {
+    let since = app.remote.as_ref().and_then(|remote| remote.fan(fan.index)?.since);
+    let target = match app.shown(fan) {
+        Shown::In(_, target) => target.map(|rpm| format!("→ {}", format::rpm(rpm))),
+        _ => None,
+    };
+    match (target, since) {
+        (Some(target), Some(since)) => {
+            let forms =
+                [format!("{target} · {}", fans::ago_long(since)), format!("{target} · {}", fans::ago_short(since))];
+            forms.into_iter().find(|form| form.chars().count() <= usize::from(CARD_W)).or(Some(target))
+        }
+        (target, since) => target.or(since.map(fans::ago_long)).or(Some("by the daemon".into())),
+    }
 }
 
 /// The fans drawn turning, or a line each where that does not fit, then the temperatures and what the
@@ -516,7 +545,14 @@ fn foot_lines(groups: &[GroupSummary], app: &App, snapshot: &Snapshot, cols: usi
 /// `▸Fan 0 1,349 rpm` below a drawing, or less of it; with the mark when it has to tell alone.
 fn speed_below(pick: Span<'static>, fan: &FanReading, app: &App, alone: bool, cols: usize) -> Line<'static> {
     let theme = &app.theme;
-    let forms = (0..4).map(|form| {
+    // A fan that the daemon keeps at a speed has its sign here where no row below says it.
+    let kept = |gap: &str| if alone { sign(fan, gap, app) } else { None };
+    let gaps: &[(usize, &str)] = if kept("").is_some() {
+        &[(0, " "), (1, " "), (2, " "), (2, ""), (3, "")]
+    } else {
+        &[(0, ""), (1, ""), (2, ""), (3, "")]
+    };
+    let forms = gaps.iter().map(|&(form, gap)| {
         let mut spans = vec![pick.clone()];
         if alone && is_wrong(fan, app) {
             spans.push(mark(app));
@@ -528,10 +564,11 @@ fn speed_below(pick: Span<'static>, fan: &FanReading, app: &App, alone: bool, co
         if form < 2 {
             spans.push(Span::styled(" rpm", theme.dim()));
         }
+        spans.extend(kept(gap));
         Line::from(spans)
     });
     let forms: Vec<Line> = forms.collect();
-    forms.iter().find(|l| l.width() <= cols).unwrap_or(&forms[3]).clone()
+    forms.iter().find(|l| l.width() <= cols).unwrap_or(&forms[forms.len() - 1]).clone()
 }
 
 /// The fans in a row, from all that is said of each down to the speeds: `⣷ Fan 0 1,349 rpm Curve`.
@@ -561,6 +598,8 @@ fn row_of_fans(app: &App, fans: &[FanReading], form: usize) -> Line<'static> {
             // A lit mode brings a space on either side.
             spans.extend((!state[0].content.starts_with(' ')).then(|| Span::raw(" ")));
             spans.extend(state);
+        } else {
+            spans.extend(sign(fan, if form < 4 { " " } else { "" }, app));
         }
     }
     Line::from(spans)
@@ -653,11 +692,18 @@ fn speeds(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot, said: O
         // Four columns for each: what is wrong with one that is cut off shows on those that are not.
         let cut = cols < fans.len() * 5 - 1;
         let all = said.as_ref().is_some_and(Said::is_wrong) || cut && fans.iter().any(|f| is_wrong(f, app));
+        let signs = fans.iter().filter(|fan| fans::kept_fixed(fan, app)).count();
+        let signed = fans.iter().map(|fan| kilo(fan, app).width() + 1).sum::<usize>() + signs <= cols + 1;
         let mut spans: Vec<Span> = Vec::new();
         for fan in fans {
             spans.extend((!spans.is_empty()).then(|| Span::raw(" ")));
-            let speed = kilo(fan, app);
-            spans.push(if all || is_wrong(fan, app) { speed.style(app.theme.error()) } else { speed });
+            let (speed, fixed) = (kilo(fan, app), fans::fixed_style(fan, app));
+            spans.push(match fixed {
+                _ if all || is_wrong(fan, app) => speed.style(app.theme.error()),
+                Some(style) if !signed => speed.style(style),
+                _ => speed,
+            });
+            spans.extend(sign(fan, "", app).filter(|_| signed));
         }
         return frame.render_widget(Line::from(spans), Rect { height: 1, ..area });
     }
@@ -667,11 +713,23 @@ fn speeds(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot, said: O
     for (y, fan) in (area.y..).zip(fans) {
         let wrong = is_wrong(fan, app) || all;
         let (small, mut speed) = (strip::small(fan, app), speed(fan, app));
-        if speed.width() > cols {
+        let fixed = fans::fixed_style(fan, app);
+        let signed = usize::from(fixed.is_some());
+        if speed.width() + signed > cols {
             speed = kilo(fan, app);
         }
+        // The sign has a column of its own; without one the speed has its colour, and where not even a
+        // speed is whole it stands alone.
+        let mut after = Vec::new();
+        if let Some(style) = fixed {
+            match cols.checked_sub(speed.width()) {
+                Some(0) => speed = speed.style(style),
+                Some(room) => after.extend(sign(fan, if room >= 4 { " " } else { "" }, app)),
+                None => speed = Span::styled("F", style),
+            }
+        }
         let row = Rect { y, height: 1, ..area };
-        let room = cols.saturating_sub(speed.width());
+        let room = cols.saturating_sub(speed.width() + width(&after));
         if wrong && room == 0 {
             speed = speed.style(app.theme.error());
         }
@@ -683,9 +741,11 @@ fn speeds(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot, said: O
         if room > 0 && !wrong {
             app.set_spinner(fan.index, Position::new(area.x, y));
         }
-        frame.render_widget(Line::from([before, vec![speed]].concat()), row);
+        frame.render_widget(Line::from([before, vec![speed], after].concat()), row);
     }
-    if let Some(said) = said.filter(|s| spare && s.is_wrong()) {
+    if let Some(said) =
+        said.filter(|s| spare && (s.is_wrong() || s.short.iter().any(|words| words.chars().count() <= cols)))
+    {
         let row = Rect { y: area.y + fans.len() as u16, height: 1, ..area };
         frame.render_widget(said.line(area.width), row);
     }
@@ -716,7 +776,7 @@ impl Said {
 
     /// In full, else what is wrong in short, with several fans by their numbers alone if need be, else
     /// that without which fan it is. `None` when even that is too long.
-    fn words(&self, cols: usize) -> Option<String> {
+    pub(super) fn words(&self, cols: usize) -> Option<String> {
         let short = |(fans, what): &(Vec<u8>, &'static str)| match fans.is_empty() {
             true => (*what).to_owned(),
             false => format!("{} {what}", fans_named(fans)),
@@ -724,8 +784,15 @@ impl Said {
         let several = self.wrong.as_ref().filter(|(fans, _)| fans.len() > 1);
         let numbered = several.map(|(fans, what)| format!("{} {what}", numbers(fans)));
         let what = self.wrong.as_ref().map(|(_, what)| (*what).to_owned());
-        let forms = [Some(self.long.clone()), self.wrong.as_ref().map(short), numbered, what];
-        forms.into_iter().flatten().find(|words| words.chars().count() <= cols)
+        let shorter = [self.wrong.as_ref().map(short), numbered, what].into_iter().flatten();
+        let forms = std::iter::once(self.long.clone()).chain(self.short.iter().cloned()).chain(shorter);
+        forms.into_iter().find(|words| words.chars().count() <= cols)
+    }
+
+    /// On the bottom line of a full page: in full, unless there are shorter words that fit better.
+    pub(super) fn on_a_page(&self, cols: usize) -> &str {
+        let mut forms = std::iter::once(&self.long).chain(&self.short);
+        forms.find(|words| words.chars().count() <= cols).unwrap_or(&self.long)
     }
 
     /// The same as a line. What does not fit at all is cut.
