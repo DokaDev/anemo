@@ -23,9 +23,12 @@ use super::{
     App, DAEMON_EVERY, Found, Lease, MouseOff, MouseOn, OTHER_ANEMO_EVERY, Other, Others, Parsed, ReadOnly, Refused,
     allowed, config, give_back_mouse, in_the_way, lease, restore_whole, restore_with, signals, start, started,
 };
-use super::{There, before_windows, is_remote, listens};
-use super::{daemon, fans_for_a_daemon, other_version, who_else};
+use super::{Asked, Reach, There, apply_over_socket, before_windows, is_remote, listens, restore_by_daemon};
+use super::{daemon, fans_for_a_daemon, other_version, stop_daemon, who_else};
+use crate::config::{Curves, FanCurve};
+use crate::daemon::install::Launchd;
 use crate::daemon::remote::server::{Server as Windows, Who};
+use crate::daemon::remote::wire::{Answer, Refusal, Request as Wire};
 pub(crate) use folder::Folder;
 
 fn ansi(command: impl Command) -> String {
@@ -542,6 +545,128 @@ fn anemo_is_a_remote_control_unless_it_has_to_hold_the_fans_itself() {
     // One a killed daemon left.
     drop(std::os::unix::net::UnixListener::bind(dir.join(daemon::remote::SOCKET)).unwrap());
     assert!(!listens(&dir));
+}
+
+/// A daemon for windows that gives these answers, and does what it is asked with `smc`. What it was
+/// asked, once `answers` are used up.
+fn answers(dir: &Path, smc: Arc<FakeSmc>, answers: Vec<Answer>) -> std::thread::JoinHandle<Vec<Wire>> {
+    let owner = fs::metadata(dir).unwrap().uid();
+    let (server, mut asks) = Windows::start(dir, Who { owner, user: None }).unwrap();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let mut asked = Vec::new();
+        for answer in answers {
+            let ask = runtime.block_on(asks.next()).unwrap();
+            if matches!(answer, Ok(_) | Err(Refusal::HandedBackNotSaved)) {
+                smc.set_u8("F0Md", 0);
+            }
+            ask.answer.send(answer).unwrap();
+            asked.push(ask.request);
+            // It hears the answer before the socket goes.
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        drop(server);
+        asked
+    })
+}
+
+const TIMES: (Duration, Duration) = (Duration::from_secs(1), Duration::from_millis(300));
+
+#[test]
+fn restore_asks_the_daemon_and_reads_whether_the_fans_are_back() {
+    let dir = Folder::new();
+    let reach = Reach { dir: &dir, owner: fs::metadata(&dir).unwrap().uid(), there: true };
+    let held = || {
+        let smc = Arc::new(FakeSmc::m3_pro());
+        smc.set_u8("F0Md", 1);
+        smc
+    };
+    // Busy at first, and saved or not: the fan is back, and nothing is written from here.
+    for last in [Ok(4), Err(Refusal::HandedBackNotSaved)] {
+        let smc = held();
+        let daemon = answers(&dir, smc.clone(), vec![Err(Refusal::Busy), last]);
+        let mut out = Vec::new();
+        assert_eq!(restore_by_daemon(&reach, TIMES, || Ok(smc.clone()), &mut out), Asked::Done(0));
+        assert_eq!(daemon.join().unwrap(), [Wire::AllMac, Wire::AllMac]);
+        assert!(String::from_utf8(out).unwrap().contains("fan 0 is the Mac's again"));
+        assert!(smc.writes().is_empty());
+    }
+    // It says so, and the fan does not read so.
+    let smc = held();
+    let daemon = answers(&dir, Arc::new(FakeSmc::m3_pro()), vec![Ok(4)]);
+    let mut out = Vec::new();
+    assert_eq!(restore_by_daemon(&reach, TIMES, || Ok(smc.clone()), &mut out), Asked::Done(1));
+    daemon.join().unwrap();
+    assert!(String::from_utf8(out).unwrap().contains("fan 0 does not read as the Mac's"));
+    // It does not do it, or there is none though there is to be: another way has to be found.
+    let closed = || -> Result<FakeSmc, SmcError> { panic!("the SMC was opened") };
+    let daemon = answers(&dir, held(), vec![Err(Refusal::Unknown)]);
+    assert!(matches!(restore_by_daemon(&reach, TIMES, closed, &mut Vec::new()), Asked::Not(_)));
+    daemon.join().unwrap();
+    let began = Instant::now();
+    assert!(matches!(restore_by_daemon(&reach, TIMES, closed, &mut Vec::new()), Asked::Not(_)));
+    assert!(began.elapsed() >= TIMES.0, "one failed connection is not the end of it");
+    // None was ever installed: as before.
+    let none = Reach { there: false, ..reach };
+    assert_eq!(restore_by_daemon(&none, TIMES, closed, &mut Vec::new()), Asked::NoDaemon);
+}
+
+/// launchd with a daemon that ends after it was looked for so often, or never.
+struct Stops(std::cell::Cell<Option<u32>>);
+
+impl Launchd for Stops {
+    fn has_it(&self) -> Option<bool> {
+        let left = self.0.get();
+        self.0.set(left.map(|n| n.saturating_sub(1)));
+        Some(left != Some(0))
+    }
+
+    fn start(&self, _: &Path) -> Result<(), String> {
+        panic!("nothing is started")
+    }
+
+    fn stop(&self) -> Result<(), String> {
+        Err("launchctl bootout: no".into())
+    }
+
+    fn version(&self, _: &Path) -> Option<String> {
+        None
+    }
+
+    fn user(&self) -> Option<u32> {
+        None
+    }
+
+    fn account(&self, _: u32) -> Option<String> {
+        None
+    }
+}
+
+#[test]
+fn a_daemon_that_does_not_hand_back_is_stopped_or_it_is_said_how_to() {
+    let runs = || panic!("launchd says it");
+    assert_eq!(stop_daemon(&Stops(Some(2).into()), runs, Duration::from_secs(60)), Ok(()));
+    let how = stop_daemon(&Stops(None.into()), runs, Duration::from_millis(10)).unwrap_err();
+    assert!(how.contains("sudo launchctl bootout system/") && how.contains("anemo --restore"), "{how}");
+}
+
+#[test]
+fn apply_brings_the_users_curves_in_over_the_socket() {
+    let dir = Folder::new();
+    let owner = fs::metadata(&dir).unwrap().uid();
+    let reach = Reach { dir: &dir, owner, there: true };
+    let own = dir.join("curves.toml");
+    let apply = |reach: &Reach| apply_over_socket(reach, Some(&own), TIMES.0);
+    assert!(apply(&reach).unwrap_err().contains("no curves saved"));
+    let curves = Curves { fans: [(1, FanCurve { follow: true, ..FanCurve::default() })].into() };
+    config::save(&own, &curves).unwrap();
+    let smc = || Arc::new(FakeSmc::m3_pro());
+    let daemon = answers(&dir, smc(), vec![Ok(3), Err(Refusal::NotSaved)]);
+    assert_eq!(apply(&reach).unwrap(), "the daemon follows your curves: fan 1");
+    assert_eq!(apply(&reach).unwrap_err(), super::refused_words(Refusal::NotSaved));
+    assert_eq!(daemon.join().unwrap(), vec![Wire::Import(curves.clone()); 2]);
+    assert!(apply(&reach).unwrap_err().contains("does not run"));
+    assert!(apply(&Reach { there: false, ..reach }).unwrap_err().contains("there is no daemon"));
 }
 
 #[test]
