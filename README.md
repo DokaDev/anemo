@@ -63,10 +63,11 @@ each group, and a chart of each over time.
 **Small panes.** Below 78 columns or 14 rows, as in a tmux pane beside other work, it shows what fits: the fans
 first, and always what is wrong with one, or that no CPU temperature reads. Below 78 columns two fans are drawn
 turning from 18 columns and 5 rows, each with its speed below and, where that fits, how it runs; that one is
-Fixed always shows, if only as `F`. The temperatures take the room left, and a hint of the keys what they leave
-(`view only` with `--view`). Smaller, each fan has a line, down to one line for all. Wide and low, as below, the
-fans stand beside a graph: drawn where there is room, else a line each. The keys that set a fan work only while
-`▸` shows which (`All▸`: every fan).
+Fixed always shows, as `F` where there is no room for more, and in the narrowest panes by its colour alone. The
+temperatures take the room left, and a hint of the keys what they leave (`view only` with `--view`). Smaller,
+each fan has a line, down to one line for all. Wide and low, as below, the fans stand beside a graph: drawn
+where there is room, else a line each. The keys that set a fan work only while `▸` shows which (`All▸`: every
+fan).
 
 ![The overview in a pane 200 columns wide and 6 rows high: both fans, a graph of the temperatures and their figures side by side](https://dokadev.github.io/anemo/demo/small.png)
 
@@ -82,7 +83,8 @@ anemo --restore          # every fan back to the Mac
 
 From a checkout, `cargo build --release -p anemo-tui` makes it as `./target/release/anemo`.
 
-Open as many as you like: what you change in one, the others show at once. Closing one changes nothing.
+Open several if you like, 16 at most: what you change in one, the others show at once. Closing one changes
+nothing.
 
 ![Two anemo windows, opened without a password: a fan set to its maximum in one shows so in the other, and still turns at it after both were closed](https://dokadev.github.io/anemo/demo/remote.gif)
 
@@ -165,7 +167,9 @@ The SMC enforces nothing, so anemo does:
   then holds them as they are set. If the daemon hangs, a watchdog hands them back, and after five bad
   starts within ten minutes it leaves them to the Mac. A restart of the Mac resets the fans too.
 - `anemo --restore` has the daemon set every fan to Mac, and reads whether they are back. When the daemon
-  does not do it, or there is none, it does so itself, with your password. A fan that will not go back
+  does not do it, or there is none, it does so itself, with your password. It has to stop the daemon for that,
+  which starts again with the Mac and holds the fans as they were set. So that it does not, take it away
+  (`anemo daemon uninstall`), or start it (`anemo daemon install`) and run `anemo --restore` again. A fan that will not go back
   says `NOT BACK`, is set to its maximum, and is tried again.
 
 ## Who may control the fans
@@ -233,7 +237,7 @@ brew uninstall anemo
 rm -r ~/.config/anemo     # your own curves
 ```
 
-What stays are two empty lock files in `/var/run/anemo`, which a restart clears.
+What stays are two lock files in `/var/run/anemo`, which a restart clears.
 
 If anemo is gone already, the daemon's copy takes itself away:
 `sudo "/Library/Application Support/anemo/anemo" daemon uninstall`.
