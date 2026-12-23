@@ -335,12 +335,14 @@ fn why_the_fans_are_with_the_mac_and_until_when_is_said_whole() {
 #[test]
 fn a_window_without_control_says_why_and_names_no_key_for_a_fan() {
     let newer = Hello { protocol: 99, version: "9.0.0".into() };
+    let older = Hello { protocol: 0, version: "0.1.0".into() };
     for (why, small) in [
         (Apart::NoDaemon, "view only: install the daemon to control"),
         (Apart::NotAllowed, "view only: the daemon is another user's"),
-        (Apart::OtherProtocol(newer), "view only: daemon of another version"),
+        (Apart::OtherProtocol(newer), "view only: update anemo to control"),
+        (Apart::OtherProtocol(older), "view only: update the daemon to control"),
         (Apart::TooMany, "view only: too many windows are open"),
-        (Apart::Unusable("no".into()), "view only: the daemon is not trusted"),
+        (Apart::Unusable("no".into()), "view only: anemo daemon status tells why"),
     ] {
         let mut app = unserved(why);
         app.notice = None;
@@ -432,5 +434,69 @@ fn since_when_it_is_so_asks_for_no_frames() {
     for (cols, rows) in [(40, 7), (12, 2), (100, 6), (120, 40)] {
         draw(&app, cols, rows);
         assert!(!app.spin_drawn() && !app.spins_anew(), "{cols}x{rows}");
+    }
+}
+
+#[test]
+fn a_fan_switched_too_often_waits_and_is_no_failure() {
+    let mut state = both_fixed();
+    (state.fans[1].now, state.fans[1].again) = (Now::TakenTooOften, Some(now() + 8 * 60 - 5));
+    let mut told = apart(mac(60.0), ReadOnly::Connecting);
+    hears(&mut told, state.clone());
+    assert!(told.notice.as_ref().unwrap().contains("waits"));
+    let mut answered = window(mac(60.0), state.clone());
+    answered.notice = Some(refused_words(Refusal::NotYet).into());
+    for app in [told, answered, view(state)] {
+        assert_shows(&draw(&app, 80, 24), &["fan 1 waits: switched too often · held in about 8 min", "set Fixed"]);
+        assert_eq!(last(&draw(&app, 40, 7)), "fan 1 waits · held in 8 min");
+        let red = Theme::new(Depth::TrueColor).error().fg;
+        for (cols, rows) in sizes() {
+            let buffer = draw_buffer(&app, cols, rows);
+            assert!(!buffer.content.iter().any(|c| Some(c.fg) == red && c.symbol() != " "), "{cols}x{rows}");
+            if cols >= 12 && rows >= 3 {
+                let screen = draw(&app, cols, rows);
+                assert!(last(&screen).contains("waits"), "{cols}x{rows}\n{screen}");
+            }
+        }
+    }
+}
+
+#[test]
+fn that_the_other_fans_were_not_read_is_not_lost_where_there_is_little_room() {
+    let mut app = window(mac(60.0), state([fan(0, fixed(2500.0)), fan(1, Setting::Mac)]));
+    app.notice = Some(refused_words(Refusal::OthersUnread).into());
+    for (cols, rows) in sizes().filter(|(cols, rows)| *cols >= 12 && *rows >= 3) {
+        let screen = draw(&app, cols, rows);
+        assert!(last(&screen).contains("other") && last(&screen).contains("Mac"), "{cols}x{rows}\n{screen}");
+        assert!(!last(&screen).contains('…'), "{cols}x{rows}\n{screen}");
+    }
+}
+
+#[test]
+fn before_the_daemons_first_word_nothing_looks_wrong() {
+    let smc = || {
+        let smc = mac(60.0);
+        ["F0Md", "F1Md", "Ftst"].iter().for_each(|key| smc.set_u8(key, 1));
+        smc
+    };
+    for why in [ReadOnly::Connecting, ReadOnly::View] {
+        let mut app = apart(smc(), why);
+        for page in Page::ALL {
+            app.page = page;
+            for (cols, rows) in sizes() {
+                let screen = draw(&app, cols, rows);
+                assert_hides(&screen, &["elsewhere", "held", "no answer", "view only: "]);
+                assert!(!screen.contains('!'), "{cols}x{rows}\n{screen}");
+            }
+        }
+        // A key is answered all the same.
+        app.page = Page::Overview;
+        draw(&app, 40, 7);
+        press(&mut app, KeyCode::Char('x'));
+        assert!(last(&draw(&app, 40, 7)).contains("only"), "{}", draw(&app, 40, 7));
+        // Once it is known that none answers it is said.
+        app.notice = None;
+        app.on_news(News::Apart(Apart::Lost), Instant::now());
+        assert_shows(&draw(&app, 80, 24), &[if why == ReadOnly::View { "elsewhere" } else { "still held" }]);
     }
 }

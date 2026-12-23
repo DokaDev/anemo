@@ -27,7 +27,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::{fan_art, panel, says};
-use crate::app::{App, remote};
+use crate::app::{App, TOO_OFTEN, remote};
 use crate::format;
 use crate::icons::Icons;
 use crate::mode::{Choice, Mode, Shown};
@@ -180,11 +180,16 @@ fn fan_lines(
     ([Line::from(first), Line::from(second)], words)
 }
 
+/// Whether a fan could not be had. One that only waits, since fans were taken too often, is no failure.
+pub(super) fn fails(control: FanControl) -> bool {
+    matches!(control, FanControl::Failed(e) if e != TOO_OFTEN)
+}
+
 /// Why anemo did not get a fan, in short; the status line says it in full. (Another app's fan says
 /// so instead of the modes.)
 fn failure(control: Option<FanControl>, shown: Shown, theme: &Theme) -> Option<(String, Style)> {
     match control {
-        Some(FanControl::Failed(_)) if shown != Shown::Elsewhere => Some((" · not held".to_owned(), theme.error())),
+        Some(state) if fails(state) && shown != Shown::Elsewhere => Some((" · not held".to_owned(), theme.error())),
         _ => None,
     }
 }
@@ -269,7 +274,7 @@ fn beside(fan: &FanReading, shown: Shown, app: &App) -> Option<([String; 3], Sty
     if app.is_the_daemons(fan.index) && shown != Shown::NotBack {
         return Some(([" · by the daemon", " by the daemon", " daemon"].map(str::to_owned), theme.dim()));
     }
-    let failed = matches!(app.fan_control(fan.index), Some(FanControl::Failed(_)));
+    let failed = app.fan_control(fan.index).is_some_and(fails);
     if let Some(mode) = set_to(fan, app).filter(|_| !failed) {
         let mode = mode.label();
         let words = [format!(" · set to {mode}"), format!(" set to {mode}"), format!(" set {mode}")];
@@ -381,6 +386,7 @@ pub(super) const STILL_HELD: &str = "still held";
 fn no_mode(shown: Shown, app: &App) -> Option<Span<'static>> {
     let (theme, icons) = (&app.theme, app.icons);
     match shown {
+        Shown::Elsewhere if says::is_looking(app) => Some(Span::styled("…", theme.dim())),
         Shown::Elsewhere if says::whose_is_unknown(app) => Some(Span::styled(STILL_HELD, theme.manual())),
         Shown::Elsewhere => Some(Span::styled("held elsewhere", theme.manual())),
         Shown::NotBack => Some(Span::styled(format!("{}NOT BACK", icons.alert()), theme.error())),

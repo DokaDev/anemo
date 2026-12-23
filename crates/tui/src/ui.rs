@@ -232,13 +232,13 @@ fn noticed(app: &App) -> Option<Said> {
     }
     // What stands there anyway, and says more, takes its place.
     let long = app.notice.clone().filter(|notice| !says::stands(app, notice))?;
-    let short = if app.remote.is_some() { says::shortened(&long) } else { Vec::new() };
+    let short = if app.remote.is_some() { says::shorter(&long) } else { Vec::new() };
     Some(Said { long, short, wrong: None, style: app.theme.manual() })
 }
 
 /// A fan another program holds.
 fn elsewhere(app: &App) -> Option<Said> {
-    let fan = app.held_elsewhere()?;
+    let fan = app.held_elsewhere().filter(|_| !says::is_looking(app))?;
     if let Some(why) = app.read_only().filter(|_| says::whose_is_unknown(app)) {
         return Some(Said { wrong: Some((vec![fan], "no daemon")), style: app.theme.manual(), ..read_only(app, why) });
     }
@@ -282,6 +282,7 @@ fn aside(app: &App) -> Option<Said> {
             let long = app.other_app.then(|| OTHER_APP.to_owned())?;
             Some(Said { long, short: Vec::new(), wrong: None, style: app.theme.manual() })
         }
+        Some(_) if says::is_looking(app) => None,
         Some(why) => Some(read_only(app, why)),
     }
 }
@@ -302,6 +303,8 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App, alone: bool) {
         Line::styled(" h/l pick · H/L ±1° · j/k ±5% · n/d · p preset · Enter follow · a auto · [ ] fan", theme.dim())
     } else if app.page == Page::Sensors {
         Line::styled(" j/k scroll · ^d/^u ten lines · g/G ends · m mouse", theme.dim())
+    } else if says::is_looking(app) && app.read_only() == Some(ReadOnly::Connecting) {
+        Line::default()
     } else if let Some(why) = app.read_only() {
         Line::styled(format!(" {}", read_only(app, why).on_a_page(cols)), theme.dim())
     } else {
