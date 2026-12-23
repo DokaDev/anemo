@@ -25,7 +25,7 @@
 //! - where no one may be there to lower it ([`Controller::unattended`]), a fan held at a speed goes
 //!   back to that speed by itself then, slowly. When the guard acted [`GUARD_REPEATS`] times within
 //!   [`GUARD_REPEATS_WITHIN`], that speed is too low for what the Mac does: the fan stays at its
-//!   maximum until it was below [`COOL_CELSIUS`] for [`COOL_FOR`];
+//!   maximum until it was below [`COOL_CELSIUS`] for [`COOL_FOR`] since the guard last acted;
 //! - while `Ftst` is set the system runs no fan, and the firmware keeps one nobody holds at its
 //!   minimum. So the fans are held all or none then: with one that was asked for, the others go
 //!   along on their own curves ([`ControlStatus::along`]), but for another program's, and they go
@@ -105,9 +105,13 @@ pub const GUARD_HYSTERESIS: f64 = 5.0;
 /// speed no longer goes back to it, but stays at its maximum ([`Controller::unattended`]).
 pub const GUARD_REPEATS: usize = 3;
 pub const GUARD_REPEATS_WITHIN: Duration = Duration::from_secs(30 * 60);
-/// It does until the smoothed hottest sensor was below this for [`COOL_FOR`] on end.
+/// It does until the smoothed hottest sensor was below this for [`COOL_FOR`] in all since the guard
+/// last acted.
 pub const COOL_CELSIUS: f64 = 75.0;
 pub const COOL_FOR: Duration = Duration::from_secs(5 * 60);
+/// The most that counts between two samples: with a longer gap (a sleep, a thread that hung) nobody
+/// knows how hot it was.
+const COOL_STEP: Duration = Duration::from_secs(2);
 /// How often the guard must look while anemo holds a fan, whatever the sampling interval.
 pub const GUARD_EVERY: Duration = Duration::from_secs(1);
 /// Samples in a row with no CPU or GPU temperature before the guard acts ([`BlindPolicy`]).
@@ -415,8 +419,10 @@ pub struct Controller {
     trips: Vec<Instant>,
     /// It did too often: such a fan stays at its maximum.
     kept_at_max: bool,
-    /// Since when it is below [`COOL_CELSIUS`].
-    cool_since: Option<Instant>,
+    /// How long it was below [`COOL_CELSIUS`] since the guard last acted.
+    cool_for: Duration,
+    /// When it last read so, unless it has read warmer since.
+    cool_at: Option<Instant>,
     /// Samples in a row without a CPU or GPU temperature.
     blind: u32,
     /// When the first of those was.
@@ -523,7 +529,8 @@ impl Controller {
             unattended: false,
             trips: Vec::new(),
             kept_at_max: false,
-            cool_since: None,
+            cool_for: Duration::ZERO,
+            cool_at: None,
             blind: 0,
             blind_since: now,
             hottest,
@@ -553,9 +560,27 @@ impl Controller {
     ///   ([`ControlStatus::kept_at_max`]), whatever speed it is asked for;
     /// - a fan lost in the Mac's sleep that is asked for again follows its curve as edited since;
     /// - when no CPU or GPU sensor can be read, every fan goes back: [`BlindPolicy::Release`].
+    ///
+    /// That the guard acted too often is forgotten with the controller. A caller that drops it, or
+    /// ends, and holds fans again later is to keep [`keeps_at_max`](Self::keeps_at_max) and give it
+    /// to the next one ([`keeping_at_max`](Self::keeping_at_max)), else a speed that was too low is
+    /// held anew.
     pub fn unattended(mut self) -> Controller {
         self.unattended = true;
         self.with_blind(BlindPolicy::Release)
+    }
+
+    /// Whether a fan held at a speed is to stay at its maximum, also while there is none
+    /// ([`ControlStatus::kept_at_max`] tells only of fans that are held).
+    pub fn keeps_at_max(&self) -> bool {
+        self.kept_at_max
+    }
+
+    /// The same controller, taking over from one that said so in [`keeps_at_max`](Self::keeps_at_max):
+    /// [`COOL_FOR`] starts anew. For an [`unattended`](Self::unattended) one.
+    pub fn keeping_at_max(mut self, kept: bool) -> Controller {
+        self.kept_at_max = kept;
+        self
     }
 
     /// The same controller, taking over from an anemo that wrote `Ftst` back then.
@@ -1277,15 +1302,18 @@ impl Controller {
         self.kept_at_max |= self.trips.len() >= GUARD_REPEATS;
     }
 
-    /// Ends that once it was cool for [`COOL_FOR`] on end. A single sample without a temperature
+    /// Ends that once it was cool for [`COOL_FOR`] in all since the guard last acted. A single sample without a temperature
     /// says nothing; more of them `trip` the guard as heat does, whether anemo has a fan or not.
     fn look_for_cool(&mut self, trip: bool) {
-        let cool = self.smoothed.is_some_and(|s| s < COOL_CELSIUS);
-        if trip || !cool {
-            self.cool_since = None;
+        if trip {
+            (self.cool_for, self.cool_at) = (Duration::ZERO, None);
+        } else if self.smoothed.is_none_or(|s| s >= COOL_CELSIUS) {
+            self.cool_at = None;
         } else if self.hottest.is_some() {
-            let since = *self.cool_since.get_or_insert(self.now);
-            if self.kept_at_max && self.now.saturating_duration_since(since) >= COOL_FOR {
+            if let Some(then) = self.cool_at.replace(self.now) {
+                self.cool_for += self.now.saturating_duration_since(then).min(COOL_STEP);
+            }
+            if self.kept_at_max && self.cool_for >= COOL_FOR {
                 self.kept_at_max = false;
                 self.trips.clear();
             }
