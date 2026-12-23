@@ -237,3 +237,16 @@ fn only_what_goes_over_the_limit_waits_and_what_is_the_macs_again_does_not() {
     keep.change(&Request::AllMac, &mut log).unwrap();
     assert!(!keep.waits(0) && !keep.late());
 }
+
+#[test]
+fn settings_that_read_again_count_as_a_take() {
+    let mut log = Log::new(|_| {});
+    let (_top, file, mut keep) = unread();
+    allow(&file, 0o644);
+    keep.reread(&mut log);
+    for take in 2..=MAX_TAKES + 1 {
+        keep.change(&Request::Set { fan: 0, setting: Setting::Mac, edit: None }, &mut log).unwrap();
+        keep.change(&fixed(0, 1400.0), &mut log).unwrap();
+        assert_eq!(keep.late(), take > MAX_TAKES, "take {take}");
+    }
+}

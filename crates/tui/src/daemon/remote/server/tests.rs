@@ -464,3 +464,16 @@ fn the_requests_of_all_the_users_windows_are_paced_together() {
     });
     assert!(began.elapsed() >= APART * (MAX_WINDOWS as u32 * 2 - 1));
 }
+
+#[test]
+fn a_user_who_is_let_in_may_from_then_on() {
+    let top = Folder::new();
+    let dir = top.join("run");
+    let owner = me(&top);
+    let (server, _asks) = Server::start(&dir, Who { owner, user: None }).unwrap();
+    assert!(!locked(&server.who).may(owner + 1));
+    // Only root can give the socket away: here that fails, and the caller opens a new one.
+    let _ = server.allow(owner + 1);
+    let who = *locked(&server.who);
+    assert!(who.may(owner + 1) && who.may(owner) && !who.may(owner + 2));
+}

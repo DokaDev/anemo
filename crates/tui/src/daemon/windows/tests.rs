@@ -72,3 +72,11 @@ fn a_user_is_believed_at_once_and_doubted_for_a_moment_only() {
     assert_eq!(found(None), (None, (true, false)), "root only");
     assert_eq!(found(Some(502)), (Some(502), (true, true)));
 }
+
+#[test]
+fn only_where_root_alone_could_is_a_user_let_in_beside_the_windows_there_are() {
+    assert_eq!(let_in(None, Some(501)), Some(501));
+    for (so_far, found) in [(Some(501), Some(502)), (Some(501), None), (Some(501), Some(501)), (None, None)] {
+        assert_eq!(let_in(so_far, found), None, "{so_far:?} {found:?}");
+    }
+}

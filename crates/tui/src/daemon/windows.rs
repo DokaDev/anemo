@@ -167,7 +167,7 @@ impl Windows {
             tokio::select! {
                 Some(ask) = request => return ask,
                 Some(user) = self.users.recv() => {
-                    let added = user.filter(|_| self.user.is_none());
+                    let added = let_in(self.user, user);
                     if let (Some(user), Some((server, _))) = (added, &self.open)
                         && server.allow(user).is_ok()
                     {
@@ -274,6 +274,12 @@ impl Windows {
             until: self.seen.until,
         }
     }
+}
+
+/// The user to let in at the open socket, when only root could so far. After any other user the
+/// windows are all closed: they may be that one's.
+fn let_in(so_far: Option<u32>, found: Option<u32>) -> Option<u32> {
+    found.filter(|_| so_far.is_none())
 }
 
 fn now(state: FanControl, manual: bool, runs_none: bool) -> Now {
