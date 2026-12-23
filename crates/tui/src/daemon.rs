@@ -80,6 +80,8 @@ const SOON: Duration = Duration::from_secs(3);
 const UNREAD_TRIES: u32 = 5;
 /// How far apart the speeds of a drag reach the fans: the last one always does.
 const DRAG_EVERY: Duration = Duration::from_millis(200);
+/// How long before what could not be noted beside the lease is tried again.
+const NOTE_AGAIN: Duration = Duration::from_secs(60);
 /// This many starts that did not end well, within [`CRASH_WINDOW`], and it stops following.
 const MAX_CRASHES: usize = 5;
 /// The exit status when it hung: `EX_SOFTWARE`.
@@ -398,16 +400,15 @@ impl<F: Future<Output = &'static str>> Wake<'_, F> {
                     }
                 }
                 Ok(Woken::Asked(ask)) => {
-                    let change = self.answer(&ask, log);
+                    let (change, tries) = self.answer(&ask, end, log);
                     let read = self.keep.read_since();
                     if end == Until::Set && read && self.keep.wants_any() {
                         return Some(Woken::Set);
                     }
-                    let Some(change) = change else { continue };
                     let ends = match end {
                         Until::Over => false,
-                        Until::Set => change != Change::Nothing && self.keep.wants_any(),
-                        Until::Retry => self.keep.try_now(&ask.request, change),
+                        Until::Set => change.is_some_and(|change| change != Change::Nothing) && self.keep.wants_any(),
+                        Until::Retry => tries,
                     };
                     if ends {
                         return Some(Woken::Set);
@@ -418,18 +419,22 @@ impl<F: Future<Output = &'static str>> Wake<'_, F> {
         }
     }
 
-    /// Carries out a request while no fan is held, and answers it. What it did, unless it was refused.
-    fn answer(&mut self, ask: &wire::Ask, log: &mut Log<'_>) -> Option<Change> {
+    /// Carries out a request while no fan is held, and answers it. What it did, unless it was refused,
+    /// and whether it is a reason to try at once while the next try is waited for.
+    fn answer(&mut self, ask: &wire::Ask, end: Until, log: &mut Log<'_>) -> (Option<Change>, bool) {
         let change = self.keep.change(&ask.request, log);
+        let tries = end == Until::Retry && change.is_ok_and(|done| self.keep.try_now(&ask.request, done, log));
         self.reply(ask, change, log);
-        change.ok()
+        (change.ok(), tries)
     }
 
     /// Answers a request, once the fans were told.
     fn reply(&mut self, ask: &wire::Ask, change: Result<Change, wire::Refusal>, log: &mut Log<'_>) {
+        let late = self.keep.late();
         let change = match change {
             Ok(_) if self.keep.replaced() => Err(wire::Refusal::OthersUnread),
             Ok(Change::HandedBack) if !self.keep.handed_back(log) => Err(wire::Refusal::HandedBackNotSaved),
+            Ok(_) if late => Err(wire::Refusal::NotYet),
             change => change,
         };
         self.windows.show(&self.keep);
@@ -453,7 +458,7 @@ impl<F: Future<Output = &'static str>> Wake<'_, F> {
             match self.next(log).await {
                 Woken::Signal(signal) => return Some(signal),
                 // Followed once it goes on.
-                Woken::Asked(ask) => _ = self.answer(&ask, log),
+                Woken::Asked(ask) => _ = self.answer(&ask, Until::Over, log),
                 _ => {}
             }
         }
@@ -629,10 +634,12 @@ async fn go<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
     let mut wanted = wanted(wake.keep.settings());
     if wanted.is_empty() {
         log.say("no fan is to be held, and no curve is to be followed: the fans stay with the Mac");
-    } else if let Some(left) = wake.keep.left_to_mac() {
-        log.say(format!("the fans were taken too often: they stay with the Mac for {} s", left.as_secs()));
-        wanted.clear();
-    } else if files.crashing(unix_now(), log) {
+    }
+    if let Some(left) = wake.keep.left_to_wait() {
+        wanted.retain(|(fan, _)| !wake.keep.waits(*fan));
+        log.say(format!("fans were taken too often: those that wait are taken in {} s", left.as_secs()));
+    }
+    if !wanted.is_empty() && files.crashing(unix_now(), log) {
         log.say("it ended badly too often lately: no fan is held until it is started anew");
         wanted.clear();
     }
@@ -691,7 +698,7 @@ async fn go<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
     let plan = Plan { wanted, from, until_back: !unread.is_empty() };
     match follow(device, setup, plan, log, files, wake).await {
         // What was stuck is back, or every fan is the Mac's since.
-        None if !wake.keep.wants_any() || files.crashed() || wake.keep.left_to_mac().is_some() => {
+        None if !wake.keep.wants_now() || files.crashed() => {
             drop(leased);
             idle(setup, log, files, wake).await
         }
@@ -767,8 +774,8 @@ async fn idle<F: Future<Output = &'static str>>(
     wake: &mut Wake<'_, F>,
 ) -> End {
     log.say("idle");
-    let left = wake.keep.left_to_mac();
-    let why = left.map(|_| Overruled::TakenTooOften);
+    let left = wake.keep.left_to_wait();
+    let why = left.filter(|_| wake.keep.wants_any()).map(|_| Overruled::TakenTooOften);
     wake.rest(why.or(files.crashed().then_some(Overruled::Crashed)), left);
     let end = if left.is_none() && !files.crashed() { Until::Set } else { Until::Over };
     watch(setup, log, wake, left, end).await.unwrap_or(End::Again)
@@ -861,7 +868,10 @@ impl Session {
     }
 
     /// Has the fans run as they are set now, where that is not what they were told before.
-    fn tell(&mut self, settings: &Settings) {
+    fn tell(&mut self, keep: &mut Keep) {
+        // By the clock of the scheduler.
+        let later = keep.left_to_wait().map(|left| Instant::now() + left);
+        let settings = keep.settings();
         let mut news: Vec<(u8, &FanState)> =
             settings.fans().filter(|(index, fan)| self.told.fan(*index) != **fan).collect();
         // Those to be held first: with one of them, one that is not may only go along.
@@ -873,7 +883,8 @@ impl Session {
             }
             let want = want(fan);
             if want != self::want(&old)
-                && let Some(request) = self.refollow.set(index, want, Instant::now())
+                && let Some(request) =
+                    self.refollow.set(index, want, later.filter(|_| keep.waits(index)), Instant::now())
             {
                 self.send(request);
             }
@@ -883,10 +894,11 @@ impl Session {
 
     /// Has the windows told how the fans are. `snapshot` is the reading that came with the status.
     fn show<F>(&self, status: &ControlStatus, snapshot: Option<&Snapshot>, wake: &mut Wake<'_, F>, files: &Files) {
+        let held = status.fans.iter().any(|(_, state)| state.owned());
         let why = match status.guard {
             Some(Guard::Hot(_)) => Some(Overruled::Hot),
             _ if status.kept_at_max => Some(Overruled::HotAgain),
-            _ if wake.keep.left_to_mac().is_some() => Some(Overruled::TakenTooOften),
+            _ if !held && wake.keep.wants_any() && !wake.keep.wants_now() => Some(Overruled::TakenTooOften),
             _ if files.crashed() => Some(Overruled::Crashed),
             _ if self.refollow.blind() && wake.keep.wants_any() => Some(Overruled::NoTemperature),
             _ => None,
@@ -921,14 +933,20 @@ async fn follow<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
     files: &mut Files,
     wake: &mut Wake<'_, F>,
 ) -> Option<End> {
-    // It only hands back what is stuck, or everything. A request is followed after that.
-    let mut only_back = plan.wanted.is_empty();
+    // It only hands back what is stuck. A request is followed after that.
+    let only_back = plan.wanted.is_empty();
     let mut told = Told::default();
     let (running, messages) = match Running::start(device, setup.interval, setup.pulse.clone()) {
         Ok(started) => started,
         Err(e) => return Some(End::later(Overruled::Trouble, format!("cannot start the device thread: {e}"))),
     };
-    let refollow = Refollow::new(plan.wanted, plan.from);
+    let mut refollow = Refollow::new(plan.wanted, plan.from);
+    if let Some(left) = wake.keep.left_to_wait().filter(|_| !only_back) {
+        let later = Instant::now() + left;
+        for (fan, its) in wake.keep.settings().fans().filter(|(fan, _)| wake.keep.waits(*fan)) {
+            refollow.set(fan, want(its), Some(later), Instant::now());
+        }
+    }
     let mut session = Session { running, messages, refollow, told: wake.keep.settings().clone(), told_at: None };
     // What those not on their curves go by when they go along with another.
     for (fan, its) in wake.keep.settings().fans().filter(|(_, its)| its.setting != Setting::Custom) {
@@ -950,7 +968,7 @@ async fn follow<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
                     return Some(End::Aside);
                 }
                 Woken::Asked(ask) if only_back => {
-                    wake.answer(&ask, log);
+                    wake.answer(&ask, Until::Over, log);
                     continue;
                 }
                 Woken::Asked(ask) => {
@@ -962,24 +980,15 @@ async fn follow<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
                         wire::Request::AllMac => Vec::new(),
                     };
                     let mut lost: Vec<u8> = lost.into_iter().filter(|fan| session.refollow.lost(*fan)).collect();
-                    if lost.is_empty() || !change.is_ok_and(|change| wake.keep.try_now(&ask.request, change)) {
+                    if lost.is_empty() || !change.is_ok_and(|change| wake.keep.try_now(&ask.request, change, log)) {
                         lost.clear();
-                    }
-                    if wake.keep.left_to_mac().is_some() {
-                        log.say("the fans were taken too often: they go back to the Mac for a while");
-                        // Here rather than as the session ends, which would keep the windows waiting.
-                        session.refollow = Refollow::new(Vec::<(u8, Want)>::new(), Instant::now());
-                        session.send(Request::ReleaseAll);
-                        (only_back, tell_at) = (true, None);
-                        wake.reply(&ask, change, log);
-                        continue;
                     }
                     let now = tokio::time::Instant::now();
                     let next = session.told_at.map_or(now, |then| then + DRAG_EVERY);
                     match change {
                         Ok(Change::Speeds) if now < next => tell_at = Some(next),
                         Ok(Change::Speeds | Change::HandedBack | Change::Taken | Change::More) => {
-                            session.tell(wake.keep.settings());
+                            session.tell(&mut wake.keep);
                             (session.told_at, tell_at) = (Some(now), None);
                         }
                         Ok(Change::Nothing) | Err(_) => {}
@@ -995,7 +1004,7 @@ async fn follow<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
                 Woken::Alone | Woken::Set | Woken::Reread => continue,
             },
             () = at(tell_at) => {
-                session.tell(wake.keep.settings());
+                session.tell(&mut wake.keep);
                 (session.told_at, tell_at) = (tell_at, None);
                 continue;
             }
@@ -1013,7 +1022,11 @@ async fn follow<S: SmcIo + Send + 'static, F: Future<Output = &'static str>>(
                     files.status("running", Some(&told), log);
                 }
                 let held = status.unlock_not_back || status.fans.iter().any(|(_, state)| state.owned());
-                let over = if plan.until_back { !told.stuck } else { !held && !session.refollow.any(&status) };
+                let over = if plan.until_back {
+                    !told.stuck
+                } else {
+                    !held && !session.refollow.any(&status, |fan| wake.keep.waits(fan))
+                };
                 if over {
                     files.idle(log);
                     return if session.end(files, log) { None } else { Some(End::Over { back: false }) };
@@ -1160,8 +1173,8 @@ struct Files {
     at_max_file: PathBuf,
     /// A fan held at a speed is to stay at its maximum, or was to when that was last known.
     at_max: bool,
-    /// Whether the file says so too.
-    at_max_noted: bool,
+    /// When to have the file say so too, when it does not.
+    at_max_note: Option<tokio::time::Instant>,
     /// It wrote its status.
     said: bool,
     /// It counted its start, and whether there were too many.
@@ -1174,7 +1187,7 @@ impl Files {
         Files {
             at_max: at_max_file.exists(),
             at_max_file,
-            at_max_noted: true,
+            at_max_note: None,
             status: dir.join(STATUS),
             starts: dir.join("starts"),
             hangs: dir.join("hangs"),
@@ -1217,15 +1230,16 @@ impl Files {
     /// next daemon: else a speed that is too low for what the Mac does is held anew each time. The
     /// status only tells while such a fan is held. Until then it is as it was.
     fn keep_at_max(&mut self, status: &ControlStatus, log: &mut Log<'_>) {
+        let now = tokio::time::Instant::now();
         if !status.fixed.is_empty() && status.kept_at_max != self.at_max {
-            (self.at_max, self.at_max_noted) = (status.kept_at_max, false);
+            (self.at_max, self.at_max_note) = (status.kept_at_max, Some(now));
             log.say(if self.at_max {
                 "it got too hot again and again: a fan held at a speed stays at its maximum until it was cool"
             } else {
                 "it was cool for long: the fans go back to their speeds"
             });
         }
-        if self.at_max_noted {
+        if self.at_max_note.is_none_or(|at| now < at) {
             return;
         }
         let noted = if self.at_max {
@@ -1234,7 +1248,7 @@ impl Files {
             fs::remove_file(&self.at_max_file)
                 .or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
         };
-        self.at_max_noted = noted.is_ok();
+        self.at_max_note = noted.is_err().then_some(now + NOTE_AGAIN);
         if let Err(e) = noted {
             log.say(format!("cannot note that in {}: {e}", self.at_max_file.display()));
         }

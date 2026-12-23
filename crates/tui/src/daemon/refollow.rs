@@ -79,8 +79,9 @@ impl Refollow {
     ///
     /// One that was the Mac's is taken at once, unless no temperature reads. One that is to be held
     /// already but is not, since that failed, is asked for when it was due anyway: a change of its
-    /// speed or its curve is no reason to take it sooner.
-    pub fn set(&mut self, index: u8, want: Option<Want>, now: Instant) -> Option<Request> {
+    /// speed or its curve is no reason to take it sooner. `later`: one that was the Mac's is taken only
+    /// then.
+    pub fn set(&mut self, index: u8, want: Option<Want>, later: Option<Instant>, now: Instant) -> Option<Request> {
         let Some(want) = want else {
             self.fans.retain(|fan| fan.index != index);
             return Some(Request::Release { fan: index });
@@ -90,8 +91,8 @@ impl Refollow {
             // Just asked for, it may be held by now.
             return (fan.held || (fan.just_asked(now) && !fan.failed)).then(|| fan.request());
         }
-        self.fans.push(Fan::new(index, want, now));
-        self.fans.last_mut().filter(|_| !self.was_blind).map(|fan| fan.ask(now))
+        self.fans.push(Fan::new(index, want, later.unwrap_or(now)));
+        self.fans.last_mut().filter(|_| !self.was_blind && later.is_none()).map(|fan| fan.ask(now))
     }
 
     /// Whether a fan that is to be held failed, and waits.
@@ -119,9 +120,9 @@ impl Refollow {
         self.was_blind
     }
 
-    /// Whether there is a fan to be held that can be.
-    pub fn any(&self, status: &ControlStatus) -> bool {
-        self.fans.iter().any(|fan| status.fan(fan.index).is_some())
+    /// Whether there is a fan to be held that can be, but for those that wait.
+    pub fn any(&self, status: &ControlStatus, waits: impl Fn(u8) -> bool) -> bool {
+        self.fans.iter().any(|fan| status.fan(fan.index).is_some() && !waits(fan.index))
     }
 
     /// What to ask for now, going by a reading and the state of control with it.

@@ -1785,12 +1785,12 @@ fn fans_taken_too_often_are_the_macs_for_a_while_and_then_run_as_they_are_set() 
             }
             let before = takes();
             let began = tokio::time::Instant::now();
-            remote.asks(set(0, fixed(2500.0))).await.unwrap();
+            assert_eq!(remote.asks(set(0, fixed(2500.0))).await, Err(wire::Refusal::NotYet));
             remote.says("taken too often", 1).await;
             // Asked for on and on, it stays so, and what is set is kept.
             for rpm in [2600.0, 2700.0] {
                 remote.asks(set(0, Setting::Mac)).await.unwrap();
-                remote.asks(set(0, fixed(rpm))).await.unwrap();
+                assert_eq!(remote.asks(set(0, fixed(rpm))).await, Err(wire::Refusal::NotYet));
             }
             assert_eq!((takes(), modes(&smc)), (before, BACK));
             // From here on the clock skips.
@@ -1803,7 +1803,7 @@ fn fans_taken_too_often_are_the_macs_for_a_while_and_then_run_as_they_are_set() 
 }
 
 #[test]
-fn a_fan_held_while_another_is_taken_too_often_goes_back_too() {
+fn a_fan_that_is_held_stays_so_when_another_was_taken_too_often_and_only_that_waits() {
     let s = Scratch::following(&[1]);
     let smc = Arc::new(FakeSmc::m3_pro());
     let (code, log) = s.scripted(
@@ -1811,17 +1811,88 @@ fn a_fan_held_while_another_is_taken_too_often_goes_back_too() {
         false,
         || Ok(smc.clone()),
         async |remote| {
+            let window = Window::open(&s);
             remote.says("fan 1: following", 1).await;
-            for _ in 0..=keep::MAX_TAKES {
+            for _ in 0..keep::MAX_TAKES {
                 remote.asks(set(0, fixed(2500.0))).await.unwrap();
                 remote.asks(set(0, Setting::Mac)).await.unwrap();
             }
+            let takes = || smc.writes().iter().filter(|(key, value)| key.ends_with("Md") && value == &[1]).count();
+            let before = takes();
+            for _ in 0..3 {
+                assert_eq!(remote.asks(set(0, fixed(2500.0))).await, Err(wire::Refusal::NotYet));
+            }
+            let waits = |state: &wire::State| {
+                let [first, second] = &state.fans[..] else { return false };
+                first.now == wire::Now::TakenTooOften && second.now == wire::Now::Held && state.overruled.is_none()
+            };
+            remote.until("why", || window.sees(waits)).await;
+            let again = window.state().unwrap().fans[0].again.unwrap();
+            assert!(again.abs_diff(unix_now() + 600) <= 10, "{again}");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!((takes(), modes(&smc)), (before, [Some(0), Some(1), Some(0)]));
+            // Handed back, it waits as well: none goes back and forth.
+            remote.asks(set(1, Setting::Mac)).await.unwrap();
+            assert_eq!(remote.asks(set(1, Setting::Custom)).await, Err(wire::Refusal::NotYet));
             remote.says("\nidle\n", 1).await;
-            assert_eq!(modes(&smc), BACK);
-            assert_eq!(s.written().fan(1).setting, Setting::Custom);
+            remote.until("none", || window.sees(overruled(Overruled::TakenTooOften))).await;
+            assert_eq!((takes(), modes(&smc)), (before, BACK));
         },
     );
     assert_eq!(code, 0, "{log}");
+}
+
+#[test]
+fn a_fan_that_fails_again_and_again_costs_the_other_nothing() {
+    let s = Scratch::following(&[0]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    smc.refuse("F1Md", 0x86);
+    let (code, log) = s.scripted(
+        setup(&s.0),
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            remote.says("fan 0: following", 1).await;
+            remote.asks(set(1, fixed(2500.0))).await.unwrap();
+            let mut answers = Vec::new();
+            for _ in 0..9 {
+                // It failed again by then.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                answers.push(remote.asks(set(1, fixed(2500.0))).await);
+            }
+            assert_eq!(answers.iter().filter(|answer| answer.is_ok()).count(), keep::MAX_TAKES - 1, "{answers:?}");
+            assert_eq!(answers.last(), Some(&Err(wire::Refusal::NotYet)));
+            assert_eq!(modes(&smc), [Some(1), Some(0), Some(0)]);
+            assert!(!remote.said.borrow().contains("fan 0: with the Mac\nfan 0"));
+        },
+    );
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
+}
+
+#[test]
+fn when_who_may_is_never_found_out_root_still_can() {
+    let s = Scratch::following(&[0]);
+    let smc = Arc::new(FakeSmc::m3_pro());
+    let gate = Arc::new(Gate::default());
+    gate.set(true);
+    let shut = gate.clone();
+    let user = move || {
+        shut.pass();
+        None
+    };
+    let setup = Setup { user: Arc::new(user), ..setup(&s.0) };
+    let (code, log) = s.scripted(
+        setup,
+        false,
+        || Ok(smc.clone()),
+        async |remote| {
+            remote.says("fan 0: following", 1).await;
+            remote.asks(set(0, fixed(2500.0))).await.unwrap();
+            remote.until("held", || held_at(&smc, 2500.0)).await;
+        },
+    );
+    gate.set(false);
+    assert_eq!((code, modes(&smc)), (0, BACK), "{log}");
 }
 
 #[test]
@@ -2022,7 +2093,7 @@ fn a_request_while_it_waits_to_try_again_has_it_try_once_at_once_but_only_so_oft
         }
         // Neither a drag nor what holds no fan is a reason to; nor anything, after too many.
         for request in [set(0, fixed(2600.0)), set(1, Setting::Mac), set(0, fixed(2600.0)), set(1, Setting::Custom)] {
-            remote.asks(request).await.unwrap();
+            let _ = remote.asks(request).await;
             settle().await;
         }
         assert_eq!(opens.get(), 1 + keep::MAX_TAKES);
@@ -2254,7 +2325,7 @@ fn windows_see_why_a_fan_is_not_held_and_when_it_is_tried_again() {
             // Taken too often: until when.
             for _ in 0..keep::MAX_TAKES {
                 remote.asks(set(0, Setting::Mac)).await.unwrap();
-                remote.asks(set(0, fixed(2500.0))).await.unwrap();
+                let _ = remote.asks(set(0, fixed(2500.0))).await;
             }
             let there =
                 |state: &wire::State| state.overruled == Some(Overruled::TakenTooOften) && state.until.is_some();
@@ -2452,6 +2523,9 @@ fn that_a_fan_stays_at_its_maximum_is_noted_again_when_it_could_not_be() {
     files.keep_at_max(&ControlStatus { kept_at_max: true, fixed: vec![(0, 1400.0)], ..Default::default() }, &mut log);
     assert!(files.at_max && !run.join("at-max").is_file());
     fs::remove_dir_all(run.join("at-max")).unwrap();
+    files.keep_at_max(&ControlStatus::default(), &mut log);
+    assert!(!run.join("at-max").exists(), "not at every reading");
+    files.at_max_note = Some(tokio::time::Instant::now());
     files.keep_at_max(&ControlStatus::default(), &mut log);
     assert!(run.join("at-max").is_file());
 }

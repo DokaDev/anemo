@@ -33,6 +33,8 @@ use super::{Log, at, keep::Keep, unix_now};
 use crate::lease;
 use crate::settings::Setting;
 
+/// How long the first answer to who may control the fans is waited for before the socket opens.
+const USER_WITHIN: Duration = Duration::from_secs(10);
 const LOCK: &str = "daemon.lock";
 /// `O_NOFOLLOW` on macOS: opening a symbolic link fails.
 const O_NOFOLLOW: i32 = 0x100;
@@ -120,7 +122,7 @@ struct Seen {
 
 impl Windows {
     /// With the daemon's lock, when it could be taken. The socket opens once it is known who may
-    /// control the fans, or that this is not known yet.
+    /// control the fans, or that this is not known yet, or neither in time.
     pub fn new(dir: &Path, owner: u32, lock: Option<File>, user: User, every: Duration) -> Windows {
         let (tell, users) = mpsc::channel(1);
         let asking = move || {
@@ -144,7 +146,7 @@ impl Windows {
             open: None,
             users,
             user: None,
-            open_at: (!asked).then(Instant::now),
+            open_at: Some(Instant::now() + if asked { USER_WITHIN } else { Duration::ZERO }),
             pause: AGAIN_FIRST,
             seen: Seen::default(),
         }
@@ -253,7 +255,11 @@ impl Windows {
         let fan = |index| {
             let its = settings.fan(index);
             let (now, along) = self.seen.fans.get(&index).copied().unwrap_or((Now::Mac, None));
+            // Along with another, one that waits is held all the same.
+            let waits = keep.waits(index) && matches!(now, Now::Mac | Now::AtMinimum);
+            let now = if waits { Now::TakenTooOften } else { now };
             let again = self.seen.again.get(&index).map(|(_, at)| *at).filter(|_| its.setting != Setting::Mac);
+            let again = if waits { Some(keep.waiting_until()) } else { again };
             Fan { index, setting: Some(its.setting), curve: its.curve, since: its.since, now, along, again }
         };
         State {
