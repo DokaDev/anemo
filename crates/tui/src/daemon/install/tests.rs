@@ -865,7 +865,7 @@ fn an_install_that_fails_before_the_new_one_is_in_place_leaves_nobody_from_befor
 #[test]
 fn an_install_over_0_4_cut_short_anywhere_can_be_done_again_or_undone() {
     // What is new, in the order it is done, on top of the step before.
-    let steps = ["", "user.partial", "user", "anemo", "settings.partial", "settings"];
+    let steps = ["", "user.partial", "user", "no version", "anemo", "version", "settings.partial", "settings"];
     for cut in 0..steps.len() {
         for uninstalls in [false, true] {
             let mac = with_0_4(&[0]);
@@ -875,7 +875,9 @@ fn an_install_over_0_4_cut_short_anywhere_can_be_done_again_or_undone() {
                 match *step {
                     "user.partial" => fs::write(folder.join("user.toml.4242.partial"), "50").unwrap(),
                     "user" => fs::write(mac.places.user_file(), format!("501 {}", id(1))).unwrap(),
+                    "no version" => fs::remove_file(mac.places.version()).unwrap(),
                     "anemo" => fs::write(&mac.places.anemo, anemo("0.5.0")).unwrap(),
+                    "version" => fs::write(mac.places.version(), "0.5.0").unwrap(),
                     "settings.partial" => fs::write(folder.join("settings.toml.4242.partial"), "revi").unwrap(),
                     _ => {
                         let settings = Settings::default().with_curves(&curves(&[0]), 7);
@@ -908,7 +910,8 @@ fn uninstall_takes_the_settings_the_user_and_the_socket_and_leaves_what_only_loo
     anemo_core::system::set_flags(&socket, 2).unwrap();
     assert!(fs::remove_file(&socket).is_err());
     let folder = mac.places.folder().to_owned();
-    for ours in ["settings.toml.77.partial", "settings.toml.unreadable"] {
+    for ours in ["settings.toml.77.partial", "curves.toml.77.partial", "settings.toml.unreadable", "settings.toml.old"]
+    {
         fs::write(folder.join(ours), "").unwrap();
     }
     // A lock stays: another daemon would lock a new one while the first still runs.
@@ -978,4 +981,127 @@ fn an_account_has_an_id_of_its_own_and_a_number_without_one_has_none() {
     }
     let me = Mac::new().places.owner;
     assert!(me == 0 || Launchctl.account(me).is_some(), "whoever runs the tests has one");
+}
+
+/// Fan 0 held low, and nothing else.
+fn held_low() -> Settings {
+    let rpm = crate::settings::Rpm::new(1350.0).unwrap();
+    Settings::default().with_fan(0, Setting::Fixed(rpm), None, 7).unwrap()
+}
+
+#[test]
+fn settings_from_before_a_daemon_that_did_not_follow_them_do_not_come_back() {
+    // What was there last: 0.4, no daemon as after an uninstall of 0.4, or nobody knows.
+    for last in ["0.4.1", "removed", "unknown"] {
+        for readable in [true, false] {
+            let mac = with_0_4(&[0]);
+            mac.places.settings.write(&held_low()).unwrap();
+            if !readable {
+                fs::write(mac.places.settings.path(), "broken [").unwrap();
+            }
+            let text = fs::read_to_string(mac.places.settings.path()).unwrap();
+            match last {
+                "removed" => {
+                    mac.stop().unwrap();
+                    for file in [&mac.places.anemo, &mac.places.version(), &mac.places.curves.file()] {
+                        fs::remove_file(file).unwrap();
+                    }
+                }
+                "unknown" => fs::remove_file(mac.places.version()).unwrap(),
+                _ => {}
+            }
+            let said = mac.install("0.5.0").unwrap();
+            assert!(said.contains("the settings from before are not used") && !said.contains("holding"), "{said}");
+            // The curves 0.4 followed, or the user's when they are gone.
+            let follows =
+                if last == "removed" { [Setting::Mac, Setting::Custom] } else { [Setting::Custom, Setting::Mac] };
+            assert_eq!(modes(&mac), follows, "{last}");
+            assert_eq!(fs::read_to_string(mac.places.old_settings()).unwrap(), text);
+            // From then on they are the daemon's own.
+            mac.places.settings.write(&held_low()).unwrap();
+            assert!(mac.install("0.5.1").unwrap().contains("holding fan 0 at 1350 rpm"));
+            assert_eq!(mac.places.settings.read(), Ok(Some(held_low())));
+        }
+    }
+}
+
+#[test]
+fn an_install_over_0_4_that_fails_does_not_leave_the_settings_from_before_to_the_next() {
+    let mac = with_0_4(&[0]);
+    mac.places.settings.write(&held_low()).unwrap();
+    mac.does_not_start.set(true);
+    mac.install("0.5.0").unwrap_err();
+    assert_eq!(modes(&mac), [Setting::Custom, Setting::Mac]);
+    // Nor when the new one could not even take the place of the old one.
+    let mac = with_0_4(&[0]);
+    mac.places.settings.write(&held_low()).unwrap();
+    fs::remove_file(&mac.places.anemo).unwrap();
+    fs::create_dir_all(mac.places.anemo.join("in the way")).unwrap();
+    mac.install("0.5.0").unwrap_err();
+    assert!(!mac.places.settings.path().exists() && mac.places.old_settings().exists());
+}
+
+#[test]
+fn who_may_control_the_fans_is_said_also_when_the_daemon_does_not_start() {
+    let mac = Mac::new();
+    mac.user.set(Some(501));
+    mac.install("0.5.0").unwrap();
+    // Nor does it matter that macOS cannot tell any more who the one before was.
+    mac.accounts.borrow_mut().remove(&501);
+    mac.user.set(Some(502));
+    mac.does_not_start.set(true);
+    let source = mac.root.join("brew/anemo");
+    let mut said = Vec::new();
+    let done = install(&mac.places, &mac, (&source, "0.5.0"), &curves(&[]), || mac.back(), &mut |line| said.push(line));
+    assert!(done.unwrap_err().contains("bootstrap: no"));
+    let words = "you, user 502, may control the fans through it without a password; user 501 no longer may";
+    assert_eq!(said.iter().filter(|line| *line == words).count(), 1, "{said:?}");
+    assert_eq!(mac.places.user(&mac), Some(502));
+}
+
+#[test]
+fn fans_there_cannot_be_are_left_out_of_the_users_curves() {
+    let mac = Mac::new();
+    // Each as long as a curve can be.
+    let points: Vec<[f64; 2]> = (1..=8).map(|n| [30.0 + f64::from(n) / 0.3, f64::from(n) / 9.0]).collect();
+    let curve = crate::settings::from_pairs(&points).unwrap();
+    let fan = |i: u8| (i, FanCurve { follow: i != 0, curve: curve.clone() });
+    let all = Curves { fans: (0..=u8::MAX).map(fan).collect() };
+    assert!(mac.places.curves.write(&all).is_err(), "too many to write");
+    let said = mac.install_with("0.5.0", &all).unwrap();
+    assert!(said.contains("follows your curves: fan 1, 2, 3, 4, 5, 6, 7, 8, 9\n"), "{said}");
+    assert_eq!(mac.places.curves.read().unwrap().unwrap().fans.len(), usize::from(MAX_FANS));
+}
+
+#[test]
+fn everybody_can_read_what_it_writes_whatever_the_umask_is() {
+    // The umask is the whole process's: so this runs itself again in one of its own.
+    const AGAIN: &str = "ANEMO_TEST_UMASK";
+    if std::env::var_os(AGAIN).is_none() {
+        let name = thread::current().name().unwrap().to_owned();
+        let out = Command::new("/bin/sh")
+            .args(["-c", "umask 077; exec \"$0\" --exact \"$1\""])
+            .arg(std::env::current_exe().unwrap())
+            .arg(name)
+            .env(AGAIN, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+        return;
+    }
+    let mac = Mac::new();
+    let mode = |path: &Path| fs::symlink_metadata(path).unwrap().mode() & 0o777;
+    fs::write(mac.root.join("probe"), "").unwrap();
+    assert_eq!(mode(&mac.root.join("probe")), 0o600, "the umask is a strict one");
+    mac.user.set(Some(501));
+    mac.install("0.5.0").unwrap();
+    let files = [mac.places.user_file(), mac.places.settings.path(), mac.places.curves.file(), mac.places.version()];
+    let modes = || (mode(mac.places.folder()), files.each_ref().map(|file| mode(file)));
+    assert_eq!(modes(), (0o755, [0o644; 4]));
+    // Those of an install that left them closed as well.
+    fs::set_permissions(mac.places.folder(), Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(mac.places.settings.path(), Permissions::from_mode(0o600)).unwrap();
+    mac.install("0.5.0").unwrap();
+    assert_eq!(modes(), (0o755, [0o644; 4]));
 }
