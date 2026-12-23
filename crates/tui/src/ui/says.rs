@@ -18,11 +18,6 @@ fn note(app: &App, long: String, short: Vec<String>) -> Said {
     Said { long, short, wrong: None, style: app.theme.manual() }
 }
 
-/// Whether the install helps against this.
-pub(super) fn installs(why: ReadOnly) -> bool {
-    matches!(why, ReadOnly::NoDaemon | ReadOnly::DaemonDown | ReadOnly::OtherProtocol)
-}
-
 /// The offer to install the daemon, with the key that takes it. Any other key is a no.
 pub(super) fn offered(app: &App) -> Option<Said> {
     let (what, again) = match app.read_only().filter(|_| app.offer)? {

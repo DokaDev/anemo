@@ -8,7 +8,7 @@ use ratatui::widgets::{Clear, Paragraph, Wrap};
 use anemo_core::control::GUARD_CELSIUS;
 use anemo_core::sample::STALE_AFTER;
 
-use super::{panel, says};
+use super::panel;
 use crate::app::{App, WINDOWS};
 use crate::daemon::install::INSTALL;
 use crate::format;
@@ -51,7 +51,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) -> Rect {
     } else {
         lines.push(Line::styled(if app.daemon { DAEMON_NOTE } else { RESTORE_NOTE }, theme.dim()));
     }
-    if state.is_none() && app.remote.is_some() && app.can_install && app.read_only().is_some_and(says::installs) {
+    if app.would_offer() {
         lines.push(Line::styled(INSTALL_NOTE, theme.dim()));
     }
     if let Some(version) = app.remote.as_ref().and_then(|remote| remote.other_version()) {
