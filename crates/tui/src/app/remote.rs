@@ -123,6 +123,12 @@ impl Remote {
         self.state().filter(|state| state.overruled != Some(Overruled::Aside))
     }
 
+    /// No daemon answers, and not for long: one that was killed is being started anew, say. It has
+    /// yet to say that it is one, so nothing is to be made of an anemo that runs.
+    pub fn none_for_a_moment(&self) -> bool {
+        self.none_since.is_some() && !self.none
+    }
+
     /// The daemon's version, when it is another than this one's.
     pub fn other_version(&self) -> Option<&str> {
         match &self.link {

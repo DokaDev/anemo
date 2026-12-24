@@ -9,6 +9,7 @@ use ratatui::style::Color;
 use super::super::tests::{app_from, assert_hides, assert_shows, draw, draw_buffer, press};
 use super::*;
 use crate::app::Page;
+use crate::app::remote::NONE_AFTER;
 use crate::daemon::remote::client::{Apart, News};
 use crate::daemon::remote::wire::{Fan, Hello, State};
 use crate::icons::Icons;
@@ -362,6 +363,28 @@ fn a_window_without_control_says_why_and_names_no_key_for_a_fan() {
     assert_eq!(last(&draw(&lost, 40, 7)), "view only: no answer from the daemon");
     assert_shows(&draw(&lost, 80, 24), &["no answer from the anemo daemon yet", "still held"]);
     assert_hides(&draw(&lost, 80, 24), &["elsewhere"]);
+}
+
+#[test]
+fn a_daemon_that_is_started_anew_is_not_taken_for_another_anemo() {
+    for why in [ReadOnly::Connecting, ReadOnly::View] {
+        let smc = mac(60.0);
+        smc.set_u8("F0Md", 1);
+        let mut app = apart(smc, why);
+        hears(&mut app, both_fixed());
+        let now = Instant::now();
+        app.on_news(News::Apart(Apart::Lost), now);
+        app.notice = None;
+        // It runs already, and has not said what it is.
+        app.other_anemo = Some(Other::Anemo);
+        app.watch_remote(now + NONE_AFTER - Duration::from_millis(1), || true);
+        for (cols, rows) in sizes().chain([(140, 40)]) {
+            assert_hides(&draw(&app, cols, rows), &["another anemo", "by another app"]);
+        }
+        // It has had its time: whoever runs is no daemon.
+        app.watch_remote(now + NONE_AFTER, || true);
+        assert_shows(&draw(&app, 140, 40), &["another anemo runs and may hold it"]);
+    }
 }
 
 #[test]

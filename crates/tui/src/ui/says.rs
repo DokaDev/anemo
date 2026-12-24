@@ -206,9 +206,9 @@ pub(super) fn is_looking(app: &App) -> bool {
 
 /// A fan reads held, and by whom is not known, for the daemon that would tell does not answer.
 pub(super) fn whose_is_unknown(app: &App) -> bool {
-    app.remote.is_some()
-        && matches!(app.read_only(), Some(ReadOnly::Connecting | ReadOnly::DaemonDown | ReadOnly::LeftHeld))
-        && !matches!(app.other_anemo, Some(Other::Anemo))
+    let Some(remote) = &app.remote else { return false };
+    matches!(app.read_only(), Some(ReadOnly::Connecting | ReadOnly::DaemonDown | ReadOnly::LeftHeld))
+        && (remote.none_for_a_moment() || !matches!(app.other_anemo, Some(Other::Anemo)))
 }
 
 /// Whether the notice says why a key does nothing in this window, which only looks.
