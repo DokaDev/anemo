@@ -29,6 +29,7 @@ use anemo_core::smc::{SmcError, SmcIo};
 
 use super::aside::{self, Asked};
 use super::{CRASHED, Status, logfile, remote};
+use crate::app::remote::ago;
 use crate::config::{self, Curves};
 use crate::format;
 use crate::lease::{self, Lease, Refused};
@@ -755,7 +756,7 @@ fn fans(settings: &Settings, told: Option<&Status>, log: &Path) -> Vec<String> {
         let set = match state.setting {
             Setting::Mac => "Mac".into(),
             Setting::Fixed(rpm) => {
-                let since = state.since.map(|then| format!(", since {}", super::utc(then))).unwrap_or_default();
+                let since = state.since.map(|then| format!(" for {}", ago(then))).unwrap_or_default();
                 format!("Fixed at {} rpm{since}", format::rpm(rpm.get()))
             }
             Setting::Custom => "its own curve".into(),

@@ -1122,7 +1122,9 @@ fn status_says_how_each_fan_is_set_and_what_became_of_it_and_who_may_control() {
         status(&mac.places, &mac, "0.5.0", Some(told)).0
     };
     let has = |words: &[String], line: &str| assert!(words.iter().any(|w| w == line), "{line}: {words:?}");
-    let fixed = "fan 0: set to Fixed at 1,350 rpm, since 1970-01-02T00:00:00Z";
+    // How long that is, not a time of some other zone than the reader's.
+    let fixed = format!("fan 0: set to Fixed at 1,350 rpm for {}", crate::app::remote::ago(86_400));
+    assert!(fixed.ends_with(" days"), "{fixed}");
     let words = status(
         "running",
         &[("0", "held at its speed: 1350 rpm, set 1970-01-02T00:00:00Z"), ("1", "with the Mac: it needs root")],
