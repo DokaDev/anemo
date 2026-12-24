@@ -244,30 +244,30 @@ If anemo is gone already, the daemon's copy takes itself away:
 
 ## What has been tried on a real Mac
 
-**0.5.0: not tried on a real Mac yet.** <!-- TRIAL OF 0.5.0: put its results here, in place of this paragraph. -->
-What is new in it has been run against a simulated Mac only: control without a password from several windows,
-Fixed kept with no window open and after a restart, and the update from 0.4.
+anemo is developed against one Mac, a 16-inch M3 Pro MacBook Pro, on macOS 27.2 and 27.3.
 
-What follows was seen with 0.4 and before. anemo is developed against one Mac, a 16-inch M3 Pro MacBook
-Pro, on macOS 27.2 and 27.3. Seen there: a resting fan taken and handed back; on a warm Mac a fan taken at once while the other
-stayed the Mac's, and one held at a fixed speed for a long while without macOS taking it away; a
-second anemo only reading; the next anemo handing back after `kill -9`; the daemon installed,
-going on with a curve once anemo quit, and back by itself after a restart; and the daemon killed
-with `kill -9`, started again by launchd, which handed the fans back and then followed the curve
-again.
+**With 0.5.0**, seen there: the daemon installed from the screen, with the curves followed before; a wrong
+password and Ctrl-C at its prompt; two windows that show each other's changes; Fixed held on with every window
+closed; `--view` changing nothing, and another user of the Mac getting nothing from the daemon. The daemon killed
+with `kill -9`: launchd had the next one there within a second, which handed the fans back and held them at their
+speeds again some twenty seconds later. `anemo --restore` with a daemon that hung: a little over a minute, and both
+fans were the Mac's. An install over a running daemon, with a window open. And the guard with nobody there, in
+everyday use with both fans Fixed at their minimum: to the maximum and slowly back, and to stay there at the third
+time within half an hour.
 
-Sleep and wake were seen with the daemon: as the Mac went to sleep, macOS took the fans back and
-rested them, and the daemon noticed and asked for the held fan again, with the other along. macOS
-has the fans during sleep. The daemon and an open anemo ask for a lost fan again about half a
-minute after the Mac wakes for you, so the curve is usually back within a minute. That timing has
-been tested with a simulated Mac only, and falling asleep while the fans are held on a cool Mac has
-not been seen on a real one.
+**Not tried with 0.5.0** on a real Mac: falling asleep while the fans are held on a cool Mac, a restart with a
+Fixed speed to go on with, the update from a daemon of 0.4, a second person's account, and `anemo daemon uninstall`.
+These have been run against a simulated Mac or in tests only.
 
-Uninstalling the daemon was seen too, while it held both fans: they went back to macOS, and its
-service and files were gone.
+**With 0.4 and before**, seen there: a resting fan taken and handed back; on a warm Mac a fan taken at once while
+the other stayed the Mac's, and one held at a fixed speed for a long while without macOS taking it away; the daemon
+going on with a curve by itself after a restart; and uninstalling it while it held both fans, which went back to
+macOS. As the Mac went to sleep, macOS took the fans back and rested them, and the daemon asked for the held fan
+again, with the other along. It asks about half a minute after the Mac wakes for you, so a fan is usually held again
+within a minute; that timing has been tested with a simulated Mac only.
 
-Not seen there: any other model; macOS resting its fans because the Mac cooled down while one is
-held, which anemo answers in the same way. Those are tried against a simulated SMC only.
+Never seen: any other model, and macOS resting its fans because the Mac cooled down while one is held, which anemo
+answers in the same way.
 
 ## Layout
 
