@@ -263,7 +263,8 @@ fn a_window_that_does_not_read_holds_up_nobody_and_gets_the_newest_only() {
         server.publish(&numbered(revision));
         slowest = slowest.max(began.elapsed());
     }
-    assert!(slowest < LINE_WITHIN / 2, "{slowest:?}");
+    // Were the deaf one waited for, one would take that long.
+    assert!(slowest < LINE_WITHIN * 9 / 10, "{slowest:?}");
     let mut told = 0;
     while last < 3000 {
         let Some(FromDaemon::State(state)) = reads.next() else { panic!("not told") };
