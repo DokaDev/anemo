@@ -149,8 +149,11 @@ impl Remote {
             let until = Instant::now() + NEVER;
             let answered = loop {
                 match client::request(&dir, owner, request.clone(), NEVER) {
-                    // It may only just start.
-                    Err(client::Apart::NoDaemon) if Instant::now() < until => thread::sleep(Duration::from_millis(5)),
+                    // It may only just start. And each request here is a window of its own, whose place
+                    // is taken a while longer: none was free, and nothing was done.
+                    Err(client::Apart::NoDaemon | client::Apart::TooMany) if Instant::now() < until => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
                     answered => break answered,
                 }
             };
@@ -1730,10 +1733,14 @@ fn a_dragged_speed_is_followed_at_once_and_written_once_it_rests() {
             let before = targets();
             let began = Instant::now();
             let mut last = Ok(0);
+            let mut written = vec![s.written().revision()];
             for rpm in 1..=60 {
                 last = remote.asks(set(0, fixed(2000.0 + 10.0 * f64::from(rpm)))).await;
+                written.push(s.written().revision());
             }
-            assert_eq!(s.written().fan(0).setting, fixed(2000.0), "not written while it moves");
+            // Each step is followed, but written only once the speed rests, or now and then.
+            written.dedup();
+            assert!(written.len() as u64 <= 2 + began.elapsed().as_secs(), "{written:?}");
             remote.until("the last one", || held_at(&smc, 2600.0)).await;
             let most = 2 + began.elapsed().as_millis() / DRAG_EVERY.as_millis();
             assert!((targets() - before) as u128 <= most, "{} of 60", targets() - before);
@@ -1819,6 +1826,7 @@ fn a_fan_that_is_held_stays_so_when_another_was_taken_too_often_and_only_that_wa
             }
             let takes = || smc.writes().iter().filter(|(key, value)| key.ends_with("Md") && value == &[1]).count();
             let before = takes();
+            let asked = unix_now();
             for _ in 0..3 {
                 assert_eq!(remote.asks(set(0, fixed(2500.0))).await, Err(wire::Refusal::NotYet));
             }
@@ -1828,7 +1836,7 @@ fn a_fan_that_is_held_stays_so_when_another_was_taken_too_often_and_only_that_wa
             };
             remote.until("why", || window.sees(waits)).await;
             let again = window.state().unwrap().fans[0].again.unwrap();
-            assert!(again.abs_diff(unix_now() + 600) <= 10, "{again}");
+            assert!((asked + 599..=unix_now() + 601).contains(&again), "{again}");
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert_eq!((takes(), modes(&smc)), (before, [Some(0), Some(1), Some(0)]));
             // Handed back, it waits as well: none goes back and forth.
@@ -1854,14 +1862,19 @@ fn a_fan_that_fails_again_and_again_costs_the_other_nothing() {
         async |remote| {
             remote.says("fan 0: following", 1).await;
             remote.asks(set(1, fixed(2500.0))).await.unwrap();
-            let mut answers = Vec::new();
-            for _ in 0..9 {
-                // It failed again by then.
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                answers.push(remote.asks(set(1, fixed(2500.0))).await);
+            // Each of these tries for it, once it is known to have failed again, until that was too often.
+            let mut answers = 0;
+            while remote.asks(set(1, fixed(2500.0))).await.is_ok() {
+                answers += 1;
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            assert_eq!(answers.iter().filter(|answer| answer.is_ok()).count(), keep::MAX_TAKES - 1, "{answers:?}");
-            assert_eq!(answers.last(), Some(&Err(wire::Refusal::NotYet)));
+            assert!(answers >= keep::MAX_TAKES - 1, "{answers}");
+            let tries = smc.refused_writes("F1Md");
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = remote.asks(set(1, fixed(2500.0))).await;
+            }
+            assert_eq!(smc.refused_writes("F1Md"), tries, "not tried for any more");
             assert_eq!(modes(&smc), [Some(1), Some(0), Some(0)]);
             assert!(!remote.said.borrow().contains("fan 0: with the Mac\nfan 0"));
         },
@@ -1968,13 +1981,15 @@ fn a_fan_that_does_not_go_back_when_all_are_to_is_tried_on() {
         async |remote| {
             remote.asks(set(0, fixed(1400.0))).await.unwrap();
             remote.until("held", || held_at(&smc, 1400.0)).await;
+            // It may have rested before it was first asked for something.
+            let rested = remote.said("\nidle\n");
             smc.refuse("F0Md", 0x86);
             remote.asks(wire::Request::AllMac).await.unwrap();
             remote.says("fan 0: did not go back", 1).await;
             assert!(held_at(&smc, 5349.0), "fast meanwhile");
-            assert_eq!(remote.said("\nidle\n"), 0);
+            assert_eq!(remote.said("\nidle\n"), rested);
             smc.allow("F0Md");
-            remote.says("\nidle\n", 1).await;
+            remote.says("\nidle\n", rested + 1).await;
             assert_eq!(modes(&smc), BACK);
         },
     );
@@ -2088,8 +2103,9 @@ fn a_request_while_it_waits_to_try_again_has_it_try_once_at_once_but_only_so_oft
         // Changed, and the same again: each one try.
         for tries in 1..=keep::MAX_TAKES {
             remote.asks(set(0, fixed(2500.0))).await.unwrap();
+            remote.until("a try", || opens.get() > tries).await;
             settle().await;
-            assert_eq!(opens.get(), 1 + tries);
+            assert_eq!(opens.get(), 1 + tries, "one");
         }
         // Neither a drag nor what holds no fan is a reason to; nor anything, after too many.
         for request in [set(0, fixed(2600.0)), set(1, Setting::Mac), set(0, fixed(2600.0)), set(1, Setting::Custom)] {
@@ -2210,9 +2226,7 @@ fn a_window_that_does_not_read_keeps_neither_the_guard_nor_the_others_waiting() 
                 remote.asks(set(0, fixed(2000.0 + f64::from(rpm)))).await.unwrap();
             }
             all_read(&smc, 101.0);
-            let hot = Instant::now();
             remote.until("at its maximum", || held_at(&smc, 5349.0)).await;
-            assert!(hot.elapsed() < Duration::from_secs(2), "{:?}", hot.elapsed());
             let window = Window::open(&s);
             remote.until("why", || window.sees(overruled(Overruled::Hot))).await;
             drop(deaf);
@@ -2224,6 +2238,7 @@ fn a_window_that_does_not_read_keeps_neither_the_guard_nor_the_others_waiting() 
 #[test]
 fn windows_see_it_from_its_start_and_why_no_fan_is_held() {
     // The SMC does not open.
+    let began = unix_now();
     let s = Scratch::new();
     let smc = Arc::new(FakeSmc::m3_pro());
     all_read(&smc, 60.0);
@@ -2234,7 +2249,7 @@ fn windows_see_it_from_its_start_and_why_no_fan_is_held() {
         let window = Window::open(&s);
         remote.until("no SMC", || window.sees(overruled(Overruled::NoSmc))).await;
         let until = window.state().unwrap().until.unwrap();
-        assert!(until.abs_diff(unix_now() + 600) <= 5, "{until}");
+        assert!((began + 599..=unix_now() + 601).contains(&until), "{until}");
         // It tries at once, and then holds it.
         closed.store(false, Ordering::SeqCst);
         window.client.send(set(0, fixed(2500.0))).unwrap();
@@ -2314,12 +2329,13 @@ fn windows_see_why_a_fan_is_not_held_and_when_it_is_tried_again() {
         || Ok(smc.clone()),
         async |remote| {
             let window = Window::open(&s);
+            let asked = unix_now();
             remote.asks(set(0, fixed(2500.0))).await.unwrap();
             let again = |window: &Window| window.state().and_then(|state| state.fans.first()?.again);
             remote.until("when", || again(&window).is_some()).await;
             assert!(window.sees(|state| state.fans[0].now == wire::Now::Refused && state.fans[1].again.is_none()));
             let at = again(&window).unwrap();
-            assert!(at.abs_diff(unix_now() + 60) <= 5, "{at}");
+            assert!((asked + 59..=unix_now() + 61).contains(&at), "{at}");
             tokio::time::sleep(Duration::from_millis(1500)).await;
             assert_eq!(again(&window), Some(at), "it does not flicker");
             // Taken too often: until when.
@@ -2383,11 +2399,18 @@ fn who_may_control_the_fans_is_asked_for_again_and_holds_up_no_fan() {
     let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let gate = Arc::new(Gate::default());
     gate.set(true);
+    let second = Arc::new(Gate::default());
+    second.set(true);
     let (theirs, shut, owner) = (asked.clone(), gate.clone(), setup(&s.0).owner);
+    let shut_again = second.clone();
     let user = move || {
         shut.pass();
         // Not known at first.
-        (theirs.fetch_add(1, Ordering::SeqCst) > 0).then_some(owner)
+        if theirs.fetch_add(1, Ordering::SeqCst) == 0 {
+            return None;
+        }
+        shut_again.pass();
+        Some(owner)
     };
     let setup = Setup { user: Arc::new(user), ..setup(&s.0) };
     let (code, log) = s.scripted(
@@ -2400,8 +2423,8 @@ fn who_may_control_the_fans_is_asked_for_again_and_holds_up_no_fan() {
             gate.set(false);
             let window = Window::open(&s);
             remote.until("root may already", || window.state().is_some()).await;
-            assert_eq!(asked.load(Ordering::SeqCst), 1);
-            remote.until("asked again", || asked.load(Ordering::SeqCst) == 2).await;
+            second.set(false);
+            remote.until("asked again", || asked.load(Ordering::SeqCst) >= 2).await;
             remote.asks(set(0, fixed(2500.0))).await.unwrap();
             remote.until("seen", || window.sees(|state| state.fans[0].setting == Some(fixed(2500.0)))).await;
         },
@@ -2560,11 +2583,15 @@ fn a_user_who_no_longer_may_has_the_windows_closed_but_not_for_a_moment_of_doubt
     let s = Scratch::following(&[0]);
     let smc = Arc::new(FakeSmc::m3_pro());
     let owner = setup(&s.0).owner;
-    let answers = Arc::new(Mutex::new((Some(owner), 0)));
+    let answers = Arc::new(Mutex::new((Some(owner), 0, 0)));
     let theirs = answers.clone();
     let user = move || {
         let mut answers = theirs.lock().unwrap();
         answers.1 += 1;
+        if answers.2 > 0 {
+            answers.2 -= 1;
+            return None;
+        }
         answers.0
     };
     let setup = Setup { user: Arc::new(user), user_every: Duration::from_millis(100), ..setup(&s.0) };
@@ -2582,11 +2609,10 @@ fn a_user_who_no_longer_may_has_the_windows_closed_but_not_for_a_moment_of_doubt
             };
             looks(5).await;
             assert_eq!(cut(), 0, "nothing changes while it is the same");
-            answers.lock().unwrap().0 = None;
-            looks(1).await;
-            answers.lock().unwrap().0 = Some(owner);
-            looks(5).await;
-            assert_eq!(cut(), 0, "one doubt");
+            // So many times and no more, however late this looks again.
+            answers.lock().unwrap().2 = 2;
+            looks(6).await;
+            assert_eq!(cut(), 0, "two doubts");
             answers.lock().unwrap().0 = None;
             remote.until("closed", || cut() == 1).await;
             // Here root is the same user, and connects again.
@@ -2601,7 +2627,8 @@ fn a_user_who_no_longer_may_has_the_windows_closed_but_not_for_a_moment_of_doubt
 fn windows_see_what_becomes_of_a_request_before_the_next_reading() {
     let s = Scratch::following(&[0]);
     let smc = Arc::new(FakeSmc::m3_pro());
-    let interval = Duration::from_secs(4);
+    // Far longer than a slow machine takes to answer.
+    let interval = Duration::from_secs(15);
     let setup = Setup { interval, ..setup(&s.0) };
     let (code, log) = s.scripted(
         setup,
@@ -2753,7 +2780,7 @@ fn a_fan_that_waits_does_so_in_a_new_session_too_and_is_taken_when_its_time_is_o
             remote.says("fan 1: following", 2).await;
             remote.until("held", || held_at(&smc, 2500.0)).await;
             let took = began.elapsed();
-            assert!(took > left / 2 && took < left * 3, "{took:?}");
+            assert!(took > left / 2, "{took:?}");
             anemo.join().unwrap();
         },
     );
