@@ -37,6 +37,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use anemo_core::control::{FanControl, GUARD_CELSIUS, GUARD_HYSTERESIS, Guard};
 
 use self::says::{kept_at_max, low_and_hot, offered, read_only, refused, waits};
+use crate::app::remote::Remote;
 use crate::app::{App, Page, ReadOnly, elsewhere_words};
 use crate::format;
 use crate::mode::Shown;
@@ -259,6 +260,10 @@ fn answered(app: &App) -> Option<Said> {
 /// A fan another program holds.
 fn elsewhere(app: &App) -> Option<Said> {
     let fan = app.held_elsewhere().filter(|_| !says::is_looking(app))?;
+    // A view says the same of the daemon as ever: it does not need one.
+    if app.read_only() == Some(ReadOnly::View) && app.remote.as_ref().is_some_and(Remote::none_for_a_moment) {
+        return None;
+    }
     if let Some(why) = app.read_only().filter(|_| says::whose_is_unknown(app)) {
         return Some(Said { wrong: Some((vec![fan], "no daemon")), style: app.theme.manual(), ..read_only(app, why) });
     }
